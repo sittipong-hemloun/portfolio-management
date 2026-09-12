@@ -1,0 +1,18 @@
+{
+  "generated_utc": "2026-09-12T12:01:04+00:00",
+  "as_of": "2026-08-30",
+  "point_in_time": true,
+  "python": "3.13.0",
+  "yfinance": "1.7.0",
+  "pandas": "3.0.5",
+  "git_sha": null,
+  "argv": "src/brief.py --as-of 2026-08-30 --no-fundamentals --tickers GDXJ FCG",
+  "run_date": "2026-08-30",
+  "n_etfs": 2,
+  "tickers": [
+    "GDXJ",
+    "FCG"
+  ],
+  "with_fundamentals": false,
+  "risk_free_annual": "auto"
+}

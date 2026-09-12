@@ -1,0 +1,52 @@
+# Portfolio-management task runner. All targets use the project venv explicitly.
+PY := .venv/bin/python
+PIP := .venv/bin/pip
+T ?= URNM
+
+.PHONY: help setup test lint fmt brief macro collect fundamentals profile nb clean
+
+help:
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
+	 awk 'BEGIN{FS=":.*?## "}{printf "  %-12s %s\n", $$1, $$2}'
+
+setup: ## create venv (py3.13) and install deps
+	/usr/local/bin/python3.13 -m venv .venv
+	$(PIP) install -q --upgrade pip
+	$(PIP) install -q -r requirements.txt
+	$(PY) -m ipykernel install --user --name portfolio-management
+	@echo "ok — use $(PY)"
+
+test: ## run pytest (offline, no network)
+	$(PY) -m pytest
+
+lint: ## ruff check + format check
+	$(PY) -m ruff check src config tests
+	$(PY) -m ruff format --check src config tests
+
+fmt: ## apply ruff formatting + import sort
+	$(PY) -m ruff check --fix src config tests
+	$(PY) -m ruff format src config tests
+
+brief: ## FULL evidence pack -> analysis/runs/<date>/  (start here; ARGS="--as-of 2026-06-30")
+	$(PY) src/brief.py $(ARGS)
+
+macro: ## print macro measurements (add ARGS="--md" for the LLM digest)
+	$(PY) src/macro.py $(ARGS)
+
+collect: ## price/trend/momentum facts only -> data/etf_facts.{csv,json,md} (~40s)
+	$(PY) src/collect.py $(ARGS)
+
+fundamentals: ## business-demand metrics from constituents:  make fundamentals T="GDXJ COPX"
+	$(PY) src/fundamentals.py $(T) $(ARGS)
+
+profile: ## deep profile one ETF:  make profile T=XBI  (ARGS="--as-of 2026-06-30")
+	$(PY) src/fund_profile.py $(T) $(ARGS)
+
+nb: ## execute notebooks/cio_analysis.ipynb headless
+	cd notebooks && ../$(PY) -m jupyter nbconvert --to notebook --execute --inplace \
+	  cio_analysis.ipynb --ExecutePreprocessor.timeout=300
+
+clean: ## remove caches and generated data (keeps config/ + notebooks/)
+	find . -name __pycache__ -not -path './.venv/*' -exec rm -rf {} + 2>/dev/null || true
+	rm -rf .pytest_cache .ruff_cache data/.cache
+	rm -f data/*.csv data/*.parquet data/*.json data/*.md data/*.meta.json

@@ -1,0 +1,46 @@
+"""Sanity checks for the editable watchlist config — no network."""
+
+from __future__ import annotations
+
+import etf_universe as u
+
+
+def test_tickers_unique():
+    ticks = u.universe_tickers()
+    assert len(ticks) == len(set(ticks))
+    assert len(ticks) > 20
+
+
+def test_frame_has_required_columns():
+    df = u.universe_frame()
+    for col in ("name", "sub_sector", "group", "benchmark"):
+        assert col in df.columns
+    assert df.index.is_unique
+
+
+def test_every_row_has_ticker_and_benchmark():
+    for row in u.ETF_UNIVERSE:
+        assert row["ticker"] and isinstance(row["ticker"], str)
+        assert row["benchmark"] and isinstance(row["benchmark"], str)
+
+
+def test_macro_proxies_are_mapping_of_str():
+    assert isinstance(u.MACRO_PROXIES, dict)
+    assert all(isinstance(k, str) and isinstance(v, str) for k, v in u.MACRO_PROXIES.items())
+    assert "^TNX" in u.MACRO_PROXIES
+
+
+def test_run_config_loads_from_yaml_with_defaults():
+    cfg = u.load_run_config()
+    for key in ("price_period", "return_windows", "rs_windows", "rrg", "cache_ttl_hours"):
+        assert key in cfg
+    assert cfg["rrg"]["window"] > 0
+    assert isinstance(cfg["return_windows"], dict)
+
+
+def test_watchlist_loader_dedupes_and_uppercases():
+    wl = u.load_watchlist()
+    ticks = [r["ticker"] for r in wl]
+    assert ticks == [t.upper() for t in ticks]
+    assert len(ticks) == len(set(ticks))
+    assert all(r["benchmark"] for r in wl)

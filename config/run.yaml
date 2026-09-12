@@ -1,0 +1,52 @@
+# Run parameters for collect / macro / analytics. Conventional defaults.
+
+price_period: 3y
+cache_ttl_hours: 12
+# Cash rate for Sharpe/Sortino. "auto" fetches the live 3M T-bill (^IRX) at run
+# time so this never goes stale; replace with a decimal (e.g. 0.0384) to pin it.
+risk_free_annual: auto
+return_windows:
+  1w: 5
+  1m: 21
+  3m: 63
+  6m: 126
+  12m: 252
+rs_windows:
+  1m: 21
+  3m: 63
+  6m: 126
+  12m: 252
+rrg:
+  window: 63
+  momentum_window: 10
+benchmarks:
+- SPY
+- QQQ
+- IWM
+- RSP
+- XLK
+- XLE
+- XLF
+- XLV
+- XLI
+- XLB
+- XLY
+- XLU
+- XLRE
+- XLC
+- XLP
+- GDX
+- ICLN
+macro_proxies:
+  ^TNX: US 10Y yield (%)
+  ^FVX: US 5Y yield (%)
+  ^IRX: US 13w T-bill yield (%)
+  ^TYX: US 30Y yield (%)
+  DX-Y.NYB: US Dollar Index (DXY)
+  ^VIX: CBOE Volatility Index
+  HG=F: Copper front-month future
+  GC=F: Gold front-month future
+  CL=F: WTI crude front-month future
+  HYG: iShares HY corporate bond ETF
+  LQD: iShares IG corporate bond ETF
+  TLT: iShares 20+Y Treasury ETF
