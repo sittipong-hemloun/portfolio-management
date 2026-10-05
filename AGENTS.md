@@ -57,12 +57,27 @@ make macro       # macro measurements   (ARGS="--md" for the LLM digest)
 make collect     # price/trend facts only -> data/etf_facts.*  (~40s, network)
 make fundamentals T="GDXJ COPX"   # business-demand metrics from constituents
 make profile T=GDXJ               # deep profile one ETF
+make query SQL="SELECT ..."       # run SQL via DuckDB analytics engine
+make sync-db                      # sync historical analysis/runs into DuckDB Parquet store
 make nb          # execute notebooks/cio_analysis.ipynb headless
+make app         # Streamlit dashboard -> http://localhost:8501 (holdings + evidence pack)
 ```
 
-`make brief` is the entry point for any analysis. It writes a dated, immutable
-folder under `analysis/runs/` — past runs are never overwritten, so never quote
-an old run's figures as current.
+`make brief` is the entry point for any analysis. It writes a dated folder under
+`analysis/runs/` and **refuses to overwrite a completed pack** (one holding
+`run_meta.json`) unless `--force` is passed. `--as-of` runs go to
+`analysis/runs/asof/<date>/` and `--tickers` subsets to `analysis/runs/adhoc/`,
+so neither can replace a live dated run; only live full runs are indexed into
+DuckDB. `--force` first deletes the files brief writes (write-ups such as
+REPORT.md stay), so `--force --no-fundamentals` leaves that date with no
+fundamentals — in the folder and in DuckDB. Never quote an old run's figures as current.
+- DuckDB `fundamentals` holds every live run; pre-2026-09-26 rows are stamped
+  `rollup_method = 'v1-arithmetic'`. Comparing multiples across runs? Filter
+  `WHERE rollup_method = 'v2-harmonic'`. `etf_summary` joins the latest facts to
+  fundamentals of the **same** run only (NULLs if that run had none).
+- DuckDB `facts`: packs up to 2026-10-02 are stamped `facts_method = 'v1'` (YTD
+  from the year's first bar, Sortino over losing days only — both wrong). Comparing
+  `ret_ytd` / `sortino_1y` across runs? Filter `WHERE facts_method = 'v2'`.
 
 Direct equivalents if `make` is unavailable: `.venv/bin/python -m pytest`,
 `.venv/bin/ruff check src config tests`, `.venv/bin/python src/<module>.py`.
@@ -72,16 +87,22 @@ Direct equivalents if `make` is unavailable: `.venv/bin/python -m pytest`,
 | path | role |
 |------|------|
 | `src/brief.py` | **entry point.** `build()` regenerates the whole evidence pack into `analysis/runs/<date>/`. |
-| `src/fundamentals.py` | **business-demand layer.** Constituent-weighted growth, margins, ROE, profitable share, forward-vs-trailing P/E — reported weighted **and** median. |
-| `src/analytics.py` | deterministic indicator math. No I/O, no scoring. Add a new *calculation* here. Includes `as_of()` (the point-in-time gate) and `rrg_coordinates()` (Relative Rotation Graph). |
+| `src/fundamentals.py` | **business-demand layer.** Constituent-weighted growth, margins, ROE, profitable share, forward-vs-trailing P/E — reported weighted **and** median. Multiples (P/E, P/S, P/B, EV/EBITDA) use a **harmonic** weighted mean; each fund row carries `rollup_method` (`v2-harmonic`) — never compare against older v1 (arithmetic) runs. Growth and ROE also come as `*_lookthru` (summed figures the fund owns; a small base cannot dominate) — lead with those, read `*_lookthru_cov`. `est_*` = analyst consensus (today only; next-FY revenue growth, 90-day EPS revision breadth). |
+| `src/analytics.py` | deterministic indicator math. No I/O, no scoring. Add a new *calculation* here. Includes `as_of()` (the point-in-time gate), `iso_date()` (validates every `--as-of`) and `rrg_coordinates()` (Relative Rotation Graph). |
 | `src/collect.py` | `collect_watchlist(as_of=None)` → one raw-fact row per ETF. `write_all()` → `data/etf_facts.{csv,json,md}` + `.meta.json`. On-disk OHLCV cache under `data/.cache/` (TTL from run.yaml). Rows sorted by ticker. |
 | `src/fund_profile.py` | `profile(ticker, as_of=None)` → holdings, sector mix, indicator values for one fund. |
 | `src/macro.py` | `snapshot(as_of=None)` → yield / curve / DXY / VIX / credit / commodity levels + changes + arithmetic spreads. |
 | `src/schemas.py` | pandera schemas. `collect_watchlist` validates OHLCV input + the fact table output; a yfinance shape change raises instead of corrupting silently. |
 | `src/digest.py` | `facts_digest()` / `macro_digest()` → compact markdown + a units legend, for pasting into a prompt. `METRIC_LEGEND` is the source of truth for column meanings. |
-| `src/runmeta.py` | provenance stamp (utc time, lib versions, git sha, `as_of`) written as a `.meta.json` sidecar next to every artifact. |
+| `src/runmeta.py` | provenance stamp (utc time, lib versions, git sha, `git_dirty`, `as_of`) written as a `.meta.json` sidecar next to every artifact. |
+| `src/dashboard.py` | **web view** (`make app`, Streamlit). Display only: broker positions + the selected evidence pack. Never scores or ranks. |
+| `src/holdings.py` | owner's broker positions from `config/holdings.yaml` + arithmetic on them (value, P&L, weight). Facts only. |
+| `src/runs.py` | discover + load completed `analysis/runs/<date>/` packs; `facts_history()` for one metric across runs. Read-only. |
+| `src/db.py` | **local analytics engine.** DuckDB SQL execution over Parquet fact tables stored under `data/parquet/`. |
+| `src/fred.py` | FRED series listed in `run.yaml` `fred_series`, merged into `macro.snapshot`. Keyless public CSV via `curl_cffi`, or the official API when `FRED_API_KEY` is set. Cache under `data/.cache/fred/`. |
 | `src/data_fetcher.py` | generic OHLCV downloader + disk cache. General-purpose, not ETF-specific. |
 | `config/watchlist.yaml` | **editable ETF list** — pure data, `ticker` + your tags. Edit freely, no code change. |
+| `config/holdings.yaml` | **what the owner actually holds** — hand-recorded positions (shares, avg cost) from the broker app, dated `as_of`. Read by `src/holdings.py` / the dashboard only. |
 | `config/run.yaml` | run parameters — periods, windows, RRG settings, benchmarks, macro proxies, cache TTL. |
 | `config/etf_universe.py` | thin YAML loader exposing `ETF_UNIVERSE`, `RUN_CONFIG`, `universe_tickers()`, `BENCHMARKS`, `MACRO_PROXIES`. |
 | `notebooks/` | `demo.ipynb` (data_fetcher), `cio_analysis.ipynb` (evidence pack; analyst names tickers to chart / detail). |
@@ -98,6 +119,10 @@ Direct equivalents if `make` is unavailable: `.venv/bin/python -m pytest`,
   set, fund holdings / AUM / sector mix are skipped (yfinance keeps no history).
 - Any normalization must be rolling (see `rrg_coordinates`), never fit on the
   whole series — that leaks the future into the past.
+- Every CLI parses `--as-of` with `analytics.iso_date` (zero-padded YYYY-MM-DD).
+  Run folders compare as strings; `2026-9-5` would sort after `2026-09-26`.
+- `git_dirty: true` in `run_meta.json` means `git_sha` does not fully describe
+  the code that produced the pack (uncommitted edits under src/ or config/).
 
 ## Conventions
 
@@ -108,12 +133,14 @@ Direct equivalents if `make` is unavailable: `.venv/bin/python -m pytest`,
 - Each function's docstring states plainly whether its output is a fact.
 - Indicator functions take a price `Series`/`DataFrame` with an ascending
   `DatetimeIndex` and return plain numbers or small frames.
-- New output column? Add its unit/meaning to `digest.METRIC_LEGEND` and, if it
-  has an invariant worth guarding, to `schemas.ETF_FACTS_SCHEMA`.
+- New output column? Add its unit/meaning to `digest.METRIC_LEGEND` (exact name,
+  `prefix*` or `*suffix` key) and, if it has an invariant worth guarding, to
+  `schemas.ETF_FACTS_SCHEMA`. `tests/test_digest.py` fails on an unexplained column.
 
 ## Data sources (summary — full detail in `docs/DATA_SOURCES.md`)
 
-- **In code:** yfinance only (keyless). Real history up to the simulated "today"
+- **In code:** yfinance (keyless) and FRED (`src/fred.py`; keyless CSV, or the
+  API when `FRED_API_KEY` is set). Real history up to the simulated "today"
   (~2026-08-29 in this environment — prices are not stale, they are 2026).
 - **Agent-side (MCP), not callable from the venv:** FMP (`quote` single +
   `economics` only; `chart` / `etfAndMutualFunds` / `technicalIndicators` /
@@ -145,11 +172,19 @@ Direct equivalents if `make` is unavailable: `.venv/bin/python -m pytest`,
   A different ticker list re-downloads. `--refresh` (or `use_cache=False`) skips it.
 - `rrg_coordinates` is a transparent z-score approximation of the JdK RRG; the
   exact vendor formula is proprietary. Quadrant names are geometric, not advice.
+- **FRED in `--as-of` packs: availability is gated, revisions are not.** A FRED
+  date is the period a value is *for* (M2SL 2026-08-01 = August, published late
+  September). `fred.release_gate` drops observations not yet published, using
+  `fred_release_lag_bdays` in run.yaml (conservative: may hold a value back a day,
+  M2 up to ~8 business days, never early). Values are still the LATEST revision,
+  not the vintage known then — STLFSI4 is re-estimated weekly. A new FRED series
+  needs a lag entry (a test enforces it).
+- `expense_ratio` is in PERCENT points as yfinance gives it (0.75 = 0.75%/yr).
 
 ## Off-limits without explicit instruction
 
 - Adding any scoring / ranking / recommendation logic to `src/`.
 - Rewriting the dependency workflow (venv + `requirements.txt`).
 - Committing anything under `data/` or `.venv/`.
-- Deleting or reordering `config/etf_universe.py` entries — that list is the
+- Deleting or reordering `config/watchlist.yaml` entries — that list is the
   user's, propose changes rather than making them.

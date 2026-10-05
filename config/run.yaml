@@ -50,3 +50,30 @@ macro_proxies:
   HYG: iShares HY corporate bond ETF
   LQD: iShares IG corporate bond ETF
   TLT: iShares 20+Y Treasury ETF
+macro_factors:
+  tnx: "^TNX"
+  dxy: "DX-Y.NYB"
+  wti: "CL=F"
+cmf_windows:
+  - 10
+  - 20
+  - 60
+fred_series:
+  DFF: Fed Funds Effective Rate (%)
+  T10YIE: US 10Y Breakeven Inflation Rate (%)
+  T5YIE: US 5Y Breakeven Inflation Rate (%)
+  BAMLH0A0HYM2: US High Yield Option-Adjusted Spread (%)
+  STLFSI4: St. Louis Fed Financial Stress Index
+  M2SL: US M2 Money Supply ($B)
+# Business days (US federal holidays excluded) from a FRED observation date to
+# the day FRED shows the value. --as-of runs drop observations not published by
+# then. Conservative: a value may be held back a day, never shown early. Values
+# are still the LATEST revision, not the vintage known on that date.
+# Checked against the FRED dates recorded in the 2026-09-15/25/26 live packs.
+fred_release_lag_bdays:
+  DFF: 2           # EFFR is published next business day; FRED lags it into the day
+  T10YIE: 1        # posted the evening after the observation
+  T5YIE: 1
+  BAMLH0A0HYM2: 2  # ICE BofA: same pattern as DFF
+  STLFSI4: 5       # week ending Friday, released the following Thursday (4) + 1
+  M2SL: 42         # dated the 1st; H.6 is out the 4th Tuesday of next month: 34-41 bdays, +1

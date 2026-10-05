@@ -32,7 +32,7 @@ Then fill the gaps in §4 from the web and MCP tools, and only then form a view.
 |---|---|
 | Everything, dated folder | `make brief` |
 | Everything, point-in-time | `make brief ARGS="--as-of 2026-06-30"` |
-| Just some names | `.venv/bin/python src/brief.py --tickers GDXJ COPX ARKG` |
+| Just some names (-> `runs/adhoc/`) | `.venv/bin/python src/brief.py --tickers GDXJ COPX ARKG` |
 | Fast (skip constituent pass) | `make brief ARGS="--no-fundamentals"` |
 | Business metrics only | `make fundamentals T="GDXJ COPX ARKG"` |
 | Price/trend facts only | `make collect` |
@@ -43,8 +43,12 @@ Then fill the gaps in §4 from the web and MCP tools, and only then form a view.
 **Always use `.venv/bin/python`.** Bare `python` is 3.14 here with a broken
 `ensurepip`; the venv is 3.13.
 
-Runs are written to `analysis/runs/<date>/` and never overwrite each other. Put
-your own write-ups in that same dated folder.
+Live full runs are written to `analysis/runs/<date>/`. A folder that already
+holds `run_meta.json` is refused unless you pass `--force` (so a second run on the
+same day fails loudly instead of replacing the first). `--as-of` runs go to
+`analysis/runs/asof/<date>/`, `--tickers` subsets to
+`analysis/runs/adhoc/<date>_<tickers>/`; neither is indexed into DuckDB or used as
+a fundamentals snapshot. Put your own write-ups in the dated folder they cite.
 
 ---
 
@@ -54,24 +58,46 @@ This is the file that answers "which sub-industry actually has demand." Lead wit
 
 | Column | Meaning |
 |---|---|
-| `rev_growth_wt` / `rev_growth_med` | revenue growth, weighted and median, decimal |
+| `rev_growth_lookthru` | **lead with this.** Revenue growth of what the fund *owns* (w/ps of each holding's sales, summed now vs a year ago). Weighted by owned prior revenue, so a 2,600% grower on a tiny base barely moves it (UFO: 0.03 vs `_wt` 2.36). Excludes currency-mismatched holdings — check `rev_growth_lookthru_cov` (miners run low) |
+| `rev_growth_wt` / `rev_growth_med` | revenue growth, weighted arithmetic mean and median, decimal |
+| `earnings_growth_lookthru` | same, for earnings; only holdings with positive earnings now and a year ago. One-off quarters still pass through (NTNX EPS +3,100% lifts QTUM/SKYY) — read with `_med` |
 | `earnings_growth_wt` | earnings growth, decimal |
+| `roe_lookthru` | owned net income / owned book. Loss-makers pull it down; negative book is dropped (`pb_nonpos`). Rebuilt from P/B and margin, not yfinance's ROE field. Use instead of `roe_wt`, which one near-zero-equity holding can wreck (SKYY 47.9 from NTNX's reported ROE of 374) |
 | `net_margin_wt`, `gross_margin_wt`, `roe_wt` | profitability |
+| `est_rev_growth_1y_lookthru` (`_0y_` too) | **forward demand:** analyst consensus revenue growth for next fiscal year (0y = current FY), weighted by owned sales like `rev_growth_lookthru`. `_med` / `_cov` include currency-mismatched holdings the look-through drops |
+| `est_eps_up90_1y_share` / `est_eps_down90_1y_share` | share of covered weight whose next-FY EPS consensus is higher / lower than 90 days ago — **revision breadth**, by direction, so loss-makers count |
+| `est_eps_rev90_1y_med` | median % change of next-FY EPS consensus over 90 days (positive base only) |
+| `est_eps_up30_1y_n` / `est_eps_down30_1y_n` | analyst revisions up / down in the last 30 days, summed over holdings (counts of revisions, not of holdings) |
 | `profitable_weight` | how much of the basket **earns money** |
 | `n_profitable` | how many of the holdings are profitable |
-| `fwd_pe_wt`, `trail_pe_wt` | forward and trailing P/E |
-| `fwd_over_trail_pe` | **below 1 = market expects earnings to grow.** The single most useful forward-looking number in the file |
-| `ev_ebitda_wt`, `ps_wt`, `ps_med`, `pb_wt` | valuation |
+| `fwd_pe_wt`, `trail_pe_wt` | forward and trailing P/E — **harmonic** weighted mean (inverse of the weighted earnings yield) |
+| `fwd_over_trail_pe` | **below 1 = market expects earnings to grow.** The single most useful forward-looking number in the file. Computed only over holdings with a valid forward **and** trailing P/E |
+| `fwd_over_trail_cov` | share of the fund's weight that ratio is built from |
+| `ev_ebitda_wt`, `ps_wt`, `ps_med`, `pb_wt` | valuation — harmonic weighted mean |
+| `*_nonpos` / `*_invalid` | holdings dropped from a multiple: non-positive (no earnings), or a known data error (P/E below 1; P/S, P/B, EV/EBITDA of a currency-mismatched holding) |
+| `ccy_mismatch_weight` | weight in holdings whose quote currency ≠ reporting currency (TSM, ASML, most TSX/ASX/LSE miners). Their P/S, P/B, EV/EBITDA are excluded — yfinance mixes the two currencies (TSM P/S read 0.53) |
+| `rollup_method` | `v2-harmonic`. Runs before 2026-09-26 are `v1-arithmetic` (stamped so in DuckDB and in as-of snapshots) — do not compare multiples across methods |
 | `top1_weight`, `top3_weight` | concentration — how much is really one stock |
 | `weight_covered`, `*_cov` | **how much of the fund these numbers describe** |
 
+`constituents.csv` keeps the raw yfinance values plus `currency`,
+`financial_currency` and `ccy_mismatch`; exclusions happen only at roll-up. The
+P/E floor catches large unit errors (KAP.IL: KZT EPS against a USD price gave a
+forward P/E of 0.03) but **not** small ones — a CNY EPS against a USD price is
+off ~7x and can pass. Eyeball a mismatched holding's P/E before leaning on it.
+
 ### Three traps, all of which have already bitten
 
-1. **Always quote the median next to the weighted figure.** When they diverge, the
-   weighted number is describing one or two outliers. Real case: ARKG's weighted
-   P/S was 139x while the median was 15.7x — two holdings (Absci ~958x,
-   CRISPR ~417x) produced the entire gap. Quoting only the weighted figure
-   materially misstates the fund.
+1. **Always quote the median next to the weighted figure.** When they diverge,
+   one or two holdings are driving the weighted number. Before v2 this was mostly
+   an artifact of averaging multiples arithmetically: ARKG's "weighted P/S of
+   139x vs median 15.7x", and CIBR/IGV's fwd/trail of ~0.04 (from CRWD's
+   trailing P/E of ~8,656), both came from that. The harmonic mean removes the
+   high-outlier distortion, but a weighted figure can still lean on a few names
+   — so keep quoting both. Growth and ROE `_wt` are still arithmetic and still
+   break on one holding (KBWB revenue growth 0.96 from COF's acquisition of
+   Discover; median 0.21): quote `*_lookthru` first. Growth inputs are
+   yfinance's latest quarter vs a year earlier, not TTM, and include M&A.
 2. **Check `profitable_weight` before calling anything a growth story.** A basket
    can post triple-digit revenue growth with 14% of its weight profitable. That is
    a different risk than the same growth at 100% profitable.
@@ -97,7 +123,9 @@ The columns that carry the most information, and why:
   own benchmark. Quadrant names are geometric, not advice.
 - `obv_trend_63d` — **volume confirmation.** Positive means the advance is being
   bought. Price highs with negative OBV is a non-confirmation worth naming.
-- `sharpe_1y`, `max_dd_1y`, `ann_vol_1y` — risk. `sharpe_1y` uses a live 3M T-bill.
+- `sharpe_1y`, `sortino_1y`, `max_dd_1y`, `ann_vol_1y` — risk. Sharpe/Sortino use a live 3M T-bill.
+  `ret_ytd` and `sortino_1y` changed formula on 2026-10-05 (`facts_method` v1 → v2):
+  do not compare them with packs up to 2026-10-02.
 - `pivots_below` / `pivots_above` + `atr14` — build entry and stop levels from
   these, not from round numbers.
 
@@ -120,8 +148,8 @@ This is the important section. Do not silently omit these — state them.
 |---|---|---|
 | **Fund flows** | No source reachable from code. `yfinance.get_shares_full()` returns `None`; Massive `etf-global/fund-flows` returns **403**; FMP `etfAndMutualFunds` is **plan-gated**. | WebSearch for `"<TICKER> ETF net flows"` (etf.com, VettaFi, etfdb). **Direct WebFetch of etf.com and etfdb.com returns HTTP 403** — the numbers surface only through search snippets, which blend providers and as-of dates. Say that when you quote them. |
 | **Vendor ETF multiples** | Not obtainable. | Use `fundamentals.csv` (constituent roll-up) and label it as your own construction. The issuer's own fund page (e.g. globalxetfs.com) often publishes a headline P/E — and it can differ a lot from the constituent roll-up, because methodologies differ on loss-makers. Quote the range, not one number. |
-| **Analyst estimate revisions** | Not in yfinance. | FMP `analyst` per constituent, or WebSearch. |
-| **Inflation / Treasury curve / Fed** | Partial. | FMP `economics` → `treasury-rates`, `economics-indicators`, `economics-calendar`. **Returns only 2 rows per request on this plan** — so year-over-year CPI cannot be computed from it; get y/y from the web. |
+| **Analyst estimate revisions** | Partly in code since 2026-10-05: `est_*` columns in `fundamentals.csv` (yfinance earningsTrend — consensus today and 90 days ago, 30-day revision counts). Today-only; a `--as-of` pack has them only from a snapshot that collected them. No price targets, ratings or longer history. | FMP `analyst` per constituent, or WebSearch, for anything beyond that. |
+| **Inflation Breakevens / Fed Funds / M2 / Credit Spread** | Resolved via FRED (`src/fred.py`). | Official FRED series are included directly in `make macro` and `macro.csv` (DFF, M2SL, T10YIE, T5YIE, STLFSI4, BAMLH0A0HYM2). **In `--as-of` packs:** observations are held back until their release lag has passed (`fred_release_lag_bdays`), but values are the latest revision, not the vintage known on that date. For headline CPI/PCE point prints and FOMC calendar, use WebSearch or FMP `economics`. |
 | **Real-time / latest quote** | yfinance daily bars can lag a session. | **Massive** `/v2/aggs/ticker/{T}/range/1/day/{from}/{to}` is authoritative and has been a full day ahead of yfinance. Always cross-check the last close before quoting a price. |
 | **Dated catalysts** | None. | WebSearch. Demand a *date* — "strong secular demand" is not a catalyst. |
 

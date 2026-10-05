@@ -1,11 +1,10 @@
-"""Macro measurements from keyless yfinance proxies. Numbers only, no regime call.
+"""Macro measurements from keyless yfinance proxies and official FRED economic data.
+Numbers only, no regime call.
 
-Reports levels and changes for yields, curve spreads, DXY, VIX, a credit-spread
-ETF proxy, and commodities. The ratios/spreads are arithmetic on those series,
-not signals — the analyst decides what regime they imply.
-
-Precise Treasury curve + economic-release calendar: FMP `economics`
-(treasury-rates / economics-calendar) via MCP — see docs/DATA_SOURCES.md.
+Reports levels and changes for yields, curve spreads, DXY, VIX, credit risk,
+commodities, and official FRED series (Fed Funds, M2, Breakevens, Stress Index, OAS).
+The ratios/spreads are arithmetic on those series, not signals — the analyst
+decides what regime they imply.
 """
 
 from __future__ import annotations
@@ -22,6 +21,7 @@ sys.path.insert(0, str(_ROOT / "config"))
 sys.path.insert(0, str(_ROOT / "src"))
 
 import analytics as ta  # noqa: E402
+import fred  # noqa: E402
 from etf_universe import MACRO_PROXIES  # noqa: E402
 
 
@@ -52,22 +52,37 @@ def _chg(s: pd.Series, days: int) -> float:
 def current_risk_free(as_of: str | None = None, fallback: float = 0.0) -> float:
     """Annualised 3-month T-bill yield as a decimal, for Sharpe/Sortino.
 
-    Pulled live from ^IRX so nothing has to be hardcoded and go stale. Note ^IRX
-    quotes a DISCOUNT rate, which runs a little below the bond-equivalent yield a
-    vendor reports (e.g. 3.68% vs FMP's 3.84% on 2026-08-27) — close enough for a
-    Sharpe denominator, not close enough for curve arithmetic. Returns `fallback`
-    if the fetch fails, so a network blip cannot break a collection run.
+    Pulled live from ^IRX so nothing has to be hardcoded and go stale. If ^IRX
+    fails, falls back to FRED Fed Funds Effective Rate (DFF). Returns `fallback`
+    if all fetches fail, so a network blip cannot break a collection run.
     """
     try:
         s = ta.as_of(yf.Ticker("^IRX").history(period="1mo")["Close"].dropna(), as_of)
-        return round(float(s.iloc[-1]) / 100.0, 5) if len(s) else fallback
+        if len(s):
+            return round(float(s.iloc[-1]) / 100.0, 5)
     except Exception:  # noqa: BLE001
-        return fallback
+        pass
+
+    try:
+        s_fred = fred.fetch_fred_series("DFF", as_of=as_of).dropna()
+        if len(s_fred):
+            return round(float(s_fred.iloc[-1]) / 100.0, 5)
+    except Exception:  # noqa: BLE001
+        pass
+
+    return fallback
 
 
-def snapshot(as_of: str | None = None, period: str = "2y") -> pd.DataFrame:
-    """Level + trailing change for each proxy. `as_of` (YYYY-MM-DD) gates all
-    series to that date before measuring — no look-ahead."""
+def snapshot(
+    as_of: str | None = None,
+    period: str = "2y",
+    *,
+    include_fred: bool = True,
+) -> pd.DataFrame:
+    """Level + trailing change for each proxy and FRED series.
+
+    `as_of` (YYYY-MM-DD) gates all series to that date before measuring — no look-ahead.
+    """
     px = ta.as_of(_series(list(MACRO_PROXIES), period=period), as_of)
     rows = []
     for t, desc in MACRO_PROXIES.items():
@@ -92,29 +107,68 @@ def snapshot(as_of: str | None = None, period: str = "2y") -> pd.DataFrame:
         )
     out = pd.DataFrame(rows).set_index("proxy")
 
+    fred_df = pd.DataFrame()
+    if include_fred:
+        try:
+            fred_df = fred.fred_snapshot(as_of=as_of)
+            if not fred_df.empty:
+                out = pd.concat([out, fred_df])
+        except Exception as e:
+            print(f"warning: failed to include FRED snapshot: {e}", file=sys.stderr)
+
     # computed spreads/ratios — arithmetic on the series above, not signals.
     # (^TNX/^FVX/^IRX are already yields in %, so diff*100 -> bp)
     derived: dict[str, float] = {}
 
-    def _lastval(col: str) -> float:
-        return float(px[col].dropna().iloc[-1])
+    def _lastval(col: str) -> float | None:
+        if col in px.columns and not px[col].dropna().empty:
+            return float(px[col].dropna().iloc[-1])
+        return None
 
-    if {"^TNX", "^FVX"}.issubset(px.columns):
-        derived["10y_minus_5y_bp"] = round((_lastval("^TNX") - _lastval("^FVX")) * 100, 1)
-    if {"^TNX", "^IRX"}.issubset(px.columns):
-        derived["10y_minus_13w_bp"] = round((_lastval("^TNX") - _lastval("^IRX")) * 100, 1)
+    def _last_fred(sid: str) -> float | None:
+        if not fred_df.empty and sid in fred_df.index:
+            val = fred_df.loc[sid, "last"]
+            if not pd.isna(val):
+                return float(val)
+        return None
+
+    tnx_val = _lastval("^TNX")
+    fvx_val = _lastval("^FVX")
+    irx_val = _lastval("^IRX")
+
+    if tnx_val is not None and fvx_val is not None:
+        derived["10y_minus_5y_bp"] = round((tnx_val - fvx_val) * 100, 1)
+    if tnx_val is not None and irx_val is not None:
+        derived["10y_minus_13w_bp"] = round((tnx_val - irx_val) * 100, 1)
     if {"HYG", "LQD"}.issubset(px.columns):
         ratio = (px["HYG"] / px["LQD"]).dropna()
-        derived["hyg_lqd_ratio"] = round(float(ratio.iloc[-1]), 4)
-        derived["hyg_lqd_chg_1m"] = (
-            round(float(ratio.iloc[-1] - ratio.iloc[-22]), 4) if len(ratio) > 22 else np.nan
-        )
+        if len(ratio):
+            derived["hyg_lqd_ratio"] = round(float(ratio.iloc[-1]), 4)
+            derived["hyg_lqd_chg_1m"] = (
+                round(float(ratio.iloc[-1] - ratio.iloc[-22]), 4) if len(ratio) > 22 else np.nan
+            )
     if {"HG=F", "GC=F"}.issubset(px.columns):
         cg = (px["HG=F"] / px["GC=F"]).dropna()
-        derived["copper_gold_ratio"] = round(float(cg.iloc[-1]), 6)
-        derived["copper_gold_chg_1m"] = (
-            round(float(cg.iloc[-1] / cg.iloc[-22] - 1), 4) if len(cg) > 22 else np.nan
-        )
+        if len(cg):
+            derived["copper_gold_ratio"] = round(float(cg.iloc[-1]), 6)
+            derived["copper_gold_chg_1m"] = (
+                round(float(cg.iloc[-1] / cg.iloc[-22] - 1), 4) if len(cg) > 22 else np.nan
+            )
+
+    # FRED-derived arithmetic spreads
+    t10yie = _last_fred("T10YIE")
+    t5yie = _last_fred("T5YIE")
+    hy_oas = _last_fred("BAMLH0A0HYM2")
+    dff = _last_fred("DFF")
+
+    if tnx_val is not None and t10yie is not None:
+        derived["real_10y_yield"] = round(tnx_val - t10yie, 3)
+    if t10yie is not None and t5yie is not None:
+        derived["breakeven_10y_minus_5y"] = round(t10yie - t5yie, 3)
+    if hy_oas is not None:
+        derived["hy_oas_bp"] = round(hy_oas * 100, 1)
+    if dff is not None and irx_val is not None:
+        derived["fed_funds_vs_13w_bp"] = round((dff - irx_val) * 100, 1)
 
     out.attrs["computed_ratios"] = derived
     out.attrs["as_of"] = as_of
@@ -126,15 +180,18 @@ if __name__ == "__main__":
 
     from digest import macro_digest
 
-    p = argparse.ArgumentParser(description="Macro measurements from yfinance proxies.")
-    p.add_argument("--as-of", default=None, help="YYYY-MM-DD point-in-time cutoff")
+    p = argparse.ArgumentParser(description="Macro measurements from yfinance proxies and FRED.")
+    p.add_argument(
+        "--as-of", type=ta.iso_date, default=None, help="YYYY-MM-DD point-in-time cutoff"
+    )
     p.add_argument(
         "--md", action="store_true", help="print the markdown digest instead of the table"
     )
+    p.add_argument("--no-fred", action="store_true", help="skip fetching FRED series")
     a = p.parse_args()
 
     pd.set_option("display.width", 200)
-    snap = snapshot(as_of=a.as_of)
+    snap = snapshot(as_of=a.as_of, include_fred=not a.no_fred)
     if a.md:
         print(macro_digest(snap))
     else:

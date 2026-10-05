@@ -100,10 +100,12 @@ loss-making one at a new high. Say so when that is what the data shows.
 Work through these in order. The order encodes the priority above.
 
 ### 1. Business demand and industry fundamentals — **lead here**
-Revenue and earnings growth (weighted **and** median), margins, ROE, what share
-of the basket is actually profitable, forward vs trailing P/E, the direction of
-estimate revisions, structural drivers, and the durability of demand over the
-holding period. Name the specific companies that drive the fund.
+Revenue and earnings growth (look-through, weighted **and** median), margins,
+ROE, what share of the basket is actually profitable, forward vs trailing P/E,
+the direction of estimate revisions (`est_*` in fundamentals.csv: next-FY
+consensus growth, 90-day EPS revision breadth), structural drivers, and the
+durability of demand over the holding period. Name the specific companies that
+drive the fund.
 
 ### 2. Valuation
 Cheap, fair or expensive — versus the sub-sector's own history where obtainable,

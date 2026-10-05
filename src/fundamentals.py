@@ -4,12 +4,17 @@ This is the module to reach for when the question is "is the underlying industry
 actually growing?" rather than "what is the price doing?". It reads each fund's
 top holdings and aggregates their fundamentals two ways:
 
-  weighted  — holding-weight weighted, the economically correct roll-up
+  weighted  — holding-weight weighted. Growth, margins and ROE use the
+              arithmetic mean; multiples (P/E, P/S, P/B, EV/EBITDA) use the
+              harmonic mean, as index providers do. Averaging multiples
+              arithmetically let one 900x holding define the fund (v1 put
+              ARKG's P/S at 139x against a median of 16x).
   median    — robust to one pre-revenue name blowing up the average
+  lookthru  — growth and ROE of what the fund OWNS, summed across holdings
+              (see `_lookthru`): a 2,600% grower on a tiny base barely moves it
 
-Always read BOTH. A weighted P/S of 139x next to a median of 16x means the
-weighted figure is describing two outliers, not the basket (this exact case
-occurs in ARKG: Absci ~958x and CRISPR ~417x drag the mean).
+Always read BOTH. Every fund row carries `rollup_method` so v1 and v2 figures
+are never compared by accident.
 
 Facts only — no scoring, no ranking, no "cheap/expensive" verdict. Coverage is
 reported explicitly so you can see how much of the fund the numbers describe.
@@ -20,7 +25,11 @@ reported explicitly so you can see how much of the fund the numbers describe.
 
 from __future__ import annotations
 
+import re
 import sys
+import threading as _threading
+from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
+from concurrent.futures import as_completed as _as_completed
 from pathlib import Path
 
 import numpy as np
@@ -28,10 +37,65 @@ import pandas as pd
 import yfinance as yf
 
 _ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_RUNS_DIR = _ROOT / "analysis" / "runs"
 sys.path.insert(0, str(_ROOT / "src"))
 sys.path.insert(0, str(_ROOT / "config"))
 
+import analytics as ta  # noqa: E402
 import fund_profile  # noqa: E402
+
+
+def find_snapshot_date(as_of: str, runs_dir: Path | str | None = None) -> str | None:
+    """Find the latest snapshot run_date in `runs_dir` on or before `as_of` (run_date <= as_of).
+
+    Returns None if no snapshot exists with fundamentals on or before `as_of`.
+    """
+    as_of = ta.iso_date(as_of)  # folder names compare as strings: must be zero-padded
+    r_dir = Path(runs_dir or DEFAULT_RUNS_DIR)
+    if not r_dir.exists():
+        return None
+
+    # Only live dated folders are snapshots. asof/ and adhoc/ packs (or a renamed
+    # '2026-08-20-rerun') would otherwise be picked up with the wrong date label.
+    valid_dates: list[str] = []
+    for d in r_dir.iterdir():
+        if (
+            d.is_dir()
+            and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d.name)
+            and (d / "fundamentals.csv").exists()
+            and d.name <= as_of
+        ):
+            valid_dates.append(d.name)
+
+    return max(valid_dates) if valid_dates else None
+
+
+def load_snapshot(
+    as_of: str,
+    runs_dir: Path | str | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, str] | None:
+    """Load point-in-time fundamentals and constituents from a historical snapshot.
+
+    Returns `(fundamentals_df, constituents_df, snapshot_date)` or `None` if no
+    snapshot exists <= `as_of`.
+    """
+    snap_date = find_snapshot_date(as_of, runs_dir=runs_dir)
+    if not snap_date:
+        return None
+
+    r_dir = Path(runs_dir or DEFAULT_RUNS_DIR)
+    fund_path = r_dir / snap_date / "fundamentals.csv"
+    cons_path = r_dir / snap_date / "constituents.csv"
+
+    if not fund_path.exists():
+        return None
+
+    fund_df = pd.read_csv(fund_path).set_index("etf")
+    if "rollup_method" not in fund_df.columns:
+        fund_df["rollup_method"] = LEGACY_ROLLUP_METHOD
+    cons_df = pd.read_csv(cons_path) if cons_path.exists() else pd.DataFrame()
+    return fund_df, cons_df, snap_date
+
 
 # yfinance .info keys -> our column names. All are point-in-time "today" values;
 # yfinance exposes no history for them, so these cannot be pulled as-of a past date.
@@ -54,6 +118,60 @@ _FIELDS = {
 def _num(x):
     """yfinance occasionally returns strings/dicts in numeric fields."""
     return x if isinstance(x, (int, float)) and not isinstance(x, bool) else None
+
+
+# Analyst consensus per holding, from the one earningsTrend call behind yfinance's
+# revenue_estimate / eps_trend / eps_revisions. TODAY's consensus only — yfinance
+# keeps no history, so --as-of reads get these from a pack's constituents.csv.
+# "0y" = current fiscal year, "+1y" = next. Each ratio pairs two figures in one
+# currency (TSM: revenue in TWD, EPS in USD), so the ratios are currency-free.
+EST_FIELDS = (
+    "est_rev_growth_0y",
+    "est_rev_growth_1y",
+    "est_eps_1y",
+    "est_eps_1y_90d",
+    "est_eps_up30_1y",
+    "est_eps_down30_1y",
+)
+
+
+def _est_frame(tk, attr: str) -> pd.DataFrame | None:
+    try:
+        f = getattr(tk, attr)
+    except Exception:  # noqa: BLE001 - no estimates for this holding
+        return None
+    return f if isinstance(f, pd.DataFrame) and not f.empty else None
+
+
+def _est_cell(f: pd.DataFrame | None, period: str, col: str) -> float | None:
+    if f is None or period not in f.index or col not in f.columns:
+        return None
+    v = f.at[period, col]
+    v = _num(v.item() if isinstance(v, np.generic) else v)
+    return v if v is not None and np.isfinite(v) else None
+
+
+def _estimate_fields(tk) -> dict[str, float | None]:
+    """Consensus revenue growth, next-FY EPS now vs 90 days ago, 30-day revision
+    counts. Facts as reported; None where there is no coverage.
+
+    Revenue growth needs analysts and a positive base: a pre-revenue company
+    (OKLO, yearAgoRevenue 0) is reported by yfinance as growth 0.0.
+    """
+    rev = _est_frame(tk, "revenue_estimate")
+    trend = _est_frame(tk, "eps_trend")
+    revs = _est_frame(tk, "eps_revisions")
+    out: dict[str, float | None] = {}
+    for period, name in (("0y", "est_rev_growth_0y"), ("+1y", "est_rev_growth_1y")):
+        n = _est_cell(rev, period, "numberOfAnalysts")
+        base = _est_cell(rev, period, "yearAgoRevenue")
+        covered = bool(n) and base is not None and base > 0
+        out[name] = _est_cell(rev, period, "growth") if covered else None
+    out["est_eps_1y"] = _est_cell(trend, "+1y", "current")
+    out["est_eps_1y_90d"] = _est_cell(trend, "+1y", "90daysAgo")
+    out["est_eps_up30_1y"] = _est_cell(revs, "+1y", "upLast30days")
+    out["est_eps_down30_1y"] = _est_cell(revs, "+1y", "downLast30days")
+    return out
 
 
 def _candidate_symbols(symbol: str, name: str | None = None) -> list[str]:
@@ -101,45 +219,139 @@ def _candidate_symbols(symbol: str, name: str | None = None) -> list[str]:
     return list(dict.fromkeys(cands))
 
 
-def constituents(ticker: str) -> pd.DataFrame:
-    """Top holdings of `ticker` with each one's fundamentals. One row per holding."""
-    prof = fund_profile.profile(ticker)
-    rows = []
-    for h in prof.get("top_holdings", []):
-        row = {
-            "etf": ticker,
-            "symbol": h["symbol"],
-            "weight": float(h["weight"]),
-            "holding": h.get("name"),
-        }
-        info = None
-        last_err = None
-        for cand in _candidate_symbols(h["symbol"], h.get("name")):
-            try:
-                ci = yf.Ticker(cand).info
-                if ci and any(
-                    ci.get(k) is not None
-                    for k in (
-                        "marketCap",
-                        "forwardPE",
-                        "totalRevenue",
-                        "trailingPE",
-                        "currentPrice",
-                    )
-                ):
-                    info = ci
-                    row["symbol"] = cand
-                    break
-            except Exception as e:  # noqa: BLE001 - try next candidate
-                last_err = e
+def _fetch_holding_info(
+    symbol: str,
+    name: str | None = None,
+    cache: dict[tuple[str, bool], tuple[str, dict | None, str | None]] | None = None,
+    lock: _threading.Lock | None = None,
+) -> tuple[str, dict | None, str | None]:
+    """Fetch resolved symbol, info dict, and error message for a single holding, with caching.
 
-        if info:
-            for k, col in _FIELDS.items():
-                row[col] = _num(info.get(k))
-        elif last_err is not None:
-            row["error"] = str(last_err)[:80]
-        rows.append(row)
-    return pd.DataFrame(rows)
+    The info dict also carries the holding's EST_FIELDS, read from the same Ticker.
+    """
+    name_str = name or ""
+    is_cdi = ("chess depository" in name_str.lower()) or ("cdi" in name_str.lower())
+    cache_key = (symbol, is_cdi)
+    if cache is not None:
+        if lock is not None:
+            with lock:
+                if cache_key in cache:
+                    return cache[cache_key]
+        elif cache_key in cache:
+            return cache[cache_key]
+
+    resolved_sym = symbol
+    info = None
+    last_err = None
+    for cand in _candidate_symbols(symbol, name):
+        try:
+            tk = yf.Ticker(cand)
+            ci = tk.info
+            if ci and any(
+                ci.get(k) is not None
+                for k in (
+                    "marketCap",
+                    "forwardPE",
+                    "totalRevenue",
+                    "trailingPE",
+                    "currentPrice",
+                )
+            ):
+                info = {**ci, **_estimate_fields(tk)}
+                resolved_sym = cand
+                break
+        except Exception as e:  # noqa: BLE001 - try next candidate
+            last_err = str(e)[:80]
+
+    res = (resolved_sym, info, last_err)
+    if cache is not None:
+        if lock is not None:
+            with lock:
+                cache[cache_key] = res
+        else:
+            cache[cache_key] = res
+    return res
+
+
+def _fetch_holding(
+    h: dict,
+    etf: str,
+    cache: dict[tuple[str, bool], tuple[str, dict | None, str | None]] | None = None,
+    lock: _threading.Lock | None = None,
+) -> dict:
+    """Fetch fundamentals for one holding and format as a constituent row."""
+    row = {
+        "etf": etf,
+        "symbol": h["symbol"],
+        "weight": float(h["weight"]),
+        "holding": h.get("name"),
+    }
+    resolved_sym, info, err = _fetch_holding_info(
+        h["symbol"],
+        h.get("name"),
+        cache=cache,
+        lock=lock,
+    )
+    row["symbol"] = resolved_sym
+    if info:
+        for k, col in _FIELDS.items():
+            row[col] = _num(info.get(k))
+        for col in EST_FIELDS:
+            row[col] = info.get(col)
+        # Quote currency vs reporting currency. When they differ, yfinance mixes
+        # the two in some ratios (see _CCY_SENSITIVE). Recorded raw; applied at roll-up.
+        cur, fin = info.get("currency"), info.get("financialCurrency")
+        row["currency"] = cur
+        row["financial_currency"] = fin
+        row["ccy_mismatch"] = bool(cur and fin and cur != fin)
+    elif err is not None:
+        row["error"] = err
+    return row
+
+
+def constituents(
+    ticker: str,
+    *,
+    as_of: str | None = None,
+    max_workers: int = 8,
+    cache: dict[tuple[str, bool], tuple[str, dict | None, str | None]] | None = None,
+    lock: _threading.Lock | None = None,
+    runs_dir: Path | str | None = None,
+) -> pd.DataFrame:
+    """Top holdings of `ticker` with each one's fundamentals. One row per holding.
+
+    When `as_of` (YYYY-MM-DD) is provided, loads the point-in-time holding fundamentals
+    from the historical snapshot repository (run_date <= as_of). Live data is never
+    fetched when `as_of` is set, avoiding look-ahead bias.
+    """
+    if as_of is not None:
+        snapshot = load_snapshot(as_of, runs_dir=runs_dir)
+        if snapshot is None:
+            return pd.DataFrame()
+        _, cons_df, _ = snapshot
+        if not cons_df.empty and "etf" in cons_df.columns:
+            return cons_df[cons_df["etf"] == ticker].reset_index(drop=True)
+        return pd.DataFrame()
+
+    prof = fund_profile.profile(ticker, with_prices=False)
+    holdings = prof.get("top_holdings", [])
+    if not holdings:
+        return pd.DataFrame()
+
+    if max_workers <= 1 or len(holdings) <= 1:
+        rows = [_fetch_holding(h, ticker, cache=cache, lock=lock) for h in holdings]
+    else:
+        rows: list[dict | None] = [None] * len(holdings)
+        with _ThreadPoolExecutor(max_workers=min(max_workers, len(holdings))) as executor:
+            future_to_idx = {
+                executor.submit(_fetch_holding, h, ticker, cache, lock): i
+                for i, h in enumerate(holdings)
+            }
+            for future in _as_completed(future_to_idx):
+                idx = future_to_idx[future]
+                rows[idx] = future.result()
+
+    return pd.DataFrame([r for r in rows if r is not None])
 
 
 # Ratios where a negative value means "no earnings", NOT "cheap". Averaging a
@@ -149,38 +361,179 @@ def constituents(ticker: str) -> pd.DataFrame:
 # values only, and the count of excluded holdings is reported as `<col>_nonpos`.
 _POSITIVE_ONLY = {"fwd_pe", "trail_pe", "ps", "pb", "ev_ebitda"}
 
+# Ratios that divide a market value (quote currency) by a statement figure
+# (reporting currency). When the two currencies differ yfinance often fails to
+# convert: TSM P/S 0.53, NVO P/S 0.52, ASML P/B 1499, TSM EV/EBITDA 5.1. P/E is
+# NOT in this set — it was correct for 7 of 8 mismatched holdings checked.
+_CCY_SENSITIVE = {"ps", "pb", "ev_ebitda"}
+
+# A P/E below 1 is an earnings yield above 100%, which is a data error, not a
+# cheap stock. Every case seen was a unit error: KAP.IL fwd_pe 0.03 (KZT EPS
+# against a USD price). This floor does NOT catch smaller unit gaps (a CNY EPS
+# against a USD price is off ~7x and can land above 1).
+_MIN_VALID_PE = 1.0
+_PE_COLS = {"fwd_pe", "trail_pe"}
+
+# Stamped on every fund row. v1 averaged multiples arithmetically; v2 uses the
+# harmonic mean for ratios, the currency / P/E-floor exclusions, and a matched
+# fwd/trail set. Values from different methods must not be compared.
+ROLLUP_METHOD = "v2-harmonic"
+# Packs written before the column existed. Their fwd_pe_wt matches a weighted
+# arithmetic mean over positive values for every fund in 2026-08-30..09-25.
+LEGACY_ROLLUP_METHOD = "v1-arithmetic"
+
+
+def _invalid_mask(d: pd.DataFrame, col: str) -> pd.Series:
+    """Rows whose positive `col` value is a known data error (see constants above)."""
+    bad = pd.Series(False, index=d.index)
+    if col in _PE_COLS:
+        bad |= (d[col] > 0) & (d[col] < _MIN_VALID_PE)
+    if col in _CCY_SENSITIVE and "ccy_mismatch" in d.columns:
+        bad |= d["ccy_mismatch"].fillna(False).astype(bool)
+    return bad
+
+
+def _valid_ratio_mask(d: pd.DataFrame, col: str) -> pd.Series:
+    """Rows where `col` is present, positive and not a known data error."""
+    return d[col].notna() & d["weight"].notna() & (d[col] > 0) & ~_invalid_mask(d, col)
+
+
+def _harmonic(values: pd.Series, weights: pd.Series) -> float:
+    """Weighted harmonic mean: the inverse of the weighted yield (E/P, S/P ...)."""
+    return float(weights.sum() / (weights / values).sum())
+
 
 def _rollup(d: pd.DataFrame, col: str) -> dict:
     """Weighted mean, median and coverage for one column.
 
-    For valuation ratios (see `_POSITIVE_ONLY`) non-positive values are excluded
-    from the aggregate and counted separately — a loss-making holding has no
-    meaningful P/E, and letting it into the mean corrupts the whole figure.
+    For valuation ratios (see `_POSITIVE_ONLY`):
+      - non-positive values are excluded and counted as `<col>_nonpos` — a
+        loss-making holding has no meaningful P/E;
+      - known data errors are excluded and counted as `<col>_invalid`;
+      - the weighted figure is a **harmonic** mean, so one 900x holding cannot
+        define the fund. Growth, margins and ROE stay arithmetic.
     """
     if col not in d.columns:
         return {}
-    sub = d[[col, "weight"]].dropna()
     total_w = float(d["weight"].sum())
     out: dict[str, float] = {}
+    ratio = col in _POSITIVE_ONLY
 
-    if col in _POSITIVE_ONLY:
-        nonpos = sub[sub[col] <= 0]
-        out[f"{col}_nonpos"] = int(len(nonpos))
-        out[f"{col}_nonpos_weight"] = round(float(nonpos["weight"].sum()), 4)
-        sub = sub[sub[col] > 0]
+    if ratio:
+        present = d[col].notna() & d["weight"].notna()
+        nonpos = present & (d[col] <= 0)
+        invalid = present & (d[col] > 0) & _invalid_mask(d, col)
+        out[f"{col}_nonpos"] = int(nonpos.sum())
+        out[f"{col}_nonpos_weight"] = round(float(d.loc[nonpos, "weight"].sum()), 4)
+        out[f"{col}_invalid"] = int(invalid.sum())
+        sub = d.loc[_valid_ratio_mask(d, col), [col, "weight"]]
+    else:
+        sub = d[[col, "weight"]].dropna()
 
     if sub.empty or total_w == 0:
         out.update({f"{col}_wt": np.nan, f"{col}_med": np.nan, f"{col}_cov": 0.0})
         return out
 
     w = float(sub["weight"].sum())
+    wt = (
+        _harmonic(sub[col], sub["weight"]) if ratio else float((sub[col] * sub["weight"]).sum() / w)
+    )
     out.update(
         {
-            f"{col}_wt": round(float((sub[col] * sub["weight"]).sum() / w), 4),
+            f"{col}_wt": round(wt, 4),
             f"{col}_med": round(float(sub[col].median()), 4),
             f"{col}_cov": round(w / total_w, 3),
         }
     )
+    return out
+
+
+def _lookthru(d: pd.DataFrame) -> dict:
+    """Growth and ROE of what the fund OWNS, summed across holdings. Facts only.
+
+    Fund weight w in a company priced at ps owns w/ps of its TTM sales per $1 of
+    fund (and w/trail_pe of its earnings, w*net_margin/ps of its net income, w/pb
+    of its book). Each ratio divides two figures in one currency, so the sum is
+    currency-free — hence revenue and ROE drop ccy-mismatched holdings, as ps/pb
+    do. Earnings keeps them: trail_pe is not currency-sensitive (see _CCY_SENSITIVE).
+
+      growth = sum(owned now) / sum(owned now / (1 + g)) - 1
+
+    i.e. the mean of g weighted by each holding's owned PRIOR figure, so a tiny
+    base cannot define the fund (UFO: rev_growth_wt 2.36 from one holding up
+    2,600%). g is yfinance's most-recent-quarter YoY growth, not TTM growth.
+    Earnings growth uses only holdings with positive earnings now (valid trailing
+    P/E) and a year ago (g > -1). ROE = owned net income / owned book, so
+    loss-makers count against it; negative book is excluded (see pb_nonpos).
+    """
+    total_w = float(d["weight"].sum())
+    out: dict[str, float] = {}
+
+    def _put(name: str, rows: pd.Series, num: float, den: float, minus: float = 0.0) -> None:
+        out[f"{name}_lookthru"] = round(float(num / den) - minus, 4) if den else np.nan
+        cov = float(d.loc[rows, "weight"].sum()) / total_w if total_w else 0.0
+        out[f"{name}_lookthru_cov"] = round(cov, 3)
+
+    for col, base in (("rev_growth", "ps"), ("earnings_growth", "trail_pe")):
+        if {col, base} <= set(d.columns):
+            m = _valid_ratio_mask(d, base) & d[col].notna() & (d[col] > -1)
+            now = d.loc[m, "weight"] / d.loc[m, base]
+            prior = now / (1 + d.loc[m, col])
+            _put(col, m, now.sum(), prior.sum(), minus=1.0)
+
+    if {"net_margin", "ps", "pb"} <= set(d.columns):
+        m = _valid_ratio_mask(d, "ps") & _valid_ratio_mask(d, "pb") & d["net_margin"].notna()
+        s = d[m]
+        income = s["weight"] * s["net_margin"] / s["ps"]
+        book = s["weight"] / s["pb"]
+        _put("roe", m, income.sum(), book.sum())
+    return out
+
+
+def _estimates(d: pd.DataFrame) -> dict:
+    """Analyst consensus rolled up to the fund. Facts only; nothing when the
+    constituents predate estimate collection (old packs / snapshots).
+
+    est_rev_growth_<p>_lookthru: consensus growth weighted by owned TTM sales
+    (w/ps, as in `_lookthru`; TTM stands in for the base year), so a tiny base
+    cannot dominate. _med / _cov: over every holding with a consensus.
+    est_eps_*90*: next-FY EPS consensus now vs 90 days ago. Up/down shares are by
+    direction, so loss-makers count; the % median needs a positive 90-day base.
+    """
+    out: dict[str, float] = {}
+    total_w = float(d["weight"].sum())
+
+    def _share(rows: pd.Series, of: float) -> float:
+        return round(float(d.loc[rows, "weight"].sum()) / of, 3) if of else np.nan
+
+    for p in ("0y", "1y"):
+        col = f"est_rev_growth_{p}"
+        if col not in d.columns:
+            continue
+        known = d[col].notna() & d["weight"].notna()
+        out[f"{col}_med"] = round(float(d.loc[known, col].median()), 4) if known.any() else np.nan
+        out[f"{col}_cov"] = _share(known, total_w)
+        m = known & (_valid_ratio_mask(d, "ps") if "ps" in d.columns else False)
+        owned = d.loc[m, "weight"] / d.loc[m, "ps"]
+        lt = (owned * d.loc[m, col]).sum() / owned.sum() if m.any() else np.nan
+        out[f"{col}_lookthru"] = round(float(lt), 4)
+        out[f"{col}_lookthru_cov"] = _share(m, total_w)
+
+    if {"est_eps_1y", "est_eps_1y_90d"} <= set(d.columns):
+        now, before = d["est_eps_1y"], d["est_eps_1y_90d"]
+        m = now.notna() & before.notna() & d["weight"].notna()
+        covered = float(d.loc[m, "weight"].sum())
+        out["est_eps_up90_1y_share"] = _share(m & (now > before), covered)
+        out["est_eps_down90_1y_share"] = _share(m & (now < before), covered)
+        out["est_eps_rev90_1y_cov"] = _share(m, total_w)
+        pos = m & (before > 0)
+        rev = (now[pos] / before[pos] - 1).median() if pos.any() else np.nan
+        out["est_eps_rev90_1y_med"] = round(float(rev), 4)
+
+    for col in ("est_eps_up30_1y", "est_eps_down30_1y"):
+        if col in d.columns:
+            s = d[col].dropna()
+            out[f"{col}_n"] = int(s.sum()) if not s.empty else np.nan
     return out
 
 
@@ -192,12 +545,19 @@ def fund_fundamentals(ticker: str, cons: pd.DataFrame | None = None) -> dict:
         d = cons[cons["etf"] == ticker]
     else:
         d = cons  # already filtered, or empty
-    out: dict[str, object] = {"etf": ticker, "n_holdings": int(len(d))}
+    out: dict[str, object] = {
+        "etf": ticker,
+        "rollup_method": ROLLUP_METHOD,
+        "n_holdings": int(len(d)),
+    }
     if d.empty or "weight" not in d.columns:
         out["error"] = "no_holdings"
         return out
 
     out["weight_covered"] = round(float(d["weight"].sum()), 3)
+    if "ccy_mismatch" in d.columns:
+        mism = d["ccy_mismatch"].fillna(False).astype(bool)
+        out["ccy_mismatch_weight"] = round(float(d.loc[mism, "weight"].sum()), 4)
     for col in (
         "fwd_pe",
         "trail_pe",
@@ -211,6 +571,8 @@ def fund_fundamentals(ticker: str, cons: pd.DataFrame | None = None) -> dict:
         "roe",
     ):
         out.update(_rollup(d, col))
+    out.update(_lookthru(d))
+    out.update(_estimates(d))
 
     # Share of the basket that actually earns money — the single most useful
     # quality read for a thematic fund, and invisible in any headline multiple.
@@ -223,9 +585,17 @@ def fund_fundamentals(ticker: str, cons: pd.DataFrame | None = None) -> dict:
             out["n_profitable"] = int((known["net_margin"] > 0).sum())
 
     # Forward vs trailing P/E: <1 means the market expects earnings to GROW.
-    fwd, trail = out.get("fwd_pe_wt"), out.get("trail_pe_wt")
-    if fwd and trail and fwd > 0 and trail > 0:
-        out["fwd_over_trail_pe"] = round(fwd / trail, 3)
+    # Both sides are taken over the SAME holdings (valid forward AND trailing P/E);
+    # dividing two means built from different subsets measures nothing.
+    if {"fwd_pe", "trail_pe"} <= set(d.columns):
+        m = _valid_ratio_mask(d, "fwd_pe") & _valid_ratio_mask(d, "trail_pe")
+        if m.any():
+            dm = d[m]
+            ratio = _harmonic(dm["fwd_pe"], dm["weight"]) / _harmonic(dm["trail_pe"], dm["weight"])
+            out["fwd_over_trail_pe"] = round(ratio, 3)
+            out["fwd_over_trail_cov"] = round(
+                float(dm["weight"].sum()) / float(d["weight"].sum()), 3
+            )
 
     # Concentration — how much of the "fund" is really a single stock.
     w = d["weight"].sort_values(ascending=False)
@@ -234,9 +604,60 @@ def fund_fundamentals(ticker: str, cons: pd.DataFrame | None = None) -> dict:
     return out
 
 
-def fundamentals_table(tickers: list[str], with_constituents: bool = False):
-    """Fund-level fundamentals for several ETFs. Rows sorted by ticker (no ranking)."""
-    cons = pd.concat([constituents(t) for t in tickers], ignore_index=True)
+def fundamentals_table(
+    tickers: list[str],
+    with_constituents: bool = False,
+    *,
+    as_of: str | None = None,
+    max_workers: int = 6,
+    runs_dir: Path | str | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame] | pd.DataFrame:
+    """Fund-level fundamentals for several ETFs. Rows sorted by ticker (no ranking).
+
+    When `as_of` is provided, loads true point-in-time metrics from the closest
+    historical snapshot (run_date <= as_of), preventing look-ahead bias.
+    """
+    if as_of is not None:
+        snapshot = load_snapshot(as_of, runs_dir=runs_dir)
+        if snapshot is not None:
+            fund_df, cons_df, _ = snapshot
+            req_set = set(tickers)
+            sub_fund = fund_df[fund_df.index.isin(req_set)].sort_index()
+            sub_cons = (
+                cons_df[cons_df["etf"].isin(req_set)].reset_index(drop=True)
+                if not cons_df.empty and "etf" in cons_df.columns
+                else cons_df
+            )
+            return (sub_fund, sub_cons) if with_constituents else sub_fund
+
+        empty_fund = pd.DataFrame(index=pd.Index([], name="etf"))
+        return (empty_fund, pd.DataFrame()) if with_constituents else empty_fund
+
+    shared_cache: dict[tuple[str, bool], tuple[str, dict | None, str | None]] = {}
+    lock = _threading.Lock()
+
+    if len(tickers) <= 1 or max_workers <= 1:
+        cons_list = [constituents(t, max_workers=8, cache=shared_cache, lock=lock) for t in tickers]
+    else:
+        cons_list = [pd.DataFrame()] * len(tickers)
+        inner_workers = 4
+        with _ThreadPoolExecutor(max_workers=min(max_workers, len(tickers))) as executor:
+            future_to_idx = {
+                executor.submit(
+                    constituents,
+                    t,
+                    max_workers=inner_workers,
+                    cache=shared_cache,
+                    lock=lock,
+                ): i
+                for i, t in enumerate(tickers)
+            }
+            for future in _as_completed(future_to_idx):
+                idx = future_to_idx[future]
+                cons_list[idx] = future.result()
+
+    valid_cons = [c for c in cons_list if not c.empty]
+    cons = pd.concat(valid_cons, ignore_index=True) if valid_cons else pd.DataFrame()
     rows = [fund_fundamentals(t, cons=cons) for t in tickers]
     df = pd.DataFrame(rows).set_index("etf").sort_index()
     return (df, cons) if with_constituents else df
@@ -245,11 +666,17 @@ def fundamentals_table(tickers: list[str], with_constituents: bool = False):
 # Columns worth printing by default — growth and quality first, price last,
 # because business demand is the question this module exists to answer.
 SUMMARY_COLS = [
+    "rev_growth_lookthru",
     "rev_growth_wt",
     "rev_growth_med",
+    "earnings_growth_lookthru",
     "earnings_growth_wt",
+    "est_rev_growth_1y_lookthru",
+    "est_eps_up90_1y_share",
+    "est_eps_rev90_1y_med",
     "net_margin_wt",
     "gross_margin_wt",
+    "roe_lookthru",
     "roe_wt",
     "profitable_weight",
     "n_profitable",
@@ -257,6 +684,7 @@ SUMMARY_COLS = [
     "fwd_pe_wt",
     "trail_pe_wt",
     "fwd_over_trail_pe",
+    "fwd_over_trail_cov",
     "ev_ebitda_wt",
     "ps_wt",
     "ps_med",
@@ -265,7 +693,9 @@ SUMMARY_COLS = [
     "fwd_pe_nonpos_weight",
     "top1_weight",
     "top3_weight",
+    "ccy_mismatch_weight",
     "weight_covered",
+    "rollup_method",
 ]
 
 

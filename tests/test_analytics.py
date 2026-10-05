@@ -88,12 +88,91 @@ def test_chaikin_money_flow_bounds_and_extremes():
     assert cmf_rand.dropna().between(-1.0, 1.0).all()
 
 
+def test_volume_delta_mechanics():
+    high = _series([110.0, 110.0, 110.0, 100.0])
+    low = _series([100.0, 100.0, 100.0, 100.0])
+    close = _series([110.0, 100.0, 105.0, 100.0])  # High, Low, Mid, Flat
+    vol = _series([1000.0, 1000.0, 1000.0, 1000.0])
+
+    vd = ta.volume_delta(high, low, close, vol)
+    assert vd.iloc[0] == pytest.approx(1000.0)  # Close == High -> +1.0 * Vol
+    assert vd.iloc[1] == pytest.approx(-1000.0)  # Close == Low -> -1.0 * Vol
+    assert vd.iloc[2] == pytest.approx(0.0)  # Close == Mid -> 0.0
+    assert vd.iloc[3] == pytest.approx(0.0)  # High == Low -> 0.0
+
+
+def test_chaikin_money_flow_multi_and_inflection():
+    # 50 bars of distribution (Close == Low) followed by 20 bars of accumulation (Close == High)
+    n_dist = 50
+    n_accum = 20
+    n_total = n_dist + n_accum
+
+    high = _series([110.0] * n_total)
+    low = _series([100.0] * n_total)
+    close = _series([100.0] * n_dist + [110.0] * n_accum)
+    vol = _series([1000.0] * n_total)
+
+    res = ta.chaikin_money_flow_multi(high, low, close, vol, windows=(10, 20, 60))
+    assert "cmf10" in res and "cmf20" in res and "cmf60" in res and "cmf_delta_10_60" in res
+
+    # 10d: purely inside accumulation -> +1.0
+    assert res["cmf10"] == pytest.approx(1.0)
+    # 20d: purely inside accumulation -> +1.0
+    assert res["cmf20"] == pytest.approx(1.0)
+    # 60d: 40 bars of -1000 and 20 bars of +1000 -> (-40k + 20k) / 60k = -0.3333
+    assert res["cmf60"] == pytest.approx(-0.3333, abs=1e-3)
+    # Delta: 1.0 - (-0.3333) = +1.3333 (positive inflection / accumulation emerging)
+    assert res["cmf_delta_10_60"] == pytest.approx(1.3333, abs=1e-3)
+
+
+def test_chaikin_money_flow_multi_short_data():
+    # Only 15 bars of data -> window 60 cannot be calculated
+    n = 15
+    high = _series([110.0] * n)
+    low = _series([100.0] * n)
+    close = _series([110.0] * n)
+    vol = _series([500.0] * n)
+
+    res = ta.chaikin_money_flow_multi(high, low, close, vol, windows=(10, 20, 60))
+    assert res["cmf10"] == pytest.approx(1.0)
+    assert np.isnan(res["cmf20"])
+    assert np.isnan(res["cmf60"])
+    assert np.isnan(res["cmf_delta_10_60"])
+
+
 # --------------------------------------------------------------------- returns / risk
 def test_period_returns_linear():
     s = _series([100 * (1.001**i) for i in range(300)])
     out = ta.period_returns(s, windows={"1m": 21})
     assert out["ret_1m"] == pytest.approx(1.001**21 - 1, rel=1e-6)
     assert "ret_ytd" in out
+
+
+def test_period_returns_ytd_base_is_prior_year_close():
+    """YTD is measured from the last close of the prior year. Using the first bar
+    of the year dropped that session's return (SMH read 68.9% instead of 75.1%)."""
+    idx = pd.to_datetime(["2020-12-30", "2020-12-31", "2021-01-04", "2021-01-05"])
+    s = pd.Series([90.0, 100.0, 110.0, 121.0], index=idx)
+    assert ta.period_returns(s, windows={})["ret_ytd"] == pytest.approx(0.21)
+
+
+def test_period_returns_ytd_on_first_session_is_that_sessions_return():
+    idx = pd.to_datetime(["2020-12-30", "2020-12-31", "2021-01-04"])
+    s = pd.Series([90.0, 100.0, 110.0], index=idx)
+    assert ta.period_returns(s, windows={})["ret_ytd"] == pytest.approx(0.10)
+
+
+def test_period_returns_ytd_tz_aware_index_uses_prior_year_close():
+    idx = pd.to_datetime(["2020-12-31", "2021-01-04"]).tz_localize("America/New_York")
+    s = pd.Series([100.0, 105.0], index=idx)
+    assert ta.period_returns(s, windows={})["ret_ytd"] == pytest.approx(0.05)
+
+
+def test_period_returns_ytd_for_fund_listed_this_year_starts_at_first_close():
+    """No prior-year close exists: measured from the fund's first close."""
+    idx = pd.to_datetime(["2021-03-01", "2021-03-02", "2021-03-03"])
+    s = pd.Series([20.0, 22.0, 25.0], index=idx)
+    assert ta.period_returns(s, windows={})["ret_ytd"] == pytest.approx(0.25)
 
 
 def test_period_returns_tz_aware_index_ok():
@@ -115,6 +194,36 @@ def test_dist_from_high_zero_at_high():
 def test_ann_vol_zero_for_flat_series():
     s = _series([100] * 100)
     assert ta.ann_vol(s) == pytest.approx(0.0)
+
+
+def _from_returns(rets, start=100.0):
+    return _series(start * np.cumprod(np.r_[1.0, 1.0 + np.asarray(rets, dtype=float)]))
+
+
+def test_sortino_uses_target_downside_deviation_over_all_days():
+    """Downside deviation = sqrt(mean(min(excess, 0)^2)) over EVERY day, not the
+    stdev of the losing days (which made ITB read -1.34 instead of -1.05).
+
+    Daily returns +2%, -1%, +3%, -2%: mean 0.5%; squared shortfalls average
+    (0.01^2 + 0.02^2) / 4 = 0.000125, so Sortino = 0.005 / sqrt(0.000125) * sqrt(252)
+    = sqrt(0.2 * 252)."""
+    px = _from_returns([0.02, -0.01, 0.03, -0.02] * 25)
+    assert ta.sortino(px) == pytest.approx(np.sqrt(0.2 * 252), rel=1e-9)
+
+
+def test_sortino_subtracts_the_cash_rate_before_measuring_shortfall():
+    """rf = 0.1%/day: excess returns are +1.9%, -1.1%, +2.9%, -2.1%; both the mean
+    and the shortfalls are measured on those, not on the raw returns."""
+    rets = np.array([0.02, -0.01, 0.03, -0.02] * 25)
+    rf_daily = 0.001
+    ex = rets - rf_daily
+    expected = ex.mean() / np.sqrt(np.mean(np.minimum(ex, 0.0) ** 2)) * np.sqrt(252)
+    px = _from_returns(rets)
+    assert ta.sortino(px, rf_annual=rf_daily * 252) == pytest.approx(expected, rel=1e-9)
+
+
+def test_sortino_nan_when_no_day_falls_short():
+    assert np.isnan(ta.sortino(_from_returns([0.01, 0.02] * 30)))
 
 
 # --------------------------------------------------------------------- structure / RS
@@ -211,3 +320,15 @@ def test_obv_trend_multi_detects_stale_long_window():
     out = ta.obv_trend_multi(close, vol, windows=(21, 126))
     assert out["obv_trend_21d"] > 0  # recent accumulation
     assert out["obv_trend_126d"] < 0  # stale distribution
+
+
+def test_iso_date_normalizes_valid_dates():
+    assert ta.iso_date("2026-09-05") == "2026-09-05"
+    assert ta.iso_date("20260905") == "2026-09-05"
+
+
+@pytest.mark.parametrize("bad", ["2026-9-5", "09/05/2026", "2026-13-01", ""])
+def test_iso_date_rejects_ambiguous_input(bad):
+    """Unpadded dates compare wrongly as strings: '2026-09-26' <= '2026-9-5'."""
+    with pytest.raises(ValueError):
+        ta.iso_date(bad)

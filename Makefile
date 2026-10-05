@@ -3,7 +3,7 @@ PY := .venv/bin/python
 PIP := .venv/bin/pip
 T ?= URNM
 
-.PHONY: help setup test lint fmt brief macro collect fundamentals profile nb clean
+.PHONY: help setup test lint fmt brief macro collect fundamentals profile nb clean query sync-db app
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -46,7 +46,16 @@ nb: ## execute notebooks/cio_analysis.ipynb headless
 	cd notebooks && ../$(PY) -m jupyter nbconvert --to notebook --execute --inplace \
 	  cio_analysis.ipynb --ExecutePreprocessor.timeout=300
 
+query: ## run SQL via DuckDB: make query SQL="SELECT * FROM latest_facts LIMIT 5"
+	$(PY) src/db.py "$(SQL)"
+
+sync-db: ## sync historical analysis/runs into DuckDB Parquet store
+	$(PY) src/db.py --sync
+
+app: ## Streamlit dashboard (holdings + evidence pack) at http://localhost:8501
+	$(PY) -m streamlit run src/dashboard.py --server.headless true --server.address 127.0.0.1 --browser.gatherUsageStats false
+
 clean: ## remove caches and generated data (keeps config/ + notebooks/)
 	find . -name __pycache__ -not -path './.venv/*' -exec rm -rf {} + 2>/dev/null || true
-	rm -rf .pytest_cache .ruff_cache data/.cache
-	rm -f data/*.csv data/*.parquet data/*.json data/*.md data/*.meta.json
+	rm -rf .pytest_cache .ruff_cache data/.cache data/parquet
+	rm -f data/*.csv data/*.parquet data/*.json data/*.md data/*.meta.json data/*.duckdb*

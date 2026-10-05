@@ -44,9 +44,15 @@ job, done from the tables the code produces.
 | `src/macro.py` | `snapshot(as_of=None)` — yield/curve/DXY/VIX/credit/commodity levels + changes + arithmetic spreads. No regime call. |
 | `src/schemas.py` | pandera schemas; `collect` validates its OHLCV input and fact-table output |
 | `src/digest.py` | `facts_digest()` / `macro_digest()` — compact markdown + units legend for prompts |
-| `src/runmeta.py` | provenance sidecar (`.meta.json`): utc time, lib versions, git sha, `as_of` |
+| `src/runmeta.py` | provenance sidecar (`.meta.json`): utc time, lib versions, git sha, `git_dirty`, `as_of` |
+| `src/fred.py` | FRED macro series (list in `config/run.yaml` `fred_series`) merged into `macro.snapshot` |
+| `src/dashboard.py` | **web view** (`make app`, Streamlit). Display only: broker positions + the selected evidence pack. Never scores or ranks. |
+| `src/holdings.py` | owner's broker positions from `config/holdings.yaml` + arithmetic on them (value, P&L, weight). Facts only. |
+| `src/runs.py` | discover + load completed `analysis/runs/<date>/` packs; `facts_history()` for one metric across runs. Read-only. |
+| `src/db.py` | DuckDB SQL over the Parquet copy of every live run (`make query`, `make sync-db`) |
 | `src/data_fetcher.py` | generic OHLCV downloader + disk cache; general-purpose |
 | `config/watchlist.yaml` | **editable ETF list** — pure data, `ticker` + your tags. Edit freely. |
+| `config/holdings.yaml` | **what the owner actually holds** — hand-recorded broker positions, dated `as_of`. Read by `src/holdings.py` / the dashboard only. |
 | `config/run.yaml` | run params — periods, windows, RRG, benchmarks, macro proxies, cache TTL |
 | `config/etf_universe.py` | thin YAML loader (`ETF_UNIVERSE`, `RUN_CONFIG`, `universe_tickers()`, …) |
 | `notebooks/` | `demo.ipynb` (data_fetcher), `cio_analysis.ipynb` (evidence pack) |
@@ -57,7 +63,7 @@ job, done from the tables the code produces.
 | `tests/` | pytest — analytics, fundamentals roll-up, schemas, config; offline |
 | `prompts/cio-etf-brief.md` | **reusable analysis prompt** — no dates or findings baked in |
 | `analysis/runs/<date>/` | dated evidence packs, never overwritten |
-| `Makefile` | `setup / test / lint / fmt / brief / macro / collect / fundamentals / profile / nb` |
+| `Makefile` | `setup / test / lint / fmt / brief / macro / collect / fundamentals / profile / nb / query / sync-db` |
 | `data/` | generated output + cache. Git-ignored. |
 
 ## CIO sub-sector ETF workflow
@@ -70,6 +76,7 @@ make macro ARGS="--md"                            # macro measurements, markdown
 make collect                                      # price/trend facts only
 make profile T=GDXJ                               # deep profile per fund
 jupyter lab notebooks/cio_analysis.ipynb          # charts
+make app                                          # Streamlit dashboard: holdings + evidence pack, localhost:8501
 ```
 
 Past runs live in `analysis/runs/<date>/` and are never overwritten — don't quote

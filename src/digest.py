@@ -9,18 +9,30 @@ from __future__ import annotations
 
 import pandas as pd
 
-# Units / meaning per column. Key is an exact column name, or a `prefix*` glob.
-# Keep in sync with collect.py.
+# Units / meaning per column. Key is an exact column name, a `prefix*` glob or a
+# `*suffix` glob. Covers facts.csv, fundamentals.csv and constituents.csv;
+# tests/test_digest.py fails when a pipeline column has no entry.
 METRIC_LEGEND: dict[str, str] = {
+    # ---- identity / tags (config/watchlist.yaml, not computed)
+    "name": "fund name (watchlist tag)",
+    "sub_sector": "your sub-sector tag from config/watchlist.yaml (not computed)",
+    "group": "your group tag from config/watchlist.yaml (not computed)",
+    "benchmark": "ETF that rs_* and rrg_* are measured against (watchlist tag)",
+    "error": "why a row has no metrics: no_price_data | no_data_as_of (facts), no_holdings (fundamentals)",
+    "facts_error": "yfinance error text from the fund-facts call; those columns are empty",
+    # ---- price / trend / momentum (facts.csv)
+    "facts_method": "formula version of the row: v2 (current; ret_ytd from prior-year close, Sortino over target downside deviation) | v1 (packs up to 2026-10-02). Never compare ret_ytd / sortino_1y across methods",
     "quote_date": "date of the last price bar used (YYYY-MM-DD)",
     "close": "last close, fund currency",
-    "ret_*": "trailing total return, DECIMAL (0.12 = +12%); ret_ytd = year-to-date",
+    "ret_*": "trailing total return, DECIMAL (0.12 = +12%); ret_ytd = since the prior year's last close (first close for a fund listed this year)",
     "rs_*": "change in price/benchmark ratio over the window, decimal",
     "rrg_ratio": "RRG RS-Ratio, ~100-centred (>100 = outperforming benchmark trend)",
     "rrg_momentum": "RRG RS-Momentum, ~100-centred (>100 = RS-Ratio rising)",
     "rrg_quadrant": "leading | weakening | lagging | improving (geometric region only)",
     "close_over_sma*": "(close / SMA) - 1, decimal",
+    "sma*": "simple moving average of close over N bars (sma200 = 200 bars), price units",
     "sma50_above_sma200": "boolean fact",
+    "last_ma_cross_date": "date of the most recent 50/200 SMA cross (YYYY-MM-DD); empty if none",
     "last_ma_cross_dir": "direction of the most recent 50/200 SMA cross: up | down | None",
     "last_ma_cross_days_since": "trading days since that cross",
     "rsi14": "Wilder RSI(14), 0-100",
@@ -30,7 +42,7 @@ METRIC_LEGEND: dict[str, str] = {
     "cagr_period": "CAGR over the full pulled history, decimal",
     "dist_from_252d_high": "(close / 252d high) - 1, decimal (0 = at the high)",
     "sharpe_1y": "annualised Sharpe, last 252d, rf = run.yaml risk_free_annual",
-    "sortino_1y": "annualised Sortino (downside deviation only), last 252d",
+    "sortino_1y": "annualised Sortino, last 252d: mean excess / sqrt(mean(min(excess,0)^2)) over all days, rf = run.yaml risk_free_annual",
     "vol_ratio_21_252": "21d realised vol / 252d realised vol (>1 = livelier than its own norm)",
     "avg_dollar_vol_20d": "average daily dollar turnover, last 20 bars, USD",
     "dollar_vol_20d_vs_63d": "20d avg dollar volume vs 63d avg, decimal (participation trend)",
@@ -39,12 +51,77 @@ METRIC_LEGEND: dict[str, str] = {
     "obv_trend_*": "OBV change over N days / (avg volume x N); >0 = volume skewed to up days. COMPARE the 10/21/63d windows — a sign flip from long to short means the long window is a STALE signal (old decline), not a current one",
     "atr_pct": "ATR(14) as a fraction of price (volatility per bar)",
     "cmf*": "Chaikin Money Flow over N days (-1.0 to 1.0; >0 = net buying accumulation / inflow, <0 = distribution / outflow)",
+    "cmf_delta_*": "spread of short CMF minus long CMF (>0 = accelerating net inflow / positive inflection)",
+    "beta_tnx*": "factor beta of ETF returns to US 10Y Treasury yield (^TNX) daily % changes over 252d",
+    "beta_dxy*": "factor beta of ETF returns to US Dollar Index (DX-Y.NYB) daily returns over 252d",
+    "beta_wti*": "factor beta of ETF returns to WTI crude oil (CL=F) daily returns over 252d",
+    "macro_r2*": "R-squared coefficient of determination (0-1) explained by the 3 macro factors (TNX, DXY, WTI) over 252d",
     "band_low_120d": "min price over last 120 bars",
     "band_high_120d": "max price over last 120 bars",
     "pivots_below": "mechanical swing pivot prices below the last close",
     "pivots_above": "mechanical swing pivot prices above the last close",
+    # ---- fund facts (yfinance snapshot TODAY; skipped for --as-of runs)
+    "price": "last price from yfinance fast_info; can be newer than `close` (the daily bar)",
+    "yr_high": "52-week high from yfinance fast_info, price units",
+    "yr_low": "52-week low from yfinance fast_info, price units",
     "aum": "fund total assets, USD",
-    "expense_ratio": "annual net expense ratio, decimal",
+    "expense_ratio": "annual net expense ratio in PERCENT points as yfinance reports it (0.75 = 0.75%/yr), NOT a decimal",
+    "category": "yfinance fund category (vendor text, not computed)",
+    "yield": "trailing distribution yield, decimal (0.016 = 1.6%)",
+    "nav_price": "net asset value per share as reported via yfinance, fund currency",
+    # ---- constituent roll-up (fundamentals.csv). Holdings = yfinance top_holdings
+    # (usually the top 10), so every figure describes that slice, not the whole fund.
+    "rollup_method": "how multiples were aggregated: v2-harmonic (current) | v1-arithmetic (older packs). Never compare values across methods",
+    "n_holdings": "number of listed holdings the roll-up is built from",
+    "weight_covered": "fraction of the FUND held by the listed holdings (0.43 = 43%)",
+    "ccy_mismatch_weight": "fund weight in listed holdings whose quote and reporting currencies differ; excluded from ps/pb/ev_ebitda",
+    "fwd_pe*": "forward P/E (price / forward EPS) of the holdings",
+    "trail_pe*": "trailing P/E (price / TTM EPS) of the holdings",
+    "pb*": "price / book of the holdings",
+    "ps*": "price / TTM sales of the holdings",
+    "ev_ebitda*": "enterprise value / EBITDA of the holdings",
+    "net_margin*": "net income / revenue, decimal",
+    "gross_margin*": "gross profit / revenue, decimal",
+    "rev_growth*": "revenue growth, most recent quarter vs a year earlier (yfinance revenueGrowth; not TTM), decimal",
+    "earnings_growth*": "earnings growth, most recent quarter vs a year earlier (yfinance earningsGrowth; not TTM), decimal",
+    "roe*": "return on equity, decimal",
+    "*_wt": "weight-averaged over holdings with a valid value: HARMONIC mean for multiples (P/E, P/B, P/S, EV/EBITDA), arithmetic for growth, margins, ROE — for growth and ROE one small-base or negative-equity holding can define it; read *_lookthru",
+    "*_lookthru": "growth / ROE of what the fund OWNS (w/ps of sales, w/trail_pe of earnings, w*net_margin/ps of income, w/pb of book), summed: growth = sum(owned now)/sum(owned a year ago) - 1, i.e. growth weighted by owned PRIOR size, so a tiny base cannot dominate. earnings_growth only over holdings with positive earnings now and a year ago; ROE keeps loss-makers, drops negative book (pb_nonpos). Revenue and ROE drop currency-mismatched holdings (their ps/pb mix currencies); earnings keeps them, as the P/E roll-up does. One-off quarters (NTNX EPS +3,100%) still pass through — compare with *_med",
+    "*_med": "unweighted median over the same holdings as *_wt",
+    "*_cov": "share of the LISTED holdings' weight that has a valid value (not a share of the fund)",
+    "*_nonpos": "COUNT of holdings with a zero/negative multiple (loss-makers), excluded from *_wt and *_med",
+    "*_nonpos_weight": "fund weight of those zero/negative-multiple holdings — read next to *_wt, which describes only the profitable rest",
+    "*_invalid": "COUNT of holdings excluded as data errors: P/E below 1, or a currency mismatch for ps/pb/ev_ebitda",
+    # analyst consensus (yfinance earningsTrend). TODAY's consensus, no history:
+    # --as-of packs carry it only from the snapshot's constituents.csv
+    "est_rev_growth_*": "analyst consensus revenue growth, decimal: 0y = current fiscal year vs last FY actual, 1y = next FY vs current-FY consensus. Holdings with no analysts or a zero base excluded. _lookthru weights each by owned TTM sales (w/ps; currency-mismatched holdings dropped), so a tiny base cannot dominate; _med/_cov cover every holding with a consensus",
+    "est_eps_1y": "holding's consensus EPS for the next fiscal year, today, estimate currency",
+    "est_eps_1y_90d": "the same next-FY EPS consensus as it stood 90 days ago",
+    "est_eps_up30_1y": "count of analysts who RAISED the holding's next-FY EPS estimate in the last 30 days",
+    "est_eps_down30_1y": "count of analysts who CUT the holding's next-FY EPS estimate in the last 30 days",
+    "est_eps_up30_1y_n": "est_eps_up30_1y summed over the listed holdings (analyst revisions, not holdings)",
+    "est_eps_down30_1y_n": "est_eps_down30_1y summed over the listed holdings (analyst revisions, not holdings)",
+    "est_eps_up90_1y_share": "share of the covered weight whose next-FY EPS consensus is HIGHER than 90 days ago (by direction, so loss-makers count)",
+    "est_eps_down90_1y_share": "share of the covered weight whose next-FY EPS consensus is LOWER than 90 days ago; up + down < 1 when some are unchanged",
+    "est_eps_rev90_1y_med": "median % change of next-FY EPS consensus over 90 days, holdings with positive EPS 90 days ago, decimal",
+    "est_eps_rev90_1y_cov": "share of the listed holdings' weight with an EPS consensus now and 90 days ago",
+    "profitable_weight": "fund weight in listed holdings with net margin > 0",
+    "profitable_share_of_covered": "profitable_weight / weight of holdings with a known net margin (0-1)",
+    "n_profitable": "count of listed holdings with net margin > 0",
+    "fwd_over_trail_pe": "harmonic forward P/E / harmonic trailing P/E over the SAME holdings (<1 = EPS expected to rise)",
+    "fwd_over_trail_cov": "share of the listed holdings' weight in that matched set",
+    "top1_weight": "fund weight of the largest listed holding",
+    "top3_weight": "fund weight of the three largest listed holdings",
+    # ---- holding rows (constituents.csv)
+    "etf": "fund the holding belongs to",
+    "symbol": "holding ticker as resolved for yfinance",
+    "holding": "holding name",
+    "weight": "holding's weight in the fund, decimal",
+    "market_cap": "holding market cap, quote currency",
+    "revenue": "holding TTM revenue, reporting currency",
+    "currency": "holding quote currency",
+    "financial_currency": "holding reporting currency",
+    "ccy_mismatch": "boolean: currency != financial_currency",
 }
 
 
@@ -54,9 +131,18 @@ def _legend_for(cols: list[str]) -> dict[str, str]:
         if key.endswith("*"):
             if any(c.startswith(key[:-1]) for c in cols):
                 hits[key] = text
+        elif key.startswith("*"):
+            if any(c.endswith(key[1:]) for c in cols):
+                hits[key] = text
         elif key in cols:
             hits[key] = text
     return hits
+
+
+def column_help(col: str) -> str | None:
+    """Units/meaning of one column from METRIC_LEGEND, exact key first; None if unexplained."""
+    hits = _legend_for([col])
+    return hits.get(col) or next(iter(hits.values()), None)
 
 
 _DEFAULT_COLS = [
@@ -84,6 +170,8 @@ _DEFAULT_COLS = [
     "dollar_vol_20d_vs_63d",
     "obv_trend_21d",
     "obv_trend_63d",
+    "cmf20",
+    "cmf_delta_10_60",
 ]
 
 _PCT_COLS = {
@@ -105,12 +193,16 @@ _PCT_COLS = {
     "max_dd_1y",
     "cagr_period",
     "dist_from_252d_high",
-    "expense_ratio",
     "dollar_vol_20d_vs_63d",
     "vol_last_vs_20d",
     "vol_20d_vs_252d",
     "atr_pct",
 }
+
+
+def is_pct_col(col: str) -> bool:
+    """True when `col` holds a DECIMAL fraction that is shown as a percent (0.12 -> +12%)."""
+    return col in _PCT_COLS
 
 
 def _fmt(col: str, v) -> str:

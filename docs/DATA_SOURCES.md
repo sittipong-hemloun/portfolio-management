@@ -17,7 +17,8 @@ calls them directly and merges results. Simulated "today" in this environment is
 
 | Source | Where | Status | Use for |
 |--------|-------|--------|---------|
-| **yfinance** `1.7.0` | venv (`.venv`) | ✅ working | prices, OHLCV history, fund holdings, sector weights, AUM, expense ratio, fast_info. Consumed by `analytics.py` (indicator math), `collect.py` (fact table), `fund_profile.py`, `macro.py`. |
+| **yfinance** `1.7.0` | venv (`.venv`) | ✅ working | prices, OHLCV history, fund holdings, sector weights, AUM, expense ratio, fast_info, analyst consensus per holding (`revenue_estimate` / `eps_trend` / `eps_revisions`, one earningsTrend call; thin or empty for small non-US names, e.g. 7610.TW). Consumed by `analytics.py` (indicator math), `collect.py` (fact table), `fund_profile.py`, `macro.py`. |
+| **FRED (St. Louis Fed)** | venv (`src/fred.py`) | ✅ working (keyless) | Official macro series: Fed Funds (`DFF`), M2 (`M2SL`), 5Y/10Y Breakeven Inflation (`T5YIE`, `T10YIE`), Financial Stress (`STLFSI4`), High Yield OAS Spread (`BAMLH0A0HYM2`). Keyless via `curl_cffi` + optional `FRED_API_KEY`. Consumed by `macro.py`. |
 
 ## MCP tools (agent-side)
 

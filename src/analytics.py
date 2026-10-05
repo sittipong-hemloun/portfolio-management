@@ -9,11 +9,24 @@ Takes a pandas Series/DataFrame of prices (DatetimeIndex, ascending). No network
 
 from __future__ import annotations
 
+from datetime import date
+
 import numpy as np
 import pandas as pd
 
 # Calendar constant, not a tunable: US equity trading days per year.
 TRADING_DAYS = 252
+
+# Stamped on every fact row (`facts_method`). v2 measures ret_ytd from the prior
+# year's close and sortino_1y with the target downside deviation over all days;
+# v1 packs used the year's first bar and the stdev of losing days only. Values
+# from different methods must not be compared.
+FACTS_METHOD = "v2"
+# Packs written before the column existed (up to 2026-10-02).
+LEGACY_FACTS_METHOD = "v1"
+# Fact columns whose formula differs between methods; a history of these must
+# not mix methods. Every other column is comparable across all packs.
+METHOD_DEPENDENT_FACTS = frozenset({"ret_ytd", "sortino_1y"})
 
 # Conventional trailing windows in trading days. Override by passing your own.
 DEFAULT_RETURN_WINDOWS: dict[str, int] = {
@@ -42,6 +55,17 @@ def as_of(px, when: str | pd.Timestamp | None):
     elif idx_tz is None and ts.tz is not None:
         ts = ts.tz_localize(None)
     return px.loc[px.index <= ts]
+
+
+def iso_date(s: str) -> str:
+    """Validate a cutoff date and return it as zero-padded YYYY-MM-DD.
+
+    Run folders are named YYYY-MM-DD and compared as strings, so an unpadded
+    '2026-9-5' would sort after every 2026-0x folder and pull in later data.
+    Raises ValueError on anything that is not an ISO calendar date. Use it as the
+    argparse `type=` for every --as-of flag.
+    """
+    return date.fromisoformat(s).isoformat()
 
 
 # --------------------------------------------------------------------- moving avgs
@@ -125,11 +149,12 @@ def period_returns(px: pd.Series, windows: dict[str, int] | None = None) -> dict
     for label, days in windows.items():
         if len(px) > days:
             out[f"ret_{label}"] = last / px.iloc[-days - 1] - 1
+    # YTD base = last close of the prior year. A fund listed this year has none,
+    # so its YTD runs from its first close.
     last_ts = px.index[-1]
     jan1 = pd.Timestamp(year=last_ts.year, month=1, day=1, tz=getattr(last_ts, "tz", None))
-    ytd_base = px[px.index >= jan1]
-    if not ytd_base.empty:
-        out["ret_ytd"] = last / ytd_base.iloc[0] - 1
+    prior = px[px.index < jan1]
+    out["ret_ytd"] = last / (prior.iloc[-1] if not prior.empty else px.iloc[0]) - 1
     return out
 
 
@@ -172,14 +197,17 @@ def sharpe(px: pd.Series, rf_annual: float = 0.0, trading_days: int = TRADING_DA
 
 
 def sortino(px: pd.Series, rf_annual: float = 0.0, trading_days: int = TRADING_DAYS) -> float:
-    """Annualised Sortino — same as Sharpe but only downside deviation in the denominator."""
+    """Annualised Sortino: mean excess return over the target downside deviation.
+
+    Downside deviation = sqrt(mean(min(excess, 0)^2)) over EVERY day — days
+    above the cash rate count as zero shortfall. NaN when no day falls short.
+    """
     r = px.pct_change().dropna()
     if r.empty:
         return float("nan")
     excess = r - rf_annual / trading_days
-    downside = excess[excess < 0]
-    dd = downside.std()
-    if dd is None or dd == 0 or np.isnan(dd):
+    dd = float(np.sqrt((excess.clip(upper=0.0) ** 2).mean()))
+    if dd == 0 or np.isnan(dd):
         return float("nan")
     return float(excess.mean() / dd * np.sqrt(trading_days))
 
@@ -250,6 +278,26 @@ def obv_trend_multi(
     return {f"obv_trend_{w}d": obv_trend(close, volume, w) for w in windows}
 
 
+def volume_delta(
+    high: pd.Series,
+    low: pd.Series,
+    close: pd.Series,
+    volume: pd.Series,
+) -> pd.Series:
+    """Estimated bar-level Net Volume Delta using Close Location Value (CLV * Volume).
+
+    CLV = ((Close - Low) - (High - Close)) / (High - Low)
+    When High == Low, CLV is 0.0.
+    Volume Delta (Money Flow Volume) = CLV * Volume
+    Positive = net buying pressure; negative = net selling pressure.
+    Mechanical fact.
+    """
+    hl = high - low
+    clv = ((close - low) - (high - close)) / hl.replace(0.0, np.nan)
+    clv = clv.fillna(0.0)
+    return (clv * volume).rename("volume_delta")
+
+
 def chaikin_money_flow(
     high: pd.Series,
     low: pd.Series,
@@ -257,23 +305,64 @@ def chaikin_money_flow(
     volume: pd.Series,
     window: int = 20,
 ) -> pd.Series:
-    """Chaikin Money Flow (CMF): rolling sum of Money Flow Volume / rolling sum of Volume.
+    """Chaikin Money Flow (CMF): rolling sum of Volume Delta / rolling sum of Volume.
 
     CLV (Close Location Value) = ((Close - Low) - (High - Close)) / (High - Low)
     When High == Low, CLV is 0.0.
-    MFV (Money Flow Volume) = CLV * Volume
-    CMF = rolling_sum(MFV, window) / rolling_sum(Volume, window)
+    Volume Delta (Money Flow Volume) = CLV * Volume
+    CMF = rolling_sum(Volume Delta, window) / rolling_sum(Volume, window)
 
     Bounded in [-1.0, 1.0]. Positive = net buying accumulation; negative = distribution.
     Facts only.
     """
-    hl = high - low
-    clv = ((close - low) - (high - close)) / hl.replace(0.0, np.nan)
-    clv = clv.fillna(0.0)
-    mfv = clv * volume
+    vd = volume_delta(high, low, close, volume)
     vol_sum = volume.rolling(window).sum()
-    cmf = mfv.rolling(window).sum() / vol_sum.replace(0.0, np.nan)
+    cmf = vd.rolling(window).sum() / vol_sum.replace(0.0, np.nan)
     return cmf.rename("cmf")
+
+
+def chaikin_money_flow_multi(
+    high: pd.Series,
+    low: pd.Series,
+    close: pd.Series,
+    volume: pd.Series,
+    windows: tuple[int, ...] = (10, 20, 60),
+) -> dict[str, float]:
+    """Chaikin Money Flow across multiple horizons + short-vs-long flow spread.
+
+    A single window hides regime changes. For instance, a fund can show distribution
+    over 60 days because of an older downtrend, while the last 10 days show aggressive
+    accumulation (inflow inflection).
+
+    Returns:
+        dict containing:
+          - f"cmf{w}" for each window in windows
+          - f"cmf_delta_{min_w}_{max_w}" representing short CMF minus long CMF spread.
+    """
+    out: dict[str, float] = {}
+    cmf_vals: dict[int, float] = {}
+    for w in windows:
+        cmf_s = chaikin_money_flow(high, low, close, volume, window=w).dropna()
+        if not cmf_s.empty:
+            val = round(float(cmf_s.iloc[-1]), 4)
+            out[f"cmf{w}"] = val
+            cmf_vals[w] = val
+        else:
+            out[f"cmf{w}"] = float("nan")
+
+    if windows:
+        min_w, max_w = min(windows), max(windows)
+        if (
+            min_w in cmf_vals
+            and max_w in cmf_vals
+            and pd.notna(cmf_vals[min_w])
+            and pd.notna(cmf_vals[max_w])
+        ):
+            out[f"cmf_delta_{min_w}_{max_w}"] = round(cmf_vals[min_w] - cmf_vals[max_w], 4)
+        else:
+            out[f"cmf_delta_{min_w}_{max_w}"] = float("nan")
+
+    return out
 
 
 # --------------------------------------------------------------------- structure
@@ -388,3 +477,125 @@ def rrg_coordinates(
         "momentum_window": momentum_window,
         "trail": trail,
     }
+
+
+# --------------------------------------------------------------------- factor beta & macro decomposition
+def factor_beta(
+    y: pd.Series | pd.DataFrame,
+    factor: pd.Series | pd.DataFrame,
+    window: int = 252,
+) -> float | None:
+    """Univariate beta of `y` against `factor` over the trailing `window` trading days.
+
+    Calculates Cov(R_y, R_factor) / Var(R_factor) on daily returns.
+    Returns None if insufficient data or factor variance is zero.
+    """
+    if isinstance(y, pd.DataFrame):
+        y = y.iloc[:, 0]
+    if isinstance(factor, pd.DataFrame):
+        factor = factor.iloc[:, 0]
+
+    y_ser = y.copy()
+    f_ser = factor.copy()
+
+    # Align tz-awareness
+    y_tz = getattr(y_ser.index, "tz", None)
+    f_tz = getattr(f_ser.index, "tz", None)
+    if y_tz is not None and f_tz is None:
+        y_ser.index = y_ser.index.tz_localize(None)
+    elif y_tz is None and f_tz is not None:
+        f_ser.index = f_ser.index.tz_localize(None)
+    elif y_tz is not None and f_tz is not None and y_tz != f_tz:
+        y_ser.index = y_ser.index.tz_convert(f_tz)
+
+    df = pd.DataFrame({"y": y_ser, "f": f_ser}).dropna()
+    if len(df) < min(window, 20):
+        return None
+    sub = df.tail(window + 1)
+    ret = sub.pct_change().dropna()
+    if len(ret) < 20:
+        return None
+    var_f = float(ret["f"].var())
+    if var_f == 0 or np.isnan(var_f):
+        return None
+    cov = float(ret["y"].cov(ret["f"]))
+    return round(cov / var_f, 4)
+
+
+def macro_beta_decomposition(
+    y: pd.Series | pd.DataFrame,
+    factors: pd.DataFrame,
+    window: int = 252,
+) -> dict[str, float | None]:
+    """Multivariate OLS beta decomposition of `y` daily returns on macro factor daily returns.
+
+    Regresses:
+        R_y = alpha + sum(beta_k * R_factor_k) + epsilon
+
+    Factors typically include:
+        tnx: ^TNX (US 10Y Yield)
+        dxy: DX-Y.NYB (US Dollar Index)
+        wti: CL=F (WTI Crude Oil)
+
+    Returns a dict mapping factor column names to their marginal betas, plus 'macro_r2'
+    (coefficient of determination). All values are numbers only (no interpretation).
+    """
+    out: dict[str, float | None] = {col: None for col in factors.columns}
+    out["macro_r2"] = None
+
+    if isinstance(y, pd.DataFrame):
+        y = y.iloc[:, 0]
+
+    y_ser = y.copy()
+    f_df = factors.copy()
+
+    # Align tz-awareness
+    y_tz = getattr(y_ser.index, "tz", None)
+    f_tz = getattr(f_df.index, "tz", None)
+    if y_tz is not None and f_tz is None:
+        y_ser.index = y_ser.index.tz_localize(None)
+    elif y_tz is None and f_tz is not None:
+        f_df.index = f_df.index.tz_localize(None)
+    elif y_tz is not None and f_tz is not None and y_tz != f_tz:
+        y_ser.index = y_ser.index.tz_convert(f_tz)
+
+    y_ser.name = "y"
+    df = pd.concat([y_ser, f_df], axis=1).dropna()
+    if len(df) < min(window, 30):
+        return out
+
+    sub = df.tail(window + 1)
+    ret = sub.pct_change().dropna()
+    if len(ret) < 30:
+        return out
+
+    # Guard against zero variance in any factor
+    for col in factors.columns:
+        if ret[col].var() == 0:
+            return out
+
+    y_arr = ret["y"].values
+    x_mat = ret[factors.columns].values
+    n = len(y_arr)
+    # Add intercept column of ones
+    x_mat = np.column_stack([np.ones(n), x_mat])
+
+    try:
+        coeffs, residuals, _, _ = np.linalg.lstsq(x_mat, y_arr, rcond=None)
+        for i, col in enumerate(factors.columns):
+            out[col] = round(float(coeffs[i + 1]), 4)
+
+        ss_tot = float(np.sum((y_arr - np.mean(y_arr)) ** 2))
+        if ss_tot > 0 and len(residuals) > 0:
+            ss_res = float(residuals[0])
+            r2 = max(0.0, min(1.0, 1.0 - (ss_res / ss_tot)))
+            out["macro_r2"] = round(r2, 4)
+        elif ss_tot > 0:
+            y_pred = x_mat @ coeffs
+            ss_res = float(np.sum((y_arr - y_pred) ** 2))
+            r2 = max(0.0, min(1.0, 1.0 - (ss_res / ss_tot)))
+            out["macro_r2"] = round(r2, 4)
+    except Exception:
+        pass
+
+    return out

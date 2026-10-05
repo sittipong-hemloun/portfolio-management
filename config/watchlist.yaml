@@ -152,6 +152,11 @@ watchlist:
   sub_sector: Data-center REITs + digital infrastructure
   group: ai_automation
   benchmark: XLRE
+- ticker: AIS
+  name: VistaShares Artificial Intelligence Supercycle ETF
+  sub_sector: AI supercycle hardware & infrastructure
+  group: ai_automation
+  benchmark: XLK
 - ticker: WGMI
   name: CoinShares Valkyrie Bitcoin Miners
   sub_sector: Bitcoin mining equities
@@ -332,3 +337,38 @@ watchlist:
   sub_sector: Diversified metals + mining (equal-weight)
   group: materials_niche
   benchmark: XLB
+- ticker: SH
+  name: ProShares Short S&P500
+  sub_sector: Inverse S&P 500 (-1x daily)
+  group: hedge
+  benchmark: SPY
+- ticker: VIXY
+  name: ProShares VIX Short-Term Futures
+  sub_sector: Long VIX futures (volatility)
+  group: hedge
+  benchmark: SPY
+- ticker: BTAL
+  name: AGFiQ US Market Neutral Anti-Beta
+  sub_sector: Long low-beta / short high-beta equity factor
+  group: hedge
+  benchmark: SPY
+- ticker: UUP
+  name: Invesco DB US Dollar Index Bullish
+  sub_sector: Long US dollar index futures
+  group: hedge
+  benchmark: SPY
+- ticker: DBMF
+  name: iMGP DBi Managed Futures Strategy
+  sub_sector: Multi-asset trend-following managed futures
+  group: hedge
+  benchmark: SPY
+- ticker: URAA
+  name: Direxion Daily Uranium Bull 2X ETF
+  sub_sector: 2x daily-reset leveraged uranium miners (swaps + URA/URNM/NLR)
+  group: energy_transition
+  benchmark: XLE
+- ticker: TTXU
+  name: Direxion Daily Technology Top 5 Bull 2X ETF
+  sub_sector: 2x daily-reset leveraged top-5 US technology mega-caps
+  group: ai_automation
+  benchmark: XLK

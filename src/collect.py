@@ -33,10 +33,13 @@ import runmeta  # noqa: E402
 from digest import facts_digest  # noqa: E402
 from etf_universe import (  # noqa: E402
     BENCHMARKS,
+    CMF_WINDOWS,
+    MACRO_FACTORS,
     RUN_CONFIG,
     universe_frame,
     universe_tickers,
 )
+from fundamentals import _num  # noqa: E402
 from schemas import validate_etf_facts, validate_ohlcv  # noqa: E402
 
 _CACHE_DIR = _ROOT / "data" / ".cache"
@@ -97,18 +100,18 @@ def _fund_facts(ticker: str) -> dict:
     try:
         tk = yf.Ticker(ticker)
         fi = tk.fast_info
-        facts["price"] = float(fi["lastPrice"]) if fi.get("lastPrice") else None
-        facts["yr_high"] = fi.get("yearHigh")
-        facts["yr_low"] = fi.get("yearLow")
+        facts["price"] = _num(fi.get("lastPrice")) or None
+        facts["yr_high"] = _num(fi.get("yearHigh"))
+        facts["yr_low"] = _num(fi.get("yearLow"))
         try:
             info = tk.info
-            facts["aum"] = info.get("totalAssets")
-            facts["expense_ratio"] = info.get("netExpenseRatio") or info.get(
-                "annualReportExpenseRatio"
-            )
+            facts["aum"] = _num(info.get("totalAssets"))
+            # percent points (0.75 = 0.75%). No fallback to annualReportExpenseRatio:
+            # that key is a decimal and yfinance no longer fills it.
+            facts["expense_ratio"] = _num(info.get("netExpenseRatio"))
             facts["category"] = info.get("category")
-            facts["yield"] = info.get("yield")
-            facts["nav_price"] = info.get("navPrice")
+            facts["yield"] = _num(info.get("yield"))
+            facts["nav_price"] = _num(info.get("navPrice"))
         except Exception:
             pass
     except Exception as e:  # noqa: BLE001
@@ -160,14 +163,22 @@ def collect_watchlist(
         if not tickers
         else BENCHMARKS
     )
-    all_ticks = sorted(set(ticks) | set(bench_needed) | set(BENCHMARKS))
+    factor_ticks = list(MACRO_FACTORS.values()) if MACRO_FACTORS else []
+    all_ticks = sorted(set(ticks) | set(bench_needed) | set(BENCHMARKS) | set(factor_ticks))
 
     px = _download(all_ticks, period, use_cache=use_cache)
     close = {t: ta.as_of(df["Close"].dropna(), as_of) for t, df in px.items() if "Close" in df}
 
+    factor_dict = {}
+    if MACRO_FACTORS:
+        for fname, ftick in MACRO_FACTORS.items():
+            if ftick in px and "Close" in px[ftick]:
+                factor_dict[fname] = ta.as_of(px[ftick]["Close"].dropna(), as_of)
+    factor_df = pd.DataFrame(factor_dict).dropna() if factor_dict else pd.DataFrame()
+
     rows: list[dict] = []
     for t in ticks:
-        row: dict[str, object] = {"ticker": t}
+        row: dict[str, object] = {"ticker": t, "facts_method": ta.FACTS_METHOD}
         if t in meta.index:
             row.update({k: meta.loc[t, k] for k in ("name", "sub_sector", "group", "benchmark")})
         if t not in px:
@@ -218,14 +229,25 @@ def collect_watchlist(
         row["sortino_1y"] = round(ta.sortino(c.tail(253), rf_annual=rf), 4)
         row["vol_ratio_21_252"] = round(ta.vol_ratio(c), 4)
 
+        # macro factor beta decomposition over trailing 252d
+        if not factor_df.empty:
+            decomp = ta.macro_beta_decomposition(c, factor_df, window=252)
+            row["beta_tnx_1y"] = decomp.get("tnx")
+            row["beta_dxy_1y"] = decomp.get("dxy")
+            row["beta_wti_1y"] = decomp.get("wti")
+            row["macro_r2_1y"] = decomp.get("macro_r2")
+        else:
+            row["beta_tnx_1y"] = None
+            row["beta_dxy_1y"] = None
+            row["beta_wti_1y"] = None
+            row["macro_r2_1y"] = None
+
         # volume / participation facts
         if "Volume" in df.columns:
             row.update(ta.volume_stats(df["Volume"], c))
             row.update(ta.obv_trend_multi(c, df["Volume"]))
-            cmf_s = ta.chaikin_money_flow(h, lo, c, df["Volume"], window=20)
-            row["cmf20"] = (
-                round(float(cmf_s.dropna().iloc[-1]), 4) if not cmf_s.dropna().empty else None
-            )
+            cmf_facts = ta.chaikin_money_flow_multi(h, lo, c, df["Volume"], windows=CMF_WINDOWS)
+            row.update({k: (v if pd.notna(v) else None) for k, v in cmf_facts.items()})
 
         lv = ta.swing_levels(h, lo, c)
         row["pivots_below"] = lv["pivots_below"]
@@ -290,11 +312,19 @@ SUMMARY_COLS = [
     "sharpe_1y",
     "sortino_1y",
     "vol_ratio_21_252",
+    "beta_tnx_1y",
+    "beta_dxy_1y",
+    "beta_wti_1y",
+    "macro_r2_1y",
     "avg_dollar_vol_20d",
     "dollar_vol_20d_vs_63d",
     "obv_trend_10d",
     "obv_trend_21d",
     "obv_trend_63d",
+    "cmf10",
+    "cmf20",
+    "cmf60",
+    "cmf_delta_10_60",
     "band_low_120d",
     "band_high_120d",
     "aum",
@@ -310,6 +340,9 @@ def write_all(df: pd.DataFrame, stem: str | Path | None = None) -> dict[str, Pat
 
     paths["csv"] = stem.with_suffix(".csv")
     df.to_csv(paths["csv"])
+
+    paths["parquet"] = stem.with_suffix(".parquet")
+    df.to_parquet(paths["parquet"])
 
     paths["json"] = stem.with_suffix(".json")
     paths["json"].write_text(df.reset_index().to_json(orient="records", indent=2))
@@ -336,7 +369,9 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description="Collect raw ETF fact table (no scoring).")
     p.add_argument("tickers", nargs="*", help="explicit tickers; default = config watchlist")
     p.add_argument("--period", default=None, help="override run.yaml price_period")
-    p.add_argument("--as-of", default=None, help="YYYY-MM-DD point-in-time cutoff")
+    p.add_argument(
+        "--as-of", type=ta.iso_date, default=None, help="YYYY-MM-DD point-in-time cutoff"
+    )
     p.add_argument("--no-facts", action="store_true", help="skip slow yfinance .info calls")
     p.add_argument("--refresh", action="store_true", help="ignore the on-disk price cache")
     p.add_argument("--stem", default=None, help="output path stem (no extension)")

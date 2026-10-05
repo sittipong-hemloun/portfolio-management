@@ -30,6 +30,12 @@ def test_macro_proxies_are_mapping_of_str():
     assert "^TNX" in u.MACRO_PROXIES
 
 
+def test_fred_series_configured():
+    assert isinstance(u.FRED_SERIES, dict)
+    for sid in ("DFF", "T10YIE", "T5YIE", "BAMLH0A0HYM2", "STLFSI4", "M2SL"):
+        assert sid in u.FRED_SERIES
+
+
 def test_run_config_loads_from_yaml_with_defaults():
     cfg = u.load_run_config()
     for key in ("price_period", "return_windows", "rs_windows", "rrg", "cache_ttl_hours"):
@@ -44,3 +50,9 @@ def test_watchlist_loader_dedupes_and_uppercases():
     assert ticks == [t.upper() for t in ticks]
     assert len(ticks) == len(set(ticks))
     assert all(r["benchmark"] for r in wl)
+
+
+def test_every_fred_series_has_a_release_lag():
+    """A series without a lag would be gated at 0 days, i.e. leak in --as-of runs."""
+    assert set(u.FRED_SERIES) <= set(u.FRED_RELEASE_LAG)
+    assert all(isinstance(v, int) and v >= 0 for v in u.FRED_RELEASE_LAG.values())

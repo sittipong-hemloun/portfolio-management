@@ -53,6 +53,9 @@ def load_run_config() -> dict:
     cfg.setdefault("rrg", {"window": 63, "momentum_window": 10})
     cfg.setdefault("benchmarks", ["SPY", "QQQ", "IWM", "RSP"])
     cfg.setdefault("macro_proxies", {})
+    cfg.setdefault("macro_factors", {"tnx": "^TNX", "dxy": "DX-Y.NYB", "wti": "CL=F"})
+    cfg.setdefault("cmf_windows", [10, 20, 60])
+    cfg.setdefault("fred_series", {})
     return cfg
 
 
@@ -61,6 +64,10 @@ ETF_UNIVERSE: list[dict] = load_watchlist()
 RUN_CONFIG: dict = load_run_config()
 BENCHMARKS: list[str] = list(RUN_CONFIG["benchmarks"])
 MACRO_PROXIES: dict[str, str] = dict(RUN_CONFIG["macro_proxies"])
+MACRO_FACTORS: dict[str, str] = dict(RUN_CONFIG.get("macro_factors", {}))
+FRED_SERIES: dict[str, str] = dict(RUN_CONFIG.get("fred_series", {}))
+FRED_RELEASE_LAG: dict[str, int] = dict(RUN_CONFIG.get("fred_release_lag_bdays", {}))
+CMF_WINDOWS: tuple[int, ...] = tuple(RUN_CONFIG.get("cmf_windows", [10, 20, 60]))
 
 
 def universe_tickers() -> list[str]:

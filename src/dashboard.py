@@ -1,0 +1,442 @@
+"""Streamlit dashboard: a window onto the evidence pack and the owner's holdings.
+
+Run with `make app`. It only DISPLAYS what `make brief` already computed plus the broker
+positions in config/holdings.yaml. Nothing here scores, ranks, labels or recommends: tables
+keep the file's order (the reader may click a header to sort), and colour is only ever the
+sign of a profit/loss. Every figure is dated with where it came from.
+"""
+
+from __future__ import annotations
+
+import sys
+from datetime import date
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_ROOT / "config"))
+sys.path.insert(0, str(_ROOT / "src"))
+
+import pandas as pd  # noqa: E402
+import streamlit as st  # noqa: E402
+import yfinance as yf  # noqa: E402
+
+import holdings as hd  # noqa: E402
+import runs as rn  # noqa: E402
+from digest import _DEFAULT_COLS as FACT_COLS_DEFAULT  # noqa: E402
+from digest import column_help, is_pct_col  # noqa: E402
+from etf_universe import universe_tickers  # noqa: E402
+
+FUND_COLS_DEFAULT = [
+    "n_holdings",
+    "weight_covered",
+    "rev_growth_lookthru",
+    "rev_growth_wt",
+    "rev_growth_med",
+    "earnings_growth_lookthru",
+    "earnings_growth_wt",
+    "earnings_growth_med",
+    "est_rev_growth_1y_lookthru",
+    "est_eps_up90_1y_share",
+    "est_eps_rev90_1y_med",
+    "net_margin_wt",
+    "net_margin_med",
+    "roe_lookthru",
+    "roe_wt",
+    "roe_med",
+    "profitable_share_of_covered",
+    "fwd_pe_wt",
+    "fwd_pe_med",
+    "ps_wt",
+    "ps_med",
+    "ev_ebitda_wt",
+    "ev_ebitda_med",
+    "top3_weight",
+    "rollup_method",
+]
+_IDENTITY = {"name", "sub_sector", "group", "benchmark", "quote_date", "error", "facts_error"}
+_BIG_NUMBERS = {"aum", "market_cap", "revenue", "avg_dollar_vol_20d"}
+_FUND_PCT_PREFIX = (
+    "net_margin",
+    "gross_margin",
+    "rev_growth",
+    "earnings_growth",
+    "roe",
+    "est_rev_growth",
+    "est_eps_rev90",
+)
+_FUND_PCT_EXACT = {
+    "net_margin",
+    "gross_margin",
+    "rev_growth",
+    "earnings_growth",
+    "roe",
+    "weight",
+    "weight_covered",
+    "ccy_mismatch_weight",
+    "profitable_weight",
+    "profitable_share_of_covered",
+    "fwd_over_trail_cov",
+    "top1_weight",
+    "top3_weight",
+    "yield",
+}
+_GAIN, _LOSS = "#2e9e5b", "#d6455d"
+
+
+# ---------------------------------------------------------------- display helpers
+def _is_pct(col: str) -> bool:
+    """Column holds a DECIMAL fraction shown as a percent (0.12 -> 12.0%)."""
+    return (
+        is_pct_col(col)
+        or col in _FUND_PCT_EXACT
+        or col.endswith(("_cov", "_nonpos_weight", "_share"))
+        or (col.startswith(_FUND_PCT_PREFIX) and col.endswith(("_wt", "_med", "_lookthru")))
+    )
+
+
+def _numeric(s: pd.Series) -> bool:
+    return pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s)
+
+
+def _shown(df: pd.DataFrame) -> pd.DataFrame:
+    """Copy with decimal-fraction columns x100, so they can be formatted as percent."""
+    out = df.copy()
+    for c in out.columns:
+        if _is_pct(c) and _numeric(out[c]):
+            out[c] = out[c] * 100
+    return out
+
+
+def _column_config(df: pd.DataFrame) -> dict:
+    """Header tooltips from digest.METRIC_LEGEND plus unit-aware number formats."""
+    cfg = {}
+    for c in df.columns:
+        tip = column_help(c)
+        if _is_pct(c) and _numeric(df[c]):
+            cfg[c] = st.column_config.NumberColumn(help=tip, format="%.1f%%")
+        elif c in _BIG_NUMBERS and _numeric(df[c]):
+            cfg[c] = st.column_config.NumberColumn(help=tip, format="compact")
+        elif _numeric(df[c]) and not pd.api.types.is_integer_dtype(df[c]):
+            cfg[c] = st.column_config.NumberColumn(help=tip, format="%.2f")
+        elif tip:
+            cfg[c] = st.column_config.Column(help=tip)
+    return cfg
+
+
+def _table(df: pd.DataFrame, **kw) -> None:
+    st.dataframe(_shown(df), column_config=_column_config(df), width="stretch", **kw)
+
+
+def _sign_colour(v) -> str:
+    if pd.isna(v) or v == 0:
+        return ""
+    return f"color: {_GAIN if v > 0 else _LOSS}"
+
+
+def _legend_for_shown(cols: list[str]) -> None:
+    lines = [f"- `{c}` — {column_help(c)}" for c in cols if column_help(c)]
+    if lines:
+        with st.expander("What these columns mean"):
+            st.markdown("\n".join(lines))
+
+
+# ---------------------------------------------------------------- cached loaders
+@st.cache_data(ttl=60)
+def _holdings_doc() -> dict:
+    return hd.load_holdings()
+
+
+@st.cache_data(ttl=60)
+def _run(run_date: str) -> rn.Run:
+    return rn.load_run(run_date)
+
+
+@st.cache_data(ttl=60)
+def _history(metric: str, tickers: tuple[str, ...]) -> pd.DataFrame:
+    return rn.facts_history(metric, list(tickers))
+
+
+@st.cache_data(ttl=300, show_spinner="Fetching daily bars from yfinance...")
+def _fetch_closes(tickers: tuple[str, ...]) -> dict:
+    """{ticker: (date, close)} from yfinance daily bars; failures land in `errors`."""
+    closes, errors = {}, {}
+    for tk in tickers:
+        try:
+            got = hd.last_close(yf.Ticker(tk).history(period="5d"))
+        except Exception as e:  # network / vendor failure: show it, don't hide it
+            errors[tk] = f"{type(e).__name__}: {e}"
+            continue
+        if got is None:
+            errors[tk] = "no priced bar returned"
+        else:
+            closes[tk] = got
+    return {"closes": closes, "errors": errors}
+
+
+# ---------------------------------------------------------------- sidebar
+def _sidebar(run_dates: list[str]) -> rn.Run:
+    st.sidebar.header("Evidence pack")
+    run_date = st.sidebar.selectbox("Run date", list(reversed(run_dates)), index=0)
+    run = _run(run_date)
+    meta = run.meta
+    today = date.today().isoformat()
+    if run_date != today:
+        st.sidebar.warning(
+            f"This pack is from {run_date}; today is {today}. Prices are as of each "
+            "row's `quote_date`. Run `make brief` for a fresh pack."
+        )
+    st.sidebar.caption(
+        f"generated {meta.get('generated_utc', '?')}  \n"
+        f"git `{meta.get('git_sha', '?')}`"
+        + (" (**dirty**: code differed from this sha)" if meta.get("git_dirty") else "")
+        + f"  \nETFs: {meta.get('n_etfs', '?')}"
+        + (f"  \nas-of: {meta['as_of']}" if meta.get("as_of") else "")
+    )
+    if run.facts is not None and "quote_date" in run.facts:
+        qd = run.facts["quote_date"].dropna()
+        if not qd.empty:
+            st.sidebar.caption(f"price bars: {qd.min()} to {qd.max()}")
+    st.sidebar.caption("Facts only. Nothing here scores, ranks or recommends.")
+    return run
+
+
+# ---------------------------------------------------------------- tabs
+def _tab_portfolio(run: rn.Run) -> None:
+    doc = _holdings_doc()
+    broker = hd.positions_frame(doc)
+    acct = doc.get("account_totals", {})
+    summed = hd.totals(broker)
+    fx = doc.get("usd_thb")
+
+    st.subheader("Broker snapshot")
+    st.caption(
+        f"{doc.get('broker', 'broker')} app, {doc.get('as_of', '?')}. Prices are the app's "
+        "intraday display at that moment, not a close. Source: config/holdings.yaml."
+    )
+    cost = acct.get("cost_usd", summed["cost_usd"])
+    value = acct.get("value_usd", summed["value_usd"])
+    pnl = acct.get("unrealized_pnl_usd", value - cost)
+    pnl_pct = acct.get("unrealized_pnl_pct", (value - cost) / cost * 100 if cost else float("nan"))
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Cost (USD)", f"{cost:,.2f}")
+    c2.metric("Value (USD)", f"{value:,.2f}")
+    c3.metric("Unrealized P/L (USD)", f"{pnl:+,.2f}", f"{pnl_pct:+.2f}%")
+    if "value_thb" in acct and fx:
+        st.caption(f"Value = {acct['value_thb']:,.2f} THB at the app's 1 USD = {fx} THB.")
+
+    shown = broker[[c for c in broker.columns if c != "name"] + ["name"]]
+    styled = shown.style.map(_sign_colour, subset=["pnl_usd", "pnl_pct"])
+    st.dataframe(
+        styled,
+        width="stretch",
+        column_config={
+            "shares": st.column_config.NumberColumn(format="%.7f"),
+            "avg_cost_usd": st.column_config.NumberColumn("avg cost", format="%.4f"),
+            "cost_usd": st.column_config.NumberColumn("cost", format="%.2f"),
+            "last_price_usd": st.column_config.NumberColumn("app price", format="%.2f"),
+            "value_usd": st.column_config.NumberColumn("value", format="%.2f"),
+            "pnl_usd": st.column_config.NumberColumn("P/L USD", format="%+.2f"),
+            "pnl_pct": st.column_config.NumberColumn("P/L %", format="%+.2f%%"),
+            "weight_pct": st.column_config.NumberColumn("weight", format="%.2f%%"),
+        },
+    )
+    gaps = hd.account_total_gaps(doc)
+    if any(abs(g) >= 0.05 for g in gaps.values()):
+        st.warning(f"Positions do not add up to the broker's account totals: {gaps}")
+    st.bar_chart(broker["weight_pct"], y_label="weight % (broker snapshot)", height=220)
+
+    st.subheader("Recompute at the last yfinance daily bar")
+    st.caption(
+        "Opt-in network call. shares x the last daily bar yfinance returns, cost unchanged. "
+        "While the US market is open that bar is still forming, so it is an intraday price, "
+        "not a close; bars can also lag a session behind other sources. A cross-check, "
+        "not a quote."
+    )
+    if st.button("Fetch last daily bars"):
+        st.session_state["closes"] = _fetch_closes(tuple(broker.index))
+    got = st.session_state.get("closes")
+    if got:
+        closes = {tk: px for tk, (_, px) in got["closes"].items()}
+        marked = hd.mark_to_prices(broker, closes)
+        marked.insert(0, "bar_date", [got["closes"].get(tk, (None,))[0] for tk in marked.index])
+        marked.insert(1, "app_price_usd", broker["last_price_usd"])
+        st.dataframe(
+            marked.style.map(_sign_colour, subset=["pnl_usd", "pnl_pct"]),
+            width="stretch",
+            column_config={
+                "price_usd": st.column_config.NumberColumn("yf last bar", format="%.2f"),
+                "app_price_usd": st.column_config.NumberColumn("app price", format="%.2f"),
+                "cost_usd": st.column_config.NumberColumn("cost", format="%.2f"),
+                "value_usd": st.column_config.NumberColumn("value", format="%.2f"),
+                "pnl_usd": st.column_config.NumberColumn("P/L USD", format="%+.2f"),
+                "pnl_pct": st.column_config.NumberColumn("P/L %", format="%+.2f%%"),
+                "weight_pct": st.column_config.NumberColumn("weight", format="%.2f%%"),
+            },
+        )
+        if got["errors"]:
+            st.error("No price for: " + "; ".join(f"{t} ({m})" for t, m in got["errors"].items()))
+        else:
+            t = hd.totals(marked)
+            st.caption(
+                f"Total {t['value_usd']:,.2f} USD vs cost {t['cost_usd']:,.2f}: "
+                f"{t['pnl_usd']:+,.2f} USD ({t['pnl_pct']:+.2f}%)."
+            )
+
+    st.subheader(f"Facts for held tickers (pack {run.date})")
+    not_covered = hd.missing_from_watchlist(broker.index, universe_tickers())
+    in_pack = [] if run.facts is None else [t for t in broker.index if t in run.facts.index]
+    if in_pack:
+        cols = [c for c in FACT_COLS_DEFAULT if c in run.facts.columns]
+        _table(run.facts.loc[in_pack, cols])
+    if not_covered:
+        st.info(
+            f"No facts for {', '.join(not_covered)}: not in config/watchlist.yaml, so `make "
+            "brief` does not fetch them. That list is yours to edit."
+        )
+    stale = [t for t in broker.index if t not in not_covered and t not in in_pack]
+    if stale:
+        st.info(f"{', '.join(stale)} is in the watchlist but has no row in the {run.date} pack.")
+
+
+def _tab_facts(run: rn.Run) -> None:
+    if run.facts is None:
+        st.info(f"The {run.date} pack has no facts.csv.")
+        return
+    f = run.facts
+    left, mid = st.columns([1, 2])
+    groups = left.multiselect("Group", sorted(f["group"].dropna().unique()))
+    query = mid.text_input("Find ticker or name", "").strip().lower()
+    view = f
+    if groups:
+        view = view[view["group"].isin(groups)]
+    if query:
+        hit = view.index.str.lower().str.contains(query, regex=False) | view["name"].fillna(
+            ""
+        ).str.lower().str.contains(query, regex=False)
+        view = view[hit]
+    options = list(f.columns)
+    with st.expander("Choose columns"):
+        cols = st.multiselect(
+            "Columns",
+            options,
+            default=[c for c in FACT_COLS_DEFAULT if c in f.columns],
+            label_visibility="collapsed",
+        )
+    st.caption(
+        f"{len(view)} of {len(f)} ETFs, file order (ticker). Click a header to sort yourself; "
+        "hover a header for units."
+    )
+    if "error" in f and f["error"].notna().any():
+        bad = list(f.index[f["error"].notna()])
+        st.warning(f"Rows with no metrics: {', '.join(bad)} (see the `error` column).")
+    if cols:
+        _table(view[cols])
+        _legend_for_shown(cols)
+
+
+def _tab_fundamentals(run: rn.Run) -> None:
+    if run.fundamentals is None:
+        st.info(f"The {run.date} pack has no fundamentals (made with --no-fundamentals).")
+        return
+    from fundamentals import LEGACY_ROLLUP_METHOD  # local: keeps app start-up light
+
+    fund = run.fundamentals
+    if (
+        "rollup_method" not in fund
+    ):  # packs from before the harmonic roll-up (db.save_run does the same)
+        fund = fund.assign(rollup_method=LEGACY_ROLLUP_METHOD)
+    methods = sorted(fund["rollup_method"].dropna().unique())
+    st.caption(
+        "Built from each fund's listed top holdings only (see `weight_covered`). "
+        "Read the weighted figure (_wt) next to the median (_med): when they diverge a few "
+        f"holdings drive the weighted one. Roll-up method: {', '.join(methods) or 'unknown'}; "
+        "never compare multiples across methods."
+    )
+    if run.facts is not None:
+        fund = run.facts[["name", "group"]].join(fund, how="right")
+    options = list(fund.columns)
+    with st.expander("Choose columns"):
+        cols = st.multiselect(
+            "Columns",
+            options,
+            default=["name", "group", *[c for c in FUND_COLS_DEFAULT if c in options]],
+            key="fund_cols",
+            label_visibility="collapsed",
+        )
+    if cols:
+        _table(fund[cols])
+        _legend_for_shown(cols)
+
+    if run.constituents is not None and not run.constituents.empty:
+        st.subheader("Holdings behind one fund")
+        pick = st.selectbox("Fund", list(fund.index), key="fund_pick")
+        rows = run.constituents[run.constituents["etf"] == pick].drop(columns=["etf"])
+        _table(rows.reset_index(drop=True), hide_index=True)
+
+
+def _tab_macro(run: rn.Run) -> None:
+    if run.macro is None:
+        st.info(f"The {run.date} pack has no macro.csv.")
+        return
+    st.caption("Levels and changes of the macro proxies; spreads are plain subtraction.")
+    st.dataframe(run.macro, width="stretch", hide_index=True)
+    if run.macro_ratios:
+        with st.expander("macro_ratios.json"):
+            st.json(run.macro_ratios)
+
+
+def _tab_history(run: rn.Run) -> None:
+    if run.facts is None:
+        st.info(f"The {run.date} pack has no facts.csv.")
+        return
+    f = run.facts
+    metrics = [c for c in f.columns if c not in _IDENTITY and _numeric(f[c])]
+    held = [t for t in hd.positions_frame(_holdings_doc()).index if t in f.index]
+    left, mid = st.columns([1, 2])
+    default_metric = "ret_1m" if "ret_1m" in metrics else metrics[0]
+    metric = left.selectbox("Metric", metrics, index=metrics.index(default_metric))
+    tickers = mid.multiselect("ETFs", list(f.index), default=held)
+    if not tickers:
+        st.info("Pick at least one ETF.")
+        return
+    hist = _history(metric, tuple(tickers))
+    if hist.empty:
+        if metric in rn.ta.METHOD_DEPENDENT_FACTS:
+            st.info(
+                f"`{metric}` changed formula; only packs with facts_method "
+                f"{rn.ta.FACTS_METHOD} are charted, and none has it for these ETFs yet."
+            )
+        else:
+            st.info("No run has that metric for these ETFs.")
+        return
+    tip = column_help(metric)
+    st.caption(
+        f"`{metric}`: {tip}. One point per run (its last price bar), so it moves only when "
+        f"a new pack is made. {len(hist)} point(s)."
+        + (" Plotted x100, as percent." if _is_pct(metric) else "")
+    )
+    plot = hist * 100 if _is_pct(metric) else hist
+    st.line_chart(plot, y_label=f"{metric} (%)" if _is_pct(metric) else metric)
+    with st.expander("Values"):
+        st.dataframe(plot.T, width="stretch")
+
+
+def main() -> None:
+    st.set_page_config(page_title="Portfolio facts", page_icon=":bar_chart:", layout="wide")
+    st.title("Portfolio facts")
+    run_dates = rn.list_runs()
+    if not run_dates:
+        st.error("No evidence pack found under analysis/runs/. Run `make brief` first.")
+        st.stop()
+    run = _sidebar(run_dates)
+    tabs = st.tabs(["Portfolio", "ETF facts", "Fundamentals", "Macro", "History"])
+    for tab, render in zip(
+        tabs,
+        (_tab_portfolio, _tab_facts, _tab_fundamentals, _tab_macro, _tab_history),
+        strict=True,
+    ):
+        with tab:
+            render(run)
+
+
+main()
