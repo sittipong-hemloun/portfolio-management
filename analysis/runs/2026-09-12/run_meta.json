@@ -1,14 +1,14 @@
 {
-  "generated_utc": "2026-09-12T09:37:15+00:00",
+  "generated_utc": "2026-09-12T13:53:00+00:00",
   "as_of": null,
   "point_in_time": false,
   "python": "3.13.0",
   "yfinance": "1.7.0",
   "pandas": "3.0.5",
-  "git_sha": null,
+  "git_sha": "75e420c",
   "argv": "src/brief.py",
   "run_date": "2026-09-12",
-  "n_etfs": 66,
+  "n_etfs": 67,
   "tickers": [
     "URA",
     "URNM",
@@ -40,6 +40,7 @@
     "ROBO",
     "IGPT",
     "DTCR",
+    "AIS",
     "WGMI",
     "BLOK",
     "XBI",
@@ -78,5 +79,7 @@
     "XME"
   ],
   "with_fundamentals": true,
+  "fundamentals_source": "live",
+  "fundamentals_snapshot_date": null,
   "risk_free_annual": "auto"
 }

@@ -1,0 +1,4 @@
+etf,symbol,weight,holding,fwd_pe,trail_pe,pb,ev_ebitda,ps,net_margin,gross_margin,rev_growth,earnings_growth,roe,market_cap,revenue,currency,financial_currency,ccy_mismatch
+URAA,URA,0.119629,Global X Uranium ETF,,25.090628,,,,,,,,,,,USD,,False
+URAA,NLR,0.082608,VanEck Uranium & Nuclear ETF,,17.399342,,,,,,,,,,,USD,,False
+URAA,URNM,0.03925,Sprott Uranium Miners ETF,,20.616032,,,,,,,,,,,USD,,False

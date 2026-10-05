@@ -1,0 +1,32 @@
+{
+  "generated_utc": "2026-10-02T13:40:47+00:00",
+  "as_of": null,
+  "point_in_time": false,
+  "python": "3.13.0",
+  "yfinance": "1.7.0",
+  "pandas": "3.0.5",
+  "git_sha": "75e420c",
+  "git_dirty": true,
+  "argv": "src/brief.py --tickers USD TSMX TSXU TTXU SMH TSM NVDA MU AVGO AMD AAPL MSFT 000660.KS --no-fundamentals",
+  "run_date": "2026-10-02",
+  "n_etfs": 13,
+  "tickers": [
+    "USD",
+    "TSMX",
+    "TSXU",
+    "TTXU",
+    "SMH",
+    "TSM",
+    "NVDA",
+    "MU",
+    "AVGO",
+    "AMD",
+    "AAPL",
+    "MSFT",
+    "000660.KS"
+  ],
+  "with_fundamentals": false,
+  "fundamentals_source": "skipped",
+  "fundamentals_snapshot_date": null,
+  "risk_free_annual": "auto"
+}
