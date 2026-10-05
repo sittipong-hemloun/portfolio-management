@@ -65,9 +65,20 @@ def test_every_facts_column_has_a_legend_entry(monkeypatch):
     df = _facts_frame(monkeypatch)
     # guard against a vacuous pass: these only appear when benchmarks, factors
     # and fund facts all flowed through
-    for must in ("rs_3m", "rrg_ratio", "beta_tnx_1y", "sma200", "price", "aum", "yield"):
+    for must in (
+        "rs_3m",
+        "rrg_ratio",
+        "beta_tnx_1y",
+        "beta_tnx_1y_tstat",
+        "sma200",
+        "price",
+        "aum",
+        "yield",
+    ):
         assert must in df.columns, must
     assert _uncovered(df.columns) == []
+    # a t-stat must not be explained only by the beta_tnx* entry
+    assert "*_tstat" in digest._legend_for(["beta_tnx_1y_tstat"])
 
 
 def test_facts_rows_carry_the_facts_method(monkeypatch):

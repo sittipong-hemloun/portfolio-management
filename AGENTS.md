@@ -76,8 +76,10 @@ fundamentals — in the folder and in DuckDB. Never quote an old run's figures a
   `WHERE rollup_method = 'v2-harmonic'`. `etf_summary` joins the latest facts to
   fundamentals of the **same** run only (NULLs if that run had none).
 - DuckDB `facts`: packs up to 2026-10-02 are stamped `facts_method = 'v1'` (YTD
-  from the year's first bar, Sortino over losing days only — both wrong). Comparing
-  `ret_ytd` / `sortino_1y` across runs? Filter `WHERE facts_method = 'v2'`.
+  from the year's first bar, Sortino over losing days only — both wrong); v2 fixed
+  those, v3 put the 10Y yield into the macro betas as percentage-point changes.
+  Comparing across runs? `ret_ytd` / `sortino_1y`: `WHERE facts_method >= 'v2'`;
+  `beta_*` / `macro_r2_1y`: `>= 'v3'` (map: `analytics.FACTS_COMPARABLE_SINCE`).
 
 Direct equivalents if `make` is unavailable: `.venv/bin/python -m pytest`,
 `.venv/bin/ruff check src config tests`, `.venv/bin/python src/<module>.py`.

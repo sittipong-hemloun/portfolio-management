@@ -59,6 +59,12 @@ macro_factors:
 yahoo_retry:
   attempts: 4
   backoff_seconds: 5
+# Macro factors whose LEVEL change is the shock: yields quoted in percent (^TNX
+# 4.2 = 4.20%). They enter the beta regression as first differences, so
+# beta_tnx_1y is the ETF's daily return per +1.00 percentage-point move.
+# The other factors enter as daily % returns.
+macro_factor_diff:
+  - tnx
 cmf_windows:
   - 10
   - 20

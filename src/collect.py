@@ -34,6 +34,7 @@ from digest import facts_digest  # noqa: E402
 from etf_universe import (  # noqa: E402
     BENCHMARKS,
     CMF_WINDOWS,
+    MACRO_FACTOR_DIFF,
     MACRO_FACTORS,
     RUN_CONFIG,
     universe_frame,
@@ -230,17 +231,15 @@ def collect_watchlist(
         row["vol_ratio_21_252"] = round(ta.vol_ratio(c), 4)
 
         # macro factor beta decomposition over trailing 252d
-        if not factor_df.empty:
-            decomp = ta.macro_beta_decomposition(c, factor_df, window=252)
-            row["beta_tnx_1y"] = decomp.get("tnx")
-            row["beta_dxy_1y"] = decomp.get("dxy")
-            row["beta_wti_1y"] = decomp.get("wti")
-            row["macro_r2_1y"] = decomp.get("macro_r2")
-        else:
-            row["beta_tnx_1y"] = None
-            row["beta_dxy_1y"] = None
-            row["beta_wti_1y"] = None
-            row["macro_r2_1y"] = None
+        decomp = (
+            ta.macro_beta_decomposition(c, factor_df, window=252, diff_cols=MACRO_FACTOR_DIFF)
+            if not factor_df.empty
+            else {}
+        )
+        for fname in MACRO_FACTORS:
+            row[f"beta_{fname}_1y"] = decomp.get(fname)
+            row[f"beta_{fname}_1y_tstat"] = decomp.get(f"{fname}_tstat")
+        row["macro_r2_1y"] = decomp.get("macro_r2")
 
         # volume / participation facts
         if "Volume" in df.columns:
@@ -315,6 +314,7 @@ SUMMARY_COLS = [
     "beta_tnx_1y",
     "beta_dxy_1y",
     "beta_wti_1y",
+    "beta_tnx_1y_tstat",
     "macro_r2_1y",
     "avg_dollar_vol_20d",
     "dollar_vol_20d_vs_63d",

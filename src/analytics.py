@@ -17,16 +17,25 @@ import pandas as pd
 # Calendar constant, not a tunable: US equity trading days per year.
 TRADING_DAYS = 252
 
-# Stamped on every fact row (`facts_method`). v2 measures ret_ytd from the prior
-# year's close and sortino_1y with the target downside deviation over all days;
-# v1 packs used the year's first bar and the stdev of losing days only. Values
-# from different methods must not be compared.
-FACTS_METHOD = "v2"
+# Stamped on every fact row (`facts_method`). Changes by version:
+#   v2  ret_ytd from the prior year's close (v1: the year's first bar);
+#       sortino_1y over the target downside deviation (v1: stdev of losing days)
+#   v3  macro betas: the 10Y yield enters as percentage-point changes (v1/v2:
+#       % change of the yield level), which also shifts the other betas and R2
+FACTS_METHOD = "v3"
 # Packs written before the column existed (up to 2026-10-02).
 LEGACY_FACTS_METHOD = "v1"
-# Fact columns whose formula differs between methods; a history of these must
-# not mix methods. Every other column is comparable across all packs.
-METHOD_DEPENDENT_FACTS = frozenset({"ret_ytd", "sortino_1y"})
+# Fact columns whose formula changed, and the method from which values are
+# comparable. A history of one must not reach back past it. Every other column
+# is comparable across all packs.
+FACTS_COMPARABLE_SINCE: dict[str, str] = {
+    "ret_ytd": "v2",
+    "sortino_1y": "v2",
+    "beta_tnx_1y": "v3",
+    "beta_dxy_1y": "v3",
+    "beta_wti_1y": "v3",
+    "macro_r2_1y": "v3",
+}
 
 # Conventional trailing windows in trading days. Override by passing your own.
 DEFAULT_RETURN_WINDOWS: dict[str, int] = {
@@ -526,21 +535,25 @@ def macro_beta_decomposition(
     y: pd.Series | pd.DataFrame,
     factors: pd.DataFrame,
     window: int = 252,
+    diff_cols: tuple[str, ...] = (),
 ) -> dict[str, float | None]:
-    """Multivariate OLS beta decomposition of `y` daily returns on macro factor daily returns.
+    """Multivariate OLS of `y` daily returns on macro factor daily moves.
 
-    Regresses:
-        R_y = alpha + sum(beta_k * R_factor_k) + epsilon
+        R_y = alpha + sum(beta_k * X_k) + epsilon
 
-    Factors typically include:
-        tnx: ^TNX (US 10Y Yield)
-        dxy: DX-Y.NYB (US Dollar Index)
-        wti: CL=F (WTI Crude Oil)
+    Factors in `diff_cols` are LEVELS whose change is the shock — yields quoted
+    in percent (^TNX 4.2 = 4.20%) — and enter as first differences, so their
+    beta is y's daily return per +1.00 move in the level (one percentage point
+    for a yield). Other factors enter as daily % returns.
 
-    Returns a dict mapping factor column names to their marginal betas, plus 'macro_r2'
-    (coefficient of determination). All values are numbers only (no interpretation).
+    Returns each factor's beta, `<factor>_tstat` (beta over its
+    heteroskedasticity-robust HC1 standard error: how many standard errors it is
+    from zero), and 'macro_r2'. All None when data are short, a factor is flat,
+    or factors are collinear (no unique split of the beta). Numbers only.
     """
-    out: dict[str, float | None] = {col: None for col in factors.columns}
+    cols = list(factors.columns)
+    out: dict[str, float | None] = {c: None for c in cols}
+    out.update({f"{c}_tstat": None for c in cols})
     out["macro_r2"] = None
 
     if isinstance(y, pd.DataFrame):
@@ -565,37 +578,31 @@ def macro_beta_decomposition(
         return out
 
     sub = df.tail(window + 1)
-    ret = sub.pct_change().dropna()
-    if len(ret) < 30:
+    ret = sub.pct_change()
+    for c in diff_cols:
+        if c in ret.columns:
+            ret[c] = sub[c].diff()
+    ret = ret.dropna()
+    if len(ret) < 30 or any(ret[c].var() == 0 for c in cols):
         return out
 
-    # Guard against zero variance in any factor
-    for col in factors.columns:
-        if ret[col].var() == 0:
-            return out
+    y_arr = ret["y"].to_numpy()
+    x = np.column_stack([np.ones(len(ret)), ret[cols].to_numpy()])
+    n, k = x.shape
+    if n <= k or np.linalg.matrix_rank(x) < k:
+        return out
 
-    y_arr = ret["y"].values
-    x_mat = ret[factors.columns].values
-    n = len(y_arr)
-    # Add intercept column of ones
-    x_mat = np.column_stack([np.ones(n), x_mat])
+    coeffs, *_ = np.linalg.lstsq(x, y_arr, rcond=None)
+    resid = y_arr - x @ coeffs
+    xtx_inv = np.linalg.inv(x.T @ x)
+    cov = xtx_inv @ (x.T * resid**2) @ x @ xtx_inv * n / (n - k)  # HC1
+    se = np.sqrt(np.clip(np.diag(cov), 0.0, None))
+    for i, c in enumerate(cols, start=1):
+        out[c] = round(float(coeffs[i]), 4)
+        out[f"{c}_tstat"] = round(float(coeffs[i] / se[i]), 2) if se[i] > 0 else None
 
-    try:
-        coeffs, residuals, _, _ = np.linalg.lstsq(x_mat, y_arr, rcond=None)
-        for i, col in enumerate(factors.columns):
-            out[col] = round(float(coeffs[i + 1]), 4)
-
-        ss_tot = float(np.sum((y_arr - np.mean(y_arr)) ** 2))
-        if ss_tot > 0 and len(residuals) > 0:
-            ss_res = float(residuals[0])
-            r2 = max(0.0, min(1.0, 1.0 - (ss_res / ss_tot)))
-            out["macro_r2"] = round(r2, 4)
-        elif ss_tot > 0:
-            y_pred = x_mat @ coeffs
-            ss_res = float(np.sum((y_arr - y_pred) ** 2))
-            r2 = max(0.0, min(1.0, 1.0 - (ss_res / ss_tot)))
-            out["macro_r2"] = round(r2, 4)
-    except Exception:
-        pass
-
+    ss_tot = float(np.sum((y_arr - y_arr.mean()) ** 2))
+    if ss_tot > 0:
+        r2 = 1.0 - float(np.sum(resid**2)) / ss_tot
+        out["macro_r2"] = round(max(0.0, min(1.0, r2)), 4)
     return out

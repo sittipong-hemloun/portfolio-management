@@ -52,6 +52,10 @@ def _csv(path: Path, index_col: str | None = None) -> pd.DataFrame | None:
     return pd.read_csv(path, index_col=index_col)
 
 
+def _method_number(method: str) -> int:
+    return int(str(method).lstrip("v"))
+
+
 def _with_facts_method(df: pd.DataFrame) -> pd.DataFrame:
     """Facts written before the `facts_method` column existed are v1."""
     if "facts_method" in df.columns:
@@ -88,7 +92,7 @@ def facts_history(
     Each point is a run's own last bar, so it only moves when a new run is made. If two
     runs share a quote_date the later run wins. Runs that lack the metric or the ticker
     are skipped; the result may be empty. For a metric in
-    `analytics.METHOD_DEPENDENT_FACTS`, only rows of the current `facts_method` are
+    `analytics.FACTS_COMPARABLE_SINCE`, only rows from that `facts_method` on are
     kept, so a formula change never shows up as a move in the series.
     """
     frames = []
@@ -101,8 +105,9 @@ def facts_history(
             continue
         cols = [c for c in ("ticker", "quote_date", metric, "facts_method") if c in head]
         df = _with_facts_method(pd.read_csv(path, usecols=cols))
-        if metric in ta.METHOD_DEPENDENT_FACTS:
-            df = df[df["facts_method"] == ta.FACTS_METHOD]
+        since = ta.FACTS_COMPARABLE_SINCE.get(metric)
+        if since is not None:
+            df = df[df["facts_method"].map(_method_number) >= _method_number(since)]
         df = df[df["ticker"].isin(tickers)].assign(run_date=run_date)
         frames.append(df)
     if not frames:

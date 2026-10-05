@@ -401,10 +401,11 @@ def _tab_history(run: rn.Run) -> None:
         return
     hist = _history(metric, tuple(tickers))
     if hist.empty:
-        if metric in rn.ta.METHOD_DEPENDENT_FACTS:
+        since = rn.ta.FACTS_COMPARABLE_SINCE.get(metric)
+        if since:
             st.info(
-                f"`{metric}` changed formula; only packs with facts_method "
-                f"{rn.ta.FACTS_METHOD} are charted, and none has it for these ETFs yet."
+                f"`{metric}` changed formula in facts_method {since}; only packs from "
+                f"{since} on are charted, and none has it for these ETFs yet."
             )
         else:
             st.info("No run has that metric for these ETFs.")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
 import analytics as ta
 
@@ -25,40 +26,83 @@ def test_factor_beta_univariate():
     assert abs(beta - 1.5) < 0.15
 
 
-def test_macro_beta_decomposition_exact_recovery():
-    """Verify OLS decomposition recovers exact known beta weights and R2 = 1.0 on clean data."""
-    dates = pd.date_range("2025-01-01", periods=260, freq="B")
-    np.random.seed(123)
+def _yield_level(changes_pp, start=4.2):
+    """A 10Y yield quoted like ^TNX: in percent (4.2 = 4.20%)."""
+    return start + np.cumsum(changes_pp)
 
-    # 3 uncorrelated random factors
-    ret_tnx = np.random.normal(0, 0.01, size=len(dates))
-    ret_dxy = np.random.normal(0, 0.005, size=len(dates))
-    ret_wti = np.random.normal(0, 0.02, size=len(dates))
 
-    # Known linear combination: y = -0.5*tnx + 1.8*dxy + 0.4*wti
-    ret_y = -0.5 * ret_tnx + 1.8 * ret_dxy + 0.4 * ret_wti + 0.0002
-
-    factors_df = pd.DataFrame(
+def _three_factor_world(n=260, seed=123, tnx_beta=-0.13):
+    dates = pd.date_range("2025-01-01", periods=n, freq="B")
+    rng = np.random.default_rng(seed)
+    d_tnx = rng.normal(0, 0.05, n)  # daily yield change, percentage points
+    ret_dxy = rng.normal(0, 0.005, n)
+    ret_wti = rng.normal(0, 0.02, n)
+    ret_y = tnx_beta * d_tnx + 1.8 * ret_dxy + 0.4 * ret_wti + 0.0002
+    factors = pd.DataFrame(
         {
-            "tnx": 100.0 * np.cumprod(1.0 + ret_tnx),
+            "tnx": _yield_level(d_tnx),
             "dxy": 100.0 * np.cumprod(1.0 + ret_dxy),
             "wti": 100.0 * np.cumprod(1.0 + ret_wti),
         },
         index=dates,
     )
-    y_px = pd.Series(50.0 * np.cumprod(1.0 + ret_y), index=dates)
+    return pd.Series(50.0 * np.cumprod(1.0 + ret_y), index=dates), factors
 
-    decomp = ta.macro_beta_decomposition(y_px, factors_df, window=252)
 
-    assert decomp["tnx"] is not None
-    assert decomp["dxy"] is not None
-    assert decomp["wti"] is not None
-    assert decomp["macro_r2"] is not None
-
-    assert abs(decomp["tnx"] - (-0.5)) < 0.02
+def test_macro_beta_decomposition_exact_recovery():
+    """A yield factor is measured in percentage-point CHANGES, so its beta is the
+    ETF return per +1.00pp (100bp) move: -0.13 = -13% per +100bp, about what
+    TLT shows. Price factors stay in % returns. R2 = 1 on noise-free data."""
+    y, factors = _three_factor_world()
+    decomp = ta.macro_beta_decomposition(y, factors, window=252, diff_cols=("tnx",))
+    assert abs(decomp["tnx"] - (-0.13)) < 0.002
     assert abs(decomp["dxy"] - 1.8) < 0.02
     assert abs(decomp["wti"] - 0.4) < 0.02
     assert decomp["macro_r2"] > 0.99
+
+
+def test_yield_beta_scales_with_the_quote_unit_and_its_tstat_does_not():
+    """Quoting the yield x10 (some feeds do) divides its beta by 10; the t-stat,
+    which is what says whether the beta is distinguishable from zero, is unchanged."""
+    rng = np.random.default_rng(7)
+    y, factors = _three_factor_world()
+    y = y * np.exp(np.cumsum(rng.normal(0, 0.004, len(y))))  # add noise: finite t-stats
+    a = ta.macro_beta_decomposition(y, factors, window=252, diff_cols=("tnx",))
+    b = ta.macro_beta_decomposition(
+        y, factors.assign(tnx=factors["tnx"] * 10), window=252, diff_cols=("tnx",)
+    )
+    assert b["tnx"] == pytest.approx(a["tnx"] / 10, abs=1e-4)  # betas round to 4 dp
+    assert b["tnx_tstat"] == pytest.approx(a["tnx_tstat"], abs=0.01)  # t-stats to 2 dp
+
+
+def test_tstat_separates_a_real_factor_from_noise():
+    """KRE and SMH 10Y betas came out with |t| ~ 0.3 on real data: a number that
+    looks like a sensitivity but is indistinguishable from zero."""
+    n = 260
+    dates = pd.date_range("2025-01-01", periods=n, freq="B")
+    rng = np.random.default_rng(11)
+    real, noise = rng.normal(0, 0.01, n), rng.normal(0, 0.01, n)
+    ret_y = 1.0 * real + rng.normal(0, 0.01, n)
+    factors = pd.DataFrame(
+        {
+            "real": 100 * np.cumprod(1 + real),
+            "noise": 100 * np.cumprod(1 + noise),
+        },
+        index=dates,
+    )
+    y = pd.Series(50 * np.cumprod(1 + ret_y), index=dates)
+    out = ta.macro_beta_decomposition(y, factors, window=252)
+    assert out["real_tstat"] > 10
+    assert abs(out["noise_tstat"]) < 3
+
+
+def test_collinear_factors_give_no_betas():
+    """Two identical factors cannot be told apart; any split of the beta between
+    them is arbitrary, so nothing is reported."""
+    y, factors = _three_factor_world()
+    out = ta.macro_beta_decomposition(y, factors.assign(wti=factors["dxy"]), window=252)
+    assert out["dxy"] is None and out["wti"] is None
+    assert out["dxy_tstat"] is None and out["macro_r2"] is None
 
 
 def test_macro_beta_handles_edge_cases():

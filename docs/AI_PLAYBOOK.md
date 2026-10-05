@@ -126,6 +126,12 @@ The columns that carry the most information, and why:
 - `sharpe_1y`, `sortino_1y`, `max_dd_1y`, `ann_vol_1y` — risk. Sharpe/Sortino use a live 3M T-bill.
   `ret_ytd` and `sortino_1y` changed formula on 2026-10-05 (`facts_method` v1 → v2):
   do not compare them with packs up to 2026-10-02.
+- `beta_tnx_1y` / `beta_dxy_1y` / `beta_wti_1y` + `*_tstat`, `macro_r2_1y` — joint
+  daily sensitivity to the 10Y yield, the dollar and oil over 252d. `beta_tnx_1y`
+  is per +1 percentage point (100bp) of yield: TLT ≈ -0.13. **Read the t-stat
+  first:** |t| under ~2 means the beta is noise for that window (KRE and SMH
+  read |t| ≈ 0.3 on 2026-10-05). From `facts_method` v3 only; v1/v2 betas used
+  % changes of the yield level and are not comparable.
 - `pivots_below` / `pivots_above` + `atr14` — build entry and stop levels from
   these, not from round numbers.
 

@@ -144,3 +144,27 @@ def test_load_run_stamps_legacy_facts_method(tmp_path):
     assert set(runs.load_run("2026-10-02", tmp_path).facts["facts_method"]) == {
         ta.LEGACY_FACTS_METHOD
     }
+
+
+def test_facts_history_keeps_each_metric_from_the_method_it_became_comparable(tmp_path):
+    """v3 changed only the macro betas: ret_ytd from a v2 pack still belongs on
+    the chart, beta_tnx_1y from a v2 pack (yield % change) does not."""
+    for date, method, beta in (("2026-10-05", "v2", -0.58), ("2026-10-06", "v3", -0.13)):
+        _pack(
+            tmp_path,
+            date,
+            facts=[
+                {
+                    "ticker": "TLT",
+                    "ret_ytd": 0.01,
+                    "beta_tnx_1y": beta,
+                    "quote_date": date,
+                    "facts_method": method,
+                }
+            ],
+        )
+    assert list(runs.facts_history("ret_ytd", ["TLT"], tmp_path).index) == [
+        "2026-10-05",
+        "2026-10-06",
+    ]
+    assert list(runs.facts_history("beta_tnx_1y", ["TLT"], tmp_path).index) == ["2026-10-06"]

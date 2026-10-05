@@ -84,7 +84,7 @@ def profile(
 
             # Macro factor betas (1y trailing)
             try:
-                from etf_universe import MACRO_FACTORS
+                from etf_universe import MACRO_FACTOR_DIFF, MACRO_FACTORS
 
                 if MACRO_FACTORS:
                     f_ticks = list(MACRO_FACTORS.values())
@@ -106,7 +106,9 @@ def profile(
                             f_dict[fname] = ta.as_of(raw_f["Close"].dropna(), as_of)
                     if f_dict:
                         f_df = pd.DataFrame(f_dict).dropna()
-                        out["macro_betas"] = ta.macro_beta_decomposition(c, f_df, window=252)
+                        out["macro_betas"] = ta.macro_beta_decomposition(
+                            c, f_df, window=252, diff_cols=MACRO_FACTOR_DIFF
+                        )
             except Exception:
                 pass
 
