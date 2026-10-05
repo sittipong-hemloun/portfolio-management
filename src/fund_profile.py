@@ -18,6 +18,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "config"))
 sys.path.insert(0, str(_ROOT / "src"))
 import analytics as ta  # noqa: E402
+import yfretry  # noqa: E402
 
 
 def _fund_info(info: dict) -> dict:
@@ -145,7 +146,7 @@ def profile(
         out["fund"] = {"note": "holdings/AUM/sector mix skipped — no history for as_of reads"}
         return out
     try:
-        out["fund"] = _fund_info(tk.info)
+        out["fund"] = _fund_info(yfretry.call(lambda: tk.info))
     except Exception as e:  # noqa: BLE001
         out["fund"] = {"error": str(e)}
 
@@ -153,7 +154,8 @@ def profile(
     fd = getattr(tk, "funds_data", None)
     if fd is not None:
         try:
-            th = fd.top_holdings
+            # None = yfinance swallowed an error (often a 429); empty = no holdings
+            th = yfretry.call(lambda: fd.top_holdings, retry_if=lambda r: r is None)
             if isinstance(th, pd.DataFrame) and not th.empty:
                 out["top_holdings"] = [
                     {

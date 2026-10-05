@@ -30,6 +30,7 @@ import sys
 import threading as _threading
 from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
 from concurrent.futures import as_completed as _as_completed
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -43,6 +44,7 @@ sys.path.insert(0, str(_ROOT / "config"))
 
 import analytics as ta  # noqa: E402
 import fund_profile  # noqa: E402
+import yfretry  # noqa: E402
 
 
 def find_snapshot_date(as_of: str, runs_dir: Path | str | None = None) -> str | None:
@@ -137,7 +139,7 @@ EST_FIELDS = (
 
 def _est_frame(tk, attr: str) -> pd.DataFrame | None:
     try:
-        f = getattr(tk, attr)
+        f = yfretry.call(partial(getattr, tk, attr))
     except Exception:  # noqa: BLE001 - no estimates for this holding
         return None
     return f if isinstance(f, pd.DataFrame) and not f.empty else None
@@ -246,7 +248,7 @@ def _fetch_holding_info(
     for cand in _candidate_symbols(symbol, name):
         try:
             tk = yf.Ticker(cand)
-            ci = tk.info
+            ci = yfretry.call(partial(getattr, tk, "info"))
             if ci and any(
                 ci.get(k) is not None
                 for k in (

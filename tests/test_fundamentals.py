@@ -586,3 +586,50 @@ def test_estimates_absent_from_old_snapshots_add_no_columns():
     """Packs before estimates were collected must not roll up to zeros."""
     out = fu.fund_fundamentals("TEST", cons=_cons([{"weight": 0.5, "ps": 2.0}]))
     assert not [k for k in out if k.startswith("est_")]
+
+
+# --------------------------------------------------------------------- rate limits
+def test_fetch_holding_retries_a_rate_limited_info_call(monkeypatch):
+    """2026-10-05 brief: 24 holdings were dropped after one HTTP 429 each."""
+    from yfinance.exceptions import YFRateLimitError
+
+    import yfretry
+
+    monkeypatch.setattr(yfretry, "_sleep", lambda s: None)
+    calls = {"n": 0}
+
+    class Limited:
+        def __init__(self, sym):
+            pass
+
+        @property
+        def info(self):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise YFRateLimitError()
+            return {"marketCap": 5.0e9, "currency": "USD", "financialCurrency": "USD"}
+
+    monkeypatch.setattr(fu.yf, "Ticker", Limited)
+    row = fu._fetch_holding({"symbol": "ASTS", "weight": 0.04, "name": "AST"}, "UFO")
+    assert row["market_cap"] == 5.0e9
+    assert "error" not in row
+
+
+def test_estimate_fields_retry_a_rate_limited_fetch(monkeypatch):
+    from yfinance.exceptions import YFRateLimitError
+
+    import yfretry
+
+    monkeypatch.setattr(yfretry, "_sleep", lambda s: None)
+
+    class Limited(_EstTicker):
+        tries = 0
+
+        @property
+        def eps_trend(self):
+            Limited.tries += 1
+            if Limited.tries == 1:
+                raise YFRateLimitError()
+            return _EstTicker.eps_trend
+
+    assert fu._estimate_fields(Limited())["est_eps_1y"] == pytest.approx(21.93)

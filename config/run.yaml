@@ -54,6 +54,11 @@ macro_factors:
   tnx: "^TNX"
   dxy: "DX-Y.NYB"
   wti: "CL=F"
+# Yahoo rate-limits bursts (HTTP 429). A rate-limited lookup is retried with
+# doubling waits (backoff_seconds, x2, x4 ...) up to `attempts` tries in all.
+yahoo_retry:
+  attempts: 4
+  backoff_seconds: 5
 cmf_windows:
   - 10
   - 20
