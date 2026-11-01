@@ -1,0 +1,24 @@
+{
+  "generated_utc": "2026-10-18T21:08:30+00:00",
+  "as_of": null,
+  "point_in_time": false,
+  "python": "3.13.0",
+  "yfinance": "1.7.0",
+  "pandas": "3.0.5",
+  "git_sha": "827051d",
+  "git_dirty": false,
+  "argv": "src/brief.py --tickers XLK QQQ XLE XOP DRAM",
+  "run_date": "2026-10-19",
+  "n_etfs": 5,
+  "tickers": [
+    "XLK",
+    "QQQ",
+    "XLE",
+    "XOP",
+    "DRAM"
+  ],
+  "with_fundamentals": true,
+  "fundamentals_source": "live",
+  "fundamentals_snapshot_date": null,
+  "risk_free_annual": "auto"
+}
