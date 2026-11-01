@@ -146,3 +146,20 @@ def test_failed_force_rebuild_leaves_the_old_pack_intact(tmp_path, monkeypatch):
 
     assert (out / "run_meta.json").exists()
     assert (out / "fundamentals.csv").read_text() == "previous"
+
+
+def test_build_writes_the_correlation_matrix(tmp_path, monkeypatch):
+    facts = pd.DataFrame([{"ticker": "AAA", "close": 10.0}]).set_index("ticker")
+    facts.attrs["correlation_1y"] = {
+        "AAA": {"AAA": 1.0, "BBB": 0.5},
+        "BBB": {"AAA": 0.5, "BBB": 1.0},
+    }
+    macro_snap = pd.DataFrame([{"proxy": "^TNX", "last": 4.2}]).set_index("proxy")
+    monkeypatch.setattr(brief.collect, "collect_watchlist", lambda *a, **k: facts)
+    monkeypatch.setattr(brief.macro, "snapshot", lambda **k: macro_snap)
+
+    out = brief.build(["AAA"], outdir=tmp_path / "custom", with_fundamentals=False)
+
+    corr = pd.read_csv(out / "correlation_1y.csv", index_col="ticker")
+    assert corr.loc["AAA", "BBB"] == pytest.approx(0.5)
+    assert "correlation_1y.csv" in brief.GENERATED_FILES

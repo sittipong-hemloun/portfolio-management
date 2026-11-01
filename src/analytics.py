@@ -167,6 +167,54 @@ def period_returns(px: pd.Series, windows: dict[str, int] | None = None) -> dict
     return out
 
 
+def skip_month_return(px: pd.Series, lookback: int = 252, skip: int = 21) -> float:
+    """Return from `lookback` bars ago to `skip` bars ago: the 12-1 momentum window. Fact.
+
+    Skipping the latest month is the convention in the momentum literature (the
+    last month tends to reverse). NaN when the series is shorter than `lookback` + 1.
+    """
+    px = px.dropna()
+    if len(px) <= lookback:
+        return float("nan")
+    return float(px.iloc[-skip - 1] / px.iloc[-lookback - 1] - 1)
+
+
+def _formation_returns(px: pd.Series, lookback: int, skip: int) -> pd.Series:
+    px = px.dropna()
+    if len(px) <= lookback:
+        return pd.Series(dtype=float)
+    return px.iloc[-lookback - 1 : len(px) - skip].pct_change().dropna()
+
+
+def skip_month_return_over_vol(
+    px: pd.Series, lookback: int = 252, skip: int = 21, trading_days: int = TRADING_DAYS
+) -> float:
+    """`skip_month_return` / annualised vol of daily returns over the same window. Fact.
+
+    Momentum per unit of risk (a plain ratio), the volatility-scaled form used in
+    time-series momentum research.
+    """
+    r = _formation_returns(px, lookback, skip)
+    vol = r.std() * np.sqrt(trading_days) if len(r) > 1 else float("nan")
+    if np.isnan(vol) or vol < 1e-12:
+        return float("nan")
+    return float(skip_month_return(px, lookback, skip) / vol)
+
+
+def information_discreteness(px: pd.Series, lookback: int = 252, skip: int = 21) -> float:
+    """Da, Gurun & Warachka (2014) information discreteness over the 12-1 window. Fact.
+
+    sign(window return) x (share of down days - share of up days), from -1 to 1.
+    Negative = the move arrived continuously (many small days in its direction);
+    positive = it came from a few large days. Flat days count in the denominator.
+    """
+    r = _formation_returns(px, lookback, skip)
+    if r.empty:
+        return float("nan")
+    ret = float((1 + r).prod() - 1)
+    return float(np.sign(ret) * ((r < 0).mean() - (r > 0).mean()))
+
+
 def cagr(px: pd.Series) -> float:
     px = px.dropna()
     if len(px) < 2:
@@ -668,3 +716,34 @@ def letf_tracking(
         out[f"letf_path_{label}"] = round(ideal - lx, 6)
         out[f"letf_cost_{label}"] = round(fund_ret - ideal, 6)
     return out
+
+
+# --------------------------------------------------------------------- co-movement
+def return_correlation(
+    closes: pd.DataFrame, window: int = TRADING_DAYS, min_periods: int = 126
+) -> pd.DataFrame:
+    """Pairwise correlation of daily returns over the last `window` bars. Fact.
+
+    `closes` is wide (rows = dates, columns = tickers). Each pair uses the days both
+    traded; a pair with fewer than `min_periods` shared days is NaN (a young fund).
+    Rows and columns keep the input's column order.
+    """
+    r = closes.sort_index().dropna(how="all").pct_change(fill_method=None).iloc[1:]
+    return r.tail(window).corr(min_periods=min_periods)
+
+
+def nearest_by_correlation(corr: pd.DataFrame) -> pd.DataFrame:
+    """For each ticker, the OTHER ticker with the highest return correlation, and its value.
+
+    Columns `nearest_fund` and `nearest_fund_corr`; None / NaN when a ticker has no
+    valid pair. Ties go to the first in column order. Fact.
+    """
+    rows = {}
+    for t in corr.index:
+        others = corr.loc[t].drop(labels=[t], errors="ignore").dropna()
+        if others.empty:
+            rows[t] = {"nearest_fund": None, "nearest_fund_corr": float("nan")}
+        else:
+            best = others.idxmax()
+            rows[t] = {"nearest_fund": best, "nearest_fund_corr": float(others[best])}
+    return pd.DataFrame.from_dict(rows, orient="index")

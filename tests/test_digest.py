@@ -81,6 +81,25 @@ def test_every_facts_column_has_a_legend_entry(monkeypatch):
     assert "*_tstat" in digest._legend_for(["beta_tnx_1y_tstat"])
 
 
+def test_momentum_and_nearest_fund_columns_flow_through(monkeypatch):
+    meta = universe_frame()
+    pair = list(meta.index[:2])
+
+    def fake_download(ticks, period, use_cache=True):
+        return {
+            t: _ohlcv(seed=i) for i, t in enumerate(sorted(set(ticks) | set(meta["benchmark"])))
+        }
+
+    monkeypatch.setattr(collect, "_download", fake_download)
+    df = collect.collect_watchlist(pair, rf_annual=0.0, with_fund_facts=False)
+    for col in ("ret_12_1", "ret_12_1_over_vol", "fip_id_12_1", "nearest_fund_corr_1y"):
+        assert df[col].notna().all(), col
+    assert set(df["nearest_fund_1y"]) == set(pair)  # each other's nearest
+    corr = collect.correlation_frame(df)
+    assert list(corr.index) == sorted(pair) and corr.loc[pair[0], pair[0]] == pytest.approx(1.0)
+    assert digest.is_pct_col("ret_12_1") and not digest.is_pct_col("ret_12_1_over_vol")
+
+
 def test_leveraged_fund_columns_have_legend_entries(monkeypatch):
     df = _facts_frame(monkeypatch, "URAA")
     letf = [c for c in df.columns if c.startswith("letf_")]

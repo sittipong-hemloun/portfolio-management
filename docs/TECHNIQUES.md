@@ -42,6 +42,12 @@ a Claude session does the analysis.
   underlying = path effect (ideal daily reset) + costs, and the L(L-1)/2 sigma^2
   variance drag (Avellaneda & Zhang 2010; Cheng & Madhavan 2009).
 
+- **Research-grade momentum** — `ret_12_1` (skip-month), `ret_12_1_over_vol`
+  (vol-scaled, Moskowitz–Ooi–Pedersen) and `fip_id_12_1` (information
+  discreteness, Da–Gurun–Warachka 2014).
+- **Correlation output** — `correlation_1y.csv` per pack + `nearest_fund_*`.
+  Hierarchical cluster order (HRP-style) skipped: it would add scipy.
+
 ## Considered, deliberately skipped
 
 - **Full backtest engine / walk-forward** — out of scope; `as_of` is enough to

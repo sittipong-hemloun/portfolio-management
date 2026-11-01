@@ -26,6 +26,11 @@ METRIC_LEGEND: dict[str, str] = {
     "close": "last close, fund currency",
     "ret_*": "trailing total return, DECIMAL (0.12 = +12%); ret_ytd = since the prior year's last close (first close for a fund listed this year)",
     "rs_*": "change in price/benchmark ratio over the window, decimal",
+    "ret_12_1": "12-1 momentum: return from 252 bars ago to 21 bars ago (skips the latest month, the standard formation window in momentum research), DECIMAL",
+    "ret_12_1_over_vol": "ret_12_1 / annualised vol of daily returns over the same window: momentum per unit of risk, a plain RATIO (not a percent)",
+    "fip_id_12_1": "information discreteness over the 12-1 window (Da, Gurun & Warachka 2014): sign(ret_12_1) x (share of down days - share of up days), -1..1. NEGATIVE = the move came continuously (many small days its way); POSITIVE = it came from a few large days",
+    "nearest_fund_1y": "the OTHER watchlist fund whose daily returns correlate most with this one over the last 252 bars (full matrix: correlation_1y.csv)",
+    "nearest_fund_corr_1y": "that correlation, -1..1. ~0.9+ means the two are close to one bet",
     "rrg_ratio": "RRG RS-Ratio, ~100-centred (>100 = outperforming benchmark trend)",
     "rrg_momentum": "RRG RS-Momentum, ~100-centred (>100 = RS-Ratio rising)",
     "rrg_quadrant": "leading | weakening | lagging | improving (geometric region only)",
@@ -164,6 +169,8 @@ _DEFAULT_COLS = [
     "ret_3m",
     "ret_6m",
     "ret_12m",
+    "ret_12_1",
+    "fip_id_12_1",
     "rs_3m",
     "rs_6m",
     "rrg_ratio",
@@ -181,6 +188,8 @@ _DEFAULT_COLS = [
     "obv_trend_63d",
     "cmf20",
     "cmf_delta_10_60",
+    "nearest_fund_1y",
+    "nearest_fund_corr_1y",
 ]
 
 _PCT_COLS = {
@@ -190,6 +199,7 @@ _PCT_COLS = {
     "ret_6m",
     "ret_12m",
     "ret_ytd",
+    "ret_12_1",
     "rs_1m",
     "rs_3m",
     "rs_6m",

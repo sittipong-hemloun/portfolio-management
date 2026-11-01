@@ -124,6 +124,19 @@ The columns that carry the most information, and why:
   is a very different entry than `+10%`.
 - `rrg_ratio` / `rrg_momentum` / `rrg_quadrant` — relative rotation vs the fund's
   own benchmark. Quadrant names are geometric, not advice.
+- `ret_12_1` / `ret_12_1_over_vol` / `fip_id_12_1` — **momentum as the research
+  measures it.** `ret_12_1` is the return from 12 months to 1 month ago (the
+  latest month is skipped; it tends to reverse). `_over_vol` divides it by the
+  window's annualised vol — a ratio, comparable across a 15%-vol and a 60%-vol
+  fund. `fip_id_12_1` (Da, Gurun & Warachka 2014) says how the move arrived:
+  negative = many small days in its direction (the kind that has persisted),
+  positive = a few big jumps (the kind that has not). External evidence, not yet
+  tested on this watchlist — quote it as context, not as a verdict.
+- `nearest_fund_1y` / `nearest_fund_corr_1y` + **`correlation_1y.csv`** — return
+  correlation between watchlist funds over 252 bars (a pair needs 126 shared
+  days). Use it for the picks' pairwise correlations and their correlation with
+  the owner's holdings. A leveraged fund's nearest is usually its own underlying
+  (URAA ↔ URA 0.99): that is the same bet at 2x, not a sibling.
 - `obv_trend_63d` — **volume confirmation.** Positive means the advance is being
   bought. Price highs with negative OBV is a non-confirmation worth naming.
 - `sharpe_1y`, `sortino_1y`, `max_dd_1y`, `ann_vol_1y` — risk. Sharpe/Sortino use a live 3M T-bill.

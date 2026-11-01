@@ -392,3 +392,58 @@ def test_letf_tracking_short_history_is_none():
     out = ta.letf_tracking(fund, under, 2.0, windows={"3m": 63})
     assert out["letf_vs_lx_3m"] is None
     assert out["letf_beta_1y"] is None and out["letf_var_drag_1y"] is None
+
+
+# --------------------------------------------------------------------- 12-1 momentum
+def test_skip_month_return_uses_the_12_1_window():
+    s = _series(100 * 1.001 ** np.arange(300))
+    assert ta.skip_month_return(s) == pytest.approx(1.001**231 - 1)
+    assert np.isnan(ta.skip_month_return(s.iloc[:252]))  # needs lookback + 1 bars
+
+
+def test_skip_month_return_ignores_the_latest_month():
+    vals = np.r_[np.full(280, 100.0), np.full(21, 50.0)]  # crash only in the last month
+    assert ta.skip_month_return(_series(vals)) == pytest.approx(0.0)
+
+
+def test_skip_month_return_over_vol_is_return_per_unit_of_vol():
+    rng = np.random.default_rng(5)
+    s = _series(100 * np.cumprod(1 + rng.normal(0.001, 0.02, 300)))
+    r = s.iloc[-253 : len(s) - 21].pct_change().dropna()
+    expected = ta.skip_month_return(s) / (r.std() * np.sqrt(252))
+    assert ta.skip_month_return_over_vol(s) == pytest.approx(expected)
+
+
+def test_information_discreteness_continuous_vs_discrete():
+    steady = _series(100 * 1.002 ** np.arange(300))  # every day a small gain
+    assert ta.information_discreteness(steady) == pytest.approx(-1.0)
+    # same direction, but carried by a few big days against many small losing days
+    r = np.full(300, -0.001)
+    r[[50, 120, 200]] = 0.25
+    jumpy = _series(100 * np.cumprod(1 + r))
+    assert ta.skip_month_return(jumpy) > 0
+    assert ta.information_discreteness(jumpy) > 0.9
+
+
+# --------------------------------------------------------------------- correlation
+def test_return_correlation_and_nearest_fund():
+    rng = np.random.default_rng(7)
+    base = rng.normal(0, 0.01, 300)
+    idx = pd.date_range("2024-01-01", periods=300, freq="B")
+    closes = pd.DataFrame(
+        {
+            "A": 100 * np.cumprod(1 + base),
+            "B": 100 * np.cumprod(1 + base + rng.normal(0, 0.002, 300)),
+            "C": 100 * np.cumprod(1 + rng.normal(0, 0.01, 300)),
+            "YOUNG": [np.nan] * 250 + list(100 * np.cumprod(1 + base[-50:])),
+        },
+        index=idx,
+    )
+    corr = ta.return_correlation(closes, window=252, min_periods=126)
+    assert list(corr.columns) == ["A", "B", "C", "YOUNG"]
+    assert corr.loc["A", "A"] == pytest.approx(1.0)
+    assert corr.loc["A", "B"] > 0.95 and abs(corr.loc["A", "C"]) < 0.3
+    assert np.isnan(corr.loc["A", "YOUNG"])  # 49 shared days < min_periods
+    near = ta.nearest_by_correlation(corr)
+    assert near.loc["A", "nearest_fund"] == "B" and near.loc["B", "nearest_fund"] == "A"
+    assert pd.isna(near.loc["YOUNG", "nearest_fund"])

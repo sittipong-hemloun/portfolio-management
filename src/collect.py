@@ -121,6 +121,10 @@ def _fund_facts(ticker: str) -> dict:
     return facts
 
 
+def _r(v: float, digits: int) -> float | None:
+    return round(float(v), digits) if pd.notna(v) else None
+
+
 def _letf_underlyings(meta: pd.DataFrame, ticks: list[str]) -> set[str]:
     """Underlying tickers of the leveraged / inverse funds among `ticks` (watchlist tags)."""
     if "underlying" not in meta:
@@ -212,6 +216,9 @@ def collect_watchlist(
         row["close"] = round(float(c.iloc[-1]), 4)
 
         row.update({k: round(v, 6) for k, v in ta.period_returns(c, windows=ret_w).items()})
+        row["ret_12_1"] = _r(ta.skip_month_return(c), 6)
+        row["ret_12_1_over_vol"] = _r(ta.skip_month_return_over_vol(c), 4)
+        row["fip_id_12_1"] = _r(ta.information_discreteness(c), 4)
 
         maf = ta.moving_average_frame(c).iloc[-1]
         for w in (20, 50, 100, 200):
@@ -300,10 +307,30 @@ def collect_watchlist(
             time.sleep(pause)
 
     out = pd.DataFrame(rows).set_index("ticker").sort_index()
+    corr_cfg = RUN_CONFIG.get("correlation", {})
+    priced = [t for t in out.index if t in close]
+    corr = ta.return_correlation(
+        pd.DataFrame({t: close[t] for t in priced}),
+        window=int(corr_cfg.get("window", 252)),
+        min_periods=int(corr_cfg.get("min_periods", 126)),
+    )
+    near = ta.nearest_by_correlation(corr) if priced else pd.DataFrame()
+    out["nearest_fund_1y"] = near["nearest_fund"].reindex(out.index) if priced else None
+    out["nearest_fund_corr_1y"] = (
+        near["nearest_fund_corr"].reindex(out.index).round(4) if priced else float("nan")
+    )
     if validate:
         validate_etf_facts(out)
     out.attrs["run_meta"] = runmeta.run_meta(as_of=as_of, period=period, n_etfs=len(out))
+    # full matrix as a plain dict: a DataFrame in attrs breaks pandas' attrs comparison
+    out.attrs["correlation_1y"] = corr.round(4).to_dict()
     return out
+
+
+def correlation_frame(facts: pd.DataFrame) -> pd.DataFrame | None:
+    """The return-correlation matrix `collect_watchlist` computed, or None if absent."""
+    corr = facts.attrs.get("correlation_1y")
+    return pd.DataFrame(corr).rename_axis("ticker") if corr else None
 
 
 # Column order for compact display only — not a ranking, not a filter.
@@ -372,6 +399,11 @@ def write_all(df: pd.DataFrame, stem: str | Path | None = None) -> dict[str, Pat
 
     paths["digest"] = stem.with_suffix(".md")
     paths["digest"].write_text(facts_digest(df))
+
+    corr = correlation_frame(df)
+    if corr is not None:
+        paths["correlation"] = stem.with_name(stem.name + "_correlation_1y.csv")
+        corr.to_csv(paths["correlation"])
 
     meta = df.attrs.get("run_meta") or runmeta.run_meta()
     paths["meta"] = runmeta.write_sidecar(paths["csv"], meta)

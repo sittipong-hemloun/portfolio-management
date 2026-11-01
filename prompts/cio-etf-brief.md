@@ -137,7 +137,8 @@ Where the cycle is and which business groups usually lead in that phase.
 
 ### 5. Momentum and positioning — **as veto and timing, not as a driver**
 Trend structure (moving-average cross direction and *age*, distance from the
-200-day, days since the trough and since the 52-week high), relative strength,
+200-day, days since the trough and since the 52-week high), 12-1 momentum
+(`ret_12_1`, `ret_12_1_over_vol`) and how it arrived (`fip_id_12_1`), relative strength,
 volume confirmation, and fund flows. Distinguish a counter-trend bounce from a
 trend. Heavy inflows after a large price gain are a crowding warning, not
 confirmation.
@@ -165,8 +166,10 @@ or a named macro print.
   that choice against the narrower siblings the same way you would justify a
   niche fund against a broad one.
 - **Check correlation between your three picks.** Report the pairwise
-  correlations. Two funds correlating above ~0.9 are one bet, not two — if you
-  recommend both, justify it explicitly.
+  correlations from `correlation_1y.csv` in the pack (watchlist funds; compute by
+  hand only for funds you added). Two funds correlating above ~0.9 are one bet,
+  not two — if you recommend both, justify it explicitly. `nearest_fund_1y` in
+  facts names each fund's closest sibling.
 - **Leveraged / inverse vehicles:** if a candidate (or a holding) carries
   `letf_*` columns, quote `letf_var_drag_1y` and the 3m/12m path and cost terms,
   and say what trend the underlying needs for the leveraged fund to beat it.

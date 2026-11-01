@@ -37,6 +37,11 @@ ETF_FACTS_SCHEMA = DataFrameSchema(
         "ret_3m": Column(float, _pct, nullable=True, required=False),
         "ret_6m": Column(float, _pct, nullable=True, required=False),
         "ret_12m": Column(float, _pct, nullable=True, required=False),
+        "ret_12_1": Column(float, _pct, nullable=True, required=False),
+        "fip_id_12_1": Column(float, Check.in_range(-1.0, 1.0), nullable=True, required=False),
+        "nearest_fund_corr_1y": Column(
+            float, Check.in_range(-1.0, 1.0), nullable=True, required=False
+        ),
         "rsi14": Column(float, Check.in_range(0, 100), nullable=True, required=False),
         "ann_vol_1y": Column(float, Check.ge(0), nullable=True, required=False),
         "max_dd_1y": Column(float, Check.le(0), nullable=True, required=False),

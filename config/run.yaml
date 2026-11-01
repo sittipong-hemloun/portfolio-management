@@ -69,6 +69,11 @@ cmf_windows:
   - 10
   - 20
   - 60
+# Return correlation between watchlist funds (correlation_1y.csv, nearest_fund_*):
+# trailing bars, and the shared days a pair needs before it gets a value.
+correlation:
+  window: 252
+  min_periods: 126
 # Windows for the leveraged/inverse-fund facts (letf_*), for watchlist rows that
 # carry a `leverage` tag. Trading days.
 letf_windows:
