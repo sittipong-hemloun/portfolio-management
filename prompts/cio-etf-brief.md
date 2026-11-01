@@ -31,6 +31,17 @@ this order: `macro.md` → `fundamentals.csv` → `facts.md` → `run_meta.json`
 Cross-check the latest close against the Massive aggregates endpoint before you
 quote any price — yfinance daily bars can lag a session.
 
+Then read the record of the past:
+
+```bash
+make outcomes    # what every previous pick did since its REPORT (data/outcomes.md)
+make holdings    # the owner's current mix: vol, risk share per position, drawdown
+```
+
+Say in one or two lines what the ledger shows (which stops were hit, which
+picks lag their benchmark, whether any stated horizon has elapsed). Do not let a
+few weeks of outcomes rewrite the method, and do not ignore them either.
+
 **The `config/watchlist.yaml` universe (66 funds) is a starting point, not the
 full candidate pool.** It is pre-screened toward narrow themes and can miss both
 ends of the spectrum: genuinely broad industry benchmarks, and genuinely narrow
@@ -156,6 +167,12 @@ or a named macro print.
 - **Check correlation between your three picks.** Report the pairwise
   correlations. Two funds correlating above ~0.9 are one bet, not two — if you
   recommend both, justify it explicitly.
+- **Leveraged / inverse vehicles:** if a candidate (or a holding) carries
+  `letf_*` columns, quote `letf_var_drag_1y` and the 3m/12m path and cost terms,
+  and say what trend the underlying needs for the leveraged fund to beat it.
+- **Relate the picks to what the owner already holds** (`make holdings`): report
+  each pick's correlation with the largest holding. A pick that correlates ~0.9+
+  with it adds to that bet rather than diversifying it — say so.
 - **Do not add scoring or ranking code to the repo.** Rank in your reasoning.
 
 # Output format
@@ -210,6 +227,9 @@ thesis** — a price level or a named macro print.
   why — in terms of what protects the downside and what drives the upside.
 - Data sources: this repo's evidence pack, plus FMP, Massive Market Data and the
   web. Cite them.
+- **Write `analysis/runs/<date>/picks.json`** for the three picks (and the siblings
+  you compared, under `considered`) with the base close, upside range, horizon and
+  every stop / invalidation price you named. Schema: `src/outcomes.py` docstring.
 
 ---
 

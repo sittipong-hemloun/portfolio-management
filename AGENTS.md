@@ -61,6 +61,8 @@ make query SQL="SELECT ..."       # run SQL via DuckDB analytics engine
 make sync-db                      # sync historical analysis/runs into DuckDB Parquet store
 make nb          # execute notebooks/cio_analysis.ipynb headless
 make app         # Streamlit dashboard -> http://localhost:8501 (holdings + evidence pack)
+make outcomes    # realised returns + level breaches of every recorded pick -> data/outcomes.*
+make holdings    # risk facts of config/holdings.yaml at the last close (network, prints only)
 ```
 
 `make brief` is the entry point for any analysis. It writes a dated folder under
@@ -98,7 +100,8 @@ Direct equivalents if `make` is unavailable: `.venv/bin/python -m pytest`,
 | `src/digest.py` | `facts_digest()` / `macro_digest()` → compact markdown + a units legend, for pasting into a prompt. `METRIC_LEGEND` is the source of truth for column meanings. |
 | `src/runmeta.py` | provenance stamp (utc time, lib versions, git sha, `git_dirty`, `as_of`) written as a `.meta.json` sidecar next to every artifact. |
 | `src/dashboard.py` | **web view** (`make app`, Streamlit). Display only: broker positions + the selected evidence pack. Never scores or ranks. |
-| `src/holdings.py` | owner's broker positions from `config/holdings.yaml` + arithmetic on them (value, P&L, weight). Facts only. |
+| `src/holdings.py` | owner's broker positions from `config/holdings.yaml` + arithmetic on them (value, P&L, weight) + `portfolio_risk()`: vol, per-position risk share, drawdown of the CURRENT mix replayed over past returns. Facts only — never a target weight. |
+| `src/outcomes.py` | **pick ledger.** Reads `analysis/runs/<date>/picks.json` (the analyst's recorded picks, ranges, stop / invalidation levels) and measures what prices did afterwards: return vs SPY and benchmark, max gain / loss, level breaches. No grade, no hit rate. |
 | `src/runs.py` | discover + load completed `analysis/runs/<date>/` packs; `facts_history()` for one metric across runs. Read-only. |
 | `src/db.py` | **local analytics engine.** DuckDB SQL execution over Parquet fact tables stored under `data/parquet/`. |
 | `src/fred.py` | FRED series listed in `run.yaml` `fred_series`, merged into `macro.snapshot`. Keyless public CSV via `curl_cffi`, or the official API when `FRED_API_KEY` is set. Cache under `data/.cache/fred/`. |
@@ -111,6 +114,17 @@ Direct equivalents if `make` is unavailable: `.venv/bin/python -m pytest`,
 | `docs/DATA_SOURCES.md` | live/blocked status of every data source + MCP tool (tested 2026-08-29). |
 | `docs/TECHNIQUES.md` | notes on comparable projects + which techniques this repo borrowed. |
 | `data/` | generated output + cache. Git-ignored. Never commit. |
+
+## Pick ledger and leveraged funds
+
+- A REPORT's picks belong in `picks.json` beside it (schema: `src/outcomes.py`
+  docstring). Write it when the REPORT is written; `brief --force` never deletes it.
+  Read `make outcomes` before a new brief — past picks are the only evidence of
+  whether the process works. Never turn it into a score in code.
+- Watchlist rows may carry `leverage` (2, -1 ...) and `underlying`; those rows get
+  `letf_*` facts (return vs L x underlying, split into path effect and costs, plus
+  the yearly variance drag). `underlying` can be a proxy — URAA's index blends URA
+  and URNM — say so when quoting.
 
 ## Point-in-time / look-ahead
 

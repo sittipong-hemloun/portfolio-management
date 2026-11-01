@@ -332,3 +332,63 @@ def test_iso_date_rejects_ambiguous_input(bad):
     """Unpadded dates compare wrongly as strings: '2026-09-26' <= '2026-9-5'."""
     with pytest.raises(ValueError):
         ta.iso_date(bad)
+
+
+# --------------------------------------------------------------------- leveraged ETFs
+def _letf_pair(lev: float, n: int = 300, seed: int = 3, daily_fee: float = 0.0):
+    """An underlying random walk and a fund that delivers exactly `lev` x its daily return."""
+    rng = np.random.default_rng(seed)
+    r_u = rng.normal(0.0, 0.03, n)
+    under = _series(100 * np.cumprod(1 + r_u))
+    fund = _series(50 * np.cumprod(1 + lev * r_u - daily_fee))
+    return fund, under, r_u
+
+
+def test_letf_tracking_exact_daily_reset_has_no_cost():
+    fund, under, _ = _letf_pair(2.0)
+    out = ta.letf_tracking(fund, under, 2.0, windows={"3m": 63, "12m": 252})
+    assert out["letf_beta_1y"] == pytest.approx(2.0, abs=1e-3)
+    for w in ("3m", "12m"):
+        assert out[f"letf_cost_{w}"] == pytest.approx(0.0, abs=1e-6)
+        assert out[f"letf_vs_lx_{w}"] == pytest.approx(
+            out[f"letf_path_{w}"] + out[f"letf_cost_{w}"], abs=1e-6
+        )
+
+
+def test_letf_tracking_path_matches_hand_calculation():
+    fund, under, r_u = _letf_pair(2.0)
+    out = ta.letf_tracking(fund, under, 2.0, windows={"12m": 252})
+    w = r_u[-252:]
+    lx = 2.0 * (np.prod(1 + w) - 1)
+    ideal = np.prod(1 + 2.0 * w) - 1
+    assert out["letf_path_12m"] == pytest.approx(ideal - lx, abs=1e-6)
+    var = np.var(w, ddof=1) * 252
+    assert out["letf_var_drag_1y"] == pytest.approx(-1.0 * var, rel=1e-4)  # L(L-1)/2 = 1
+
+
+def test_letf_tracking_fees_show_up_as_cost():
+    fund, under, _ = _letf_pair(2.0, daily_fee=0.0001)
+    out = ta.letf_tracking(fund, under, 2.0, windows={"12m": 252})
+    assert out["letf_cost_12m"] < 0
+
+
+def test_letf_tracking_inverse_fund_has_drag():
+    fund, under, _ = _letf_pair(-1.0)
+    out = ta.letf_tracking(fund, under, -1.0, windows={"12m": 252})
+    assert out["letf_beta_1y"] == pytest.approx(-1.0, abs=1e-3)
+    assert out["letf_var_drag_1y"] < 0  # L(L-1)/2 = 1 for L = -1
+
+
+def test_letf_tracking_without_underlying_uses_fund_variance():
+    fund, _, r_u = _letf_pair(2.0)
+    out = ta.letf_tracking(fund, None, 2.0, windows={"12m": 252})
+    assert out["letf_beta_1y"] is None and out["letf_path_12m"] is None
+    var_u = np.var(2.0 * r_u[-252:], ddof=1) * 252 / 4.0
+    assert out["letf_var_drag_1y"] == pytest.approx(-var_u, rel=1e-4)
+
+
+def test_letf_tracking_short_history_is_none():
+    fund, under, _ = _letf_pair(2.0, n=40)
+    out = ta.letf_tracking(fund, under, 2.0, windows={"3m": 63})
+    assert out["letf_vs_lx_3m"] is None
+    assert out["letf_beta_1y"] is None and out["letf_var_drag_1y"] is None

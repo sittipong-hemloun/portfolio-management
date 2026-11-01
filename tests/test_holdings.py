@@ -104,3 +104,62 @@ def _loaded(doc):
     for r in doc["holdings"]:
         r["ticker"] = r["ticker"].upper()
     return doc
+
+
+# ---------------------------------------------------------------- portfolio risk facts
+def _rets(n: int = 300, seed: int = 1) -> pd.DataFrame:
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    idx = pd.date_range("2025-01-01", periods=n, freq="B")
+    a = rng.normal(0, 0.03, n)
+    b = rng.normal(0, 0.01, n)
+    return pd.DataFrame({"AAA": a, "BBB": b, "HEDGE": -a}, index=idx)
+
+
+def test_risk_shares_sum_to_one_and_weights_are_rescaled():
+    per, summ = h.portfolio_risk(_rets(), {"AAA": 60.0, "BBB": 40.0})
+    assert per["weight"].sum() == pytest.approx(1.0)
+    assert per.loc["AAA", "weight"] == pytest.approx(0.6)
+    assert per["risk_share"].sum() == pytest.approx(1.0)
+    # the high-vol position carries more risk than its weight
+    assert per.loc["AAA", "risk_share"] > per.loc["AAA", "weight"]
+    assert summ["n_days"] == 300 and summ["ann_vol"] > 0
+
+
+def test_single_position_portfolio_is_that_position():
+    r = _rets()
+    per, summ = h.portfolio_risk(r, {"AAA": 1.0})
+    assert per.loc["AAA", "risk_share"] == pytest.approx(1.0)
+    assert summ["ann_vol"] == pytest.approx(r["AAA"].std() * math.sqrt(252))
+    assert per.loc["AAA", "corr_to_portfolio"] == pytest.approx(1.0)
+
+
+def test_an_offsetting_position_has_negative_risk_share():
+    per, _ = h.portfolio_risk(_rets(), {"AAA": 0.8, "HEDGE": 0.2})
+    assert per.loc["HEDGE", "risk_share"] < 0
+    assert per["risk_share"].sum() == pytest.approx(1.0)
+
+
+def test_drawdown_and_worst_window_of_a_known_path():
+    idx = pd.date_range("2025-01-01", periods=30, freq="B")
+    r = pd.DataFrame({"AAA": [0.10] + [-0.05] * 4 + [0.0] * 25}, index=idx)
+    _, summ = h.portfolio_risk(r, {"AAA": 1.0}, worst_window=4)
+    assert summ["max_drawdown"] == pytest.approx(0.95**4 - 1)
+    assert summ["worst_day"] == pytest.approx(-0.05)
+    assert summ["worst_4d"] == pytest.approx(0.95**4 - 1)
+
+
+def test_portfolio_risk_rejects_unknown_ticker():
+    with pytest.raises(KeyError):
+        h.portfolio_risk(_rets(), {"ZZZ": 1.0})
+
+
+def test_aligned_returns_keeps_only_common_dates_and_window():
+    idx = pd.date_range("2025-01-01", periods=10, freq="B")
+    closes = pd.DataFrame(
+        {"OLD": range(100, 110), "NEW": [None] * 4 + list(range(50, 56))}, index=idx, dtype=float
+    )
+    r = h.aligned_returns(closes, window=3)
+    assert len(r) == 3 and r.notna().all().all()
+    assert h.aligned_returns(closes).index[0] == idx[5]  # first common return

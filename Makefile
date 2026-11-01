@@ -3,7 +3,7 @@ PY := .venv/bin/python
 PIP := .venv/bin/pip
 T ?= URNM
 
-.PHONY: help setup test lint fmt brief macro collect fundamentals profile nb clean query sync-db app
+.PHONY: help setup test lint fmt brief macro collect fundamentals profile nb clean query sync-db app outcomes holdings
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -41,6 +41,12 @@ fundamentals: ## business-demand metrics from constituents:  make fundamentals T
 
 profile: ## deep profile one ETF:  make profile T=XBI  (ARGS="--as-of 2026-06-30")
 	$(PY) src/fund_profile.py $(T) $(ARGS)
+
+outcomes: ## realised returns + level breaches of every analysis/runs/*/picks.json -> data/outcomes.*
+	$(PY) src/outcomes.py $(ARGS)
+
+holdings: ## risk facts of config/holdings.yaml at the last daily close (network, prints only)
+	$(PY) src/holdings.py $(ARGS)
 
 nb: ## execute notebooks/cio_analysis.ipynb headless
 	cd notebooks && ../$(PY) -m jupyter nbconvert --to notebook --execute --inplace \

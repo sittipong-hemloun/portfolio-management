@@ -57,6 +57,14 @@ METRIC_LEGEND: dict[str, str] = {
     "beta_wti*": "ETF daily return per +1% in WTI crude (CL=F front month), 252d, jointly with the 10Y yield and DXY",
     "*_tstat": "beta / its heteroskedasticity-robust (HC1) standard error: standard errors from zero. |t| under ~2 means the beta cannot be told apart from zero over this window (conventional 95% level)",
     "macro_r2*": "share (0-1) of the ETF's daily return variance explained jointly by the 10Y yield, DXY and WTI over 252d",
+    # ---- leveraged / inverse funds (rows with a watchlist `leverage` tag only)
+    "letf_leverage": "daily leverage multiple from the watchlist `leverage` tag (2 = 2x daily reset, -1 = inverse); a tag, not computed",
+    "letf_underlying": "ticker the fund's daily target is measured against (watchlist `underlying` tag; may be a PROXY for the fund's own index). Empty = no single-ticker underlying",
+    "letf_beta_1y": "OLS slope of the fund's daily return on the underlying's daily return, 252d (close to the leverage multiple when it tracks)",
+    "letf_var_drag_1y": "-L(L-1)/2 x annualised variance of the underlying's daily returns, 252d: LOG return per year the daily reset gives up to volatility, decimal (-0.25 = -25%/yr). With no underlying, the fund's own variance / L^2 stands in",
+    "letf_vs_lx_*": "fund return minus leverage x the underlying's return over the window, decimal. = letf_path_* + letf_cost_*",
+    "letf_path_*": "ideal daily-reset return (compounded 1 + L x daily underlying return, no costs) minus leverage x the underlying's return, decimal: the volatility / path effect alone (negative in choppy markets, can be positive in a steady trend)",
+    "letf_cost_*": "fund return minus the ideal daily-reset return, decimal: fees, swap financing, index mismatch and tracking error together. Can be POSITIVE for an inverse fund, which earns interest on its collateral",
     "band_low_120d": "min price over last 120 bars",
     "band_high_120d": "max price over last 120 bars",
     "pivots_below": "mechanical swing pivot prices below the last close",
@@ -198,18 +206,21 @@ _PCT_COLS = {
     "vol_last_vs_20d",
     "vol_20d_vs_252d",
     "atr_pct",
+    "letf_var_drag_1y",
 }
+# Per-window LETF decimals; the windows come from run.yaml `letf_windows`.
+_PCT_PREFIXES = ("letf_vs_lx_", "letf_path_", "letf_cost_")
 
 
 def is_pct_col(col: str) -> bool:
     """True when `col` holds a DECIMAL fraction that is shown as a percent (0.12 -> +12%)."""
-    return col in _PCT_COLS
+    return col in _PCT_COLS or col.startswith(_PCT_PREFIXES)
 
 
 def _fmt(col: str, v) -> str:
     if pd.isna(v):
         return ""
-    if col in _PCT_COLS:
+    if is_pct_col(col):
         return f"{v * 100:+.1f}%"
     if col == "aum" and isinstance(v, int | float):
         return f"{v / 1e9:.2f}B"
@@ -230,6 +241,19 @@ def facts_digest(df: pd.DataFrame, cols: list[str] | None = None, legend: bool =
         out += "\n\n**Legend** (all returns/ratios are decimals unless shown as %):\n"
         out += "\n".join(f"- `{k}` — {v}" for k, v in used.items())
     return out
+
+
+def frame_md(df: pd.DataFrame, digits: int = 4) -> str:
+    """Plain markdown table of any frame, index first, floats rounded. No legend."""
+    label = df.index.name or ""
+    cols = [str(c) for c in df.columns]
+    lines = [f"| {label} | " + " | ".join(cols) + " |", "|" + "---|" * (len(cols) + 1)]
+    for idx, row in df.iterrows():
+        cells = [
+            "" if pd.isna(v) else f"{v:.{digits}f}" if isinstance(v, float) else str(v) for v in row
+        ]
+        lines.append(f"| {idx} | " + " | ".join(cells) + " |")
+    return "\n".join(lines)
 
 
 def macro_digest(snap: pd.DataFrame) -> str:

@@ -1,0 +1,71 @@
+{
+  "run_date": "2026-08-29",
+  "base_date": "2026-08-28",
+  "source": "REPORT.md",
+  "recorded": "2026-11-01, backfilled from REPORT.md; prices, ranges and levels as written there",
+  "picks": [
+    {
+      "ticker": "GDXJ",
+      "rank": 1,
+      "base_close": 128.8,
+      "upside": [
+        0.25,
+        0.45
+      ],
+      "horizon_months": [
+        6,
+        12
+      ],
+      "levels": [
+        {
+          "label": "invalidation",
+          "price": 112.8,
+          "basis": "close"
+        }
+      ],
+      "note": "also invalidated by gold decisively below $4,200"
+    },
+    {
+      "ticker": "COPX",
+      "rank": 2,
+      "base_close": 94.42,
+      "upside": [
+        0.15,
+        0.3
+      ],
+      "horizon_months": [
+        6,
+        12
+      ],
+      "levels": [
+        {
+          "label": "invalidation",
+          "price": 84.93,
+          "basis": "close"
+        }
+      ],
+      "note": "also invalidated by copper below $5.90/lb"
+    },
+    {
+      "ticker": "ARKG",
+      "rank": 3,
+      "base_close": 47.64,
+      "upside": [
+        0.2,
+        0.5
+      ],
+      "horizon_months": [
+        3,
+        9
+      ],
+      "levels": [
+        {
+          "label": "invalidation",
+          "price": 42.91,
+          "basis": "close"
+        }
+      ],
+      "note": "also invalidated by the 10Y decisively through 5.00%"
+    }
+  ]
+}

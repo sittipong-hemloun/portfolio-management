@@ -21,6 +21,7 @@ Then read, in this order:
 2. `analysis/runs/<date>/fundamentals.csv` — **is the business growing?** ← the priority
 3. `analysis/runs/<date>/facts.md` — what price is doing, and whether it contradicts #2
 4. `analysis/runs/<date>/run_meta.json` — when this was pulled, so you can date every claim
+5. `make outcomes` → `data/outcomes.md` — what every past pick actually did (§3b)
 
 Then fill the gaps in §4 from the web and MCP tools, and only then form a view.
 
@@ -38,6 +39,8 @@ Then fill the gaps in §4 from the web and MCP tools, and only then form a view.
 | Price/trend facts only | `make collect` |
 | Macro only | `make macro ARGS="--md"` |
 | One fund in depth | `make profile T=GDXJ` |
+| What past picks did since | `make outcomes` (`ARGS="--as-of 2026-10-30"` to cut the window) |
+| Risk of the owner's current mix | `make holdings` (prints; network) |
 | Verify the toolkit | `make test && make lint` |
 
 **Always use `.venv/bin/python`.** Bare `python` is 3.14 here with a broken
@@ -137,6 +140,38 @@ The columns that carry the most information, and why:
 
 ---
 
+- `letf_*` — only on watchlist rows tagged `leverage` (URAA, TTXU, SH today).
+  `letf_vs_lx_<w>` = fund return − L × underlying, split into `letf_path_<w>`
+  (what an ideal daily-reset fund would have done: the volatility / path effect)
+  and `letf_cost_<w>` (fees, financing, index mismatch). `letf_var_drag_1y` is the
+  yearly log return the reset gives up at the trailing variance: at ~50% underlying
+  vol a 2x fund gives up ~25%/yr, so it needs a steady trend to win. The path term
+  is positive in a steady trend either way and negative in a choppy market — read
+  the 3m and 12m windows together. `letf_underlying` may be a proxy (URAA's index
+  blends URA and URNM); say so when quoting.
+
+## 3b. Past picks and the owner's mix
+
+- **`picks.json`** sits beside each REPORT (`analysis/runs/<date>/picks.json`;
+  schema in the `src/outcomes.py` docstring): ticker, the REPORT's rank, the quoted
+  base close, upside range, horizon, every stop / invalidation **price** with its
+  basis (`close` or `weekly_close`), and optionally the siblings `considered`.
+  Write it in the same turn as the REPORT. Macro invalidations ("10Y through 5%")
+  go in `note`; only price levels are checked.
+- **`make outcomes`** measures each entry from its base close to the data end:
+  `ret`, `excess_vs_ref` (SPY), `excess_vs_bench`, `max_gain` / `max_loss`,
+  `reached_upside_low`, `horizon_elapsed`, `first_breach_date`. Read it before a
+  new brief and say what it shows — including when a stop you wrote was hit.
+  Do not compute a hit rate in code; with a dozen overlapping picks over weeks it
+  is noise anyway. `horizon_elapsed: False` means the stated holding period has
+  not run yet — say so before calling a pick wrong.
+- **`make holdings`** prints the owner's positions at the last close, each
+  position's `risk_share` (share of the mix's variance; sums to 1), the mix's vol,
+  max drawdown and worst 21-day return over the trailing common window, and the
+  correlation matrix. It describes today's mix replayed over the past, not the
+  owner's realised P&L, and it never proposes weights. The dashboard shows the same
+  behind an opt-in button.
+
 ### Macro: watch the per-row `as_of`
 
 `macro.csv` carries an `as_of` column **per proxy**, and they do not always agree —
@@ -195,3 +230,5 @@ fetches the live 3M bill; set a decimal to pin it).
   (`test_analytics_has_no_scoring_or_ranking_symbols`) enforces this.
 - **Cross-check the latest close** against Massive before quoting a price.
 - **Prefer the median** when weighted and median diverge, and show both.
+- **Record your picks** in `picks.json` next to the REPORT, with price levels you
+  would actually act on — the ledger is how the next brief learns anything.

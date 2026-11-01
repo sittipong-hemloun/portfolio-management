@@ -173,6 +173,25 @@ def _fetch_closes(tickers: tuple[str, ...]) -> dict:
     return {"closes": closes, "errors": errors}
 
 
+@st.cache_data(ttl=300, show_spinner="Fetching two years of daily bars from yfinance...")
+def _fetch_history(tickers: tuple[str, ...], period: str = "2y") -> dict:
+    """{"closes": wide auto-adjusted daily closes, "errors": {ticker: message}}."""
+    try:
+        raw = yf.download(
+            list(tickers), period=period, interval="1d", auto_adjust=True, progress=False
+        )["Close"]
+    except Exception as e:  # network / vendor failure: show it, don't hide it
+        return {
+            "closes": pd.DataFrame(),
+            "errors": {t: f"{type(e).__name__}: {e}" for t in tickers},
+        }
+    closes = raw.to_frame(tickers[0]) if isinstance(raw, pd.Series) else raw
+    errors = {
+        t: "no priced bar returned" for t in tickers if t not in closes or closes[t].dropna().empty
+    }
+    return {"closes": closes.drop(columns=list(errors), errors="ignore"), "errors": errors}
+
+
 # ---------------------------------------------------------------- sidebar
 def _sidebar(run_dates: list[str]) -> rn.Run:
     st.sidebar.header("Evidence pack")
@@ -282,12 +301,23 @@ def _tab_portfolio(run: rn.Run) -> None:
                 f"{t['pnl_usd']:+,.2f} USD ({t['pnl_pct']:+.2f}%)."
             )
 
+    _portfolio_risk_section(broker)
+
     st.subheader(f"Facts for held tickers (pack {run.date})")
     not_covered = hd.missing_from_watchlist(broker.index, universe_tickers())
     in_pack = [] if run.facts is None else [t for t in broker.index if t in run.facts.index]
     if in_pack:
         cols = [c for c in FACT_COLS_DEFAULT if c in run.facts.columns]
         _table(run.facts.loc[in_pack, cols])
+        letf_cols = [c for c in run.facts.columns if c.startswith("letf_")]
+        levered = [t for t in in_pack if letf_cols and pd.notna(run.facts.loc[t, "letf_leverage"])]
+        if levered:
+            st.caption(
+                "Daily-reset leveraged / inverse funds: return vs leverage x the underlying, split "
+                "into the volatility/path effect and costs, plus the yearly variance drag. The "
+                "underlying is the watchlist tag and may be a proxy for the fund's own index."
+            )
+            _table(run.facts.loc[levered, letf_cols])
     if not_covered:
         st.info(
             f"No facts for {', '.join(not_covered)}: not in config/watchlist.yaml, so `make "
@@ -296,6 +326,54 @@ def _tab_portfolio(run: rn.Run) -> None:
     stale = [t for t in broker.index if t not in not_covered and t not in in_pack]
     if stale:
         st.info(f"{', '.join(stale)} is in the watchlist but has no row in the {run.date} pack.")
+
+
+def _portfolio_risk_section(broker: pd.DataFrame) -> None:
+    st.subheader("Risk of the current mix")
+    st.caption(
+        "Opt-in network call: two years of auto-adjusted daily closes from yfinance. Shares x "
+        "the last close give today's weights; that mix is replayed over the trailing common "
+        "window, rebalanced daily. It describes the mix, not your realised P&L, and does not "
+        "say what the mix should be."
+    )
+    if st.button("Fetch daily history"):
+        st.session_state["history"] = _fetch_history(tuple(broker.index))
+    got = st.session_state.get("history")
+    if not got:
+        return
+    if got["errors"]:
+        st.error("No history for: " + "; ".join(f"{t} ({m})" for t, m in got["errors"].items()))
+        return
+    closes = got["closes"][list(broker.index)]
+    last = {t: float(closes[t].dropna().iloc[-1]) for t in broker.index}
+    weights = (hd.mark_to_prices(broker, last)["weight_pct"] / 100).to_dict()
+    rets = hd.aligned_returns(closes)
+    per, summ = hd.portfolio_risk(rets, weights)
+    st.caption(
+        f"{summ['n_days']} common trading days, {summ['start']} to {summ['end']} "
+        "(the youngest holding sets the start)."
+    )
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Annualised volatility", f"{summ['ann_vol']:.1%}")
+    c2.metric("Max drawdown of the mix", f"{summ['max_drawdown']:.1%}")
+    c3.metric("Worst 21-day return", f"{summ['worst_21d']:.1%}")
+    st.dataframe(
+        per * [100, 100, 100, 1],
+        width="stretch",
+        column_config={
+            "weight": st.column_config.NumberColumn("weight", format="%.1f%%"),
+            "ann_vol": st.column_config.NumberColumn("ann. vol", format="%.1f%%"),
+            "risk_share": st.column_config.NumberColumn(
+                "share of risk",
+                format="%.1f%%",
+                help="Share of the mix's variance from this position; sums to 100%, "
+                "negative = it offsets the rest.",
+            ),
+            "corr_to_portfolio": st.column_config.NumberColumn("corr to mix", format="%.2f"),
+        },
+    )
+    st.caption("Correlation of daily returns, same window.")
+    st.dataframe(rets.corr().round(2), width="stretch")
 
 
 def _tab_facts(run: rn.Run) -> None:

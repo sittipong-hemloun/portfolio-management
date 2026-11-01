@@ -1,0 +1,78 @@
+{
+  "run_date": "2026-09-07",
+  "base_date": "2026-09-04",
+  "source": "REPORT.md",
+  "recorded": "2026-11-01, backfilled from REPORT.md; prices, ranges and levels as written there",
+  "picks": [
+    {
+      "ticker": "URNM",
+      "rank": 1,
+      "base_close": 57.07,
+      "upside": [
+        0.25,
+        0.45
+      ],
+      "horizon_months": [
+        6,
+        12
+      ],
+      "levels": [
+        {
+          "label": "invalidation",
+          "price": 51.29,
+          "basis": "weekly_close"
+        },
+        {
+          "label": "thesis_wrong",
+          "price": 46.82,
+          "basis": "close"
+        }
+      ]
+    },
+    {
+      "ticker": "GDXJ",
+      "rank": 2,
+      "base_close": 129.03,
+      "upside": [
+        0.12,
+        0.25
+      ],
+      "horizon_months": [
+        3,
+        9
+      ],
+      "levels": [
+        {
+          "label": "invalidation_sma200",
+          "price": 117.91,
+          "basis": "close"
+        },
+        {
+          "label": "invalidation_pivot",
+          "price": 112.8,
+          "basis": "weekly_close"
+        }
+      ]
+    },
+    {
+      "ticker": "FCG",
+      "rank": 3,
+      "base_close": 31.43,
+      "upside": [
+        0.06,
+        0.15
+      ],
+      "horizon_months": [
+        3,
+        6
+      ],
+      "levels": [
+        {
+          "label": "invalidation",
+          "price": 27.61,
+          "basis": "close"
+        }
+      ]
+    }
+  ]
+}

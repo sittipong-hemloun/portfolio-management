@@ -56,3 +56,12 @@ def test_every_fred_series_has_a_release_lag():
     """A series without a lag would be gated at 0 days, i.e. leak in --as-of runs."""
     assert set(u.FRED_SERIES) <= set(u.FRED_RELEASE_LAG)
     assert all(isinstance(v, int) and v >= 0 for v in u.FRED_RELEASE_LAG.values())
+
+
+def test_leverage_tags_are_parsed_and_only_on_tagged_rows():
+    rows = {r["ticker"]: r for r in u.ETF_UNIVERSE}
+    assert rows["URAA"]["leverage"] == 2.0 and rows["URAA"]["underlying"] == "URA"
+    assert rows["SH"]["leverage"] == -1.0 and rows["SH"]["underlying"] == "SPY"
+    assert rows["TTXU"]["leverage"] == 2.0 and rows["TTXU"]["underlying"] is None
+    assert rows["URA"]["leverage"] is None and rows["URA"]["underlying"] is None
+    assert u.LETF_WINDOWS and all(v > 0 for v in u.LETF_WINDOWS.values())

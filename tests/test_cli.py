@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-CLIS = ["brief.py", "collect.py", "fund_profile.py", "macro.py", "fred.py"]
+CLIS = ["brief.py", "collect.py", "fund_profile.py", "macro.py", "fred.py", "outcomes.py"]
 
 
 @pytest.mark.parametrize("script", CLIS)

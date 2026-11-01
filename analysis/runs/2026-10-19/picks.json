@@ -1,0 +1,85 @@
+{
+  "run_date": "2026-10-19",
+  "base_date": "2026-10-16",
+  "source": "REPORT.md",
+  "recorded": "2026-11-01, backfilled from REPORT.md; prices, ranges and levels as written there",
+  "picks": [
+    {
+      "ticker": "SMH",
+      "rank": 1,
+      "base_close": 539.79,
+      "upside": [
+        0.1,
+        0.25
+      ],
+      "horizon_months": [
+        6,
+        12
+      ],
+      "levels": [
+        {
+          "label": "stop",
+          "price": 470.55,
+          "basis": "close"
+        }
+      ]
+    },
+    {
+      "ticker": "IGV",
+      "rank": 2,
+      "base_close": 104.34,
+      "upside": [
+        0.1,
+        0.2
+      ],
+      "horizon_months": [
+        3,
+        12
+      ],
+      "levels": [
+        {
+          "label": "stop",
+          "price": 93.96,
+          "basis": "close"
+        }
+      ]
+    },
+    {
+      "ticker": "FDN",
+      "rank": 3,
+      "base_close": 283.9,
+      "upside": [
+        0.06,
+        0.15
+      ],
+      "horizon_months": [
+        6,
+        12
+      ],
+      "levels": [
+        {
+          "label": "stop",
+          "price": 254.33,
+          "basis": "close"
+        }
+      ]
+    }
+  ],
+  "considered": [
+    "SOXX",
+    "SOXQ",
+    "XSD",
+    "DRAM",
+    "IGPT",
+    "AIS",
+    "QQQ",
+    "XLK",
+    "SKYY",
+    "WCLD",
+    "CIBR",
+    "BUG",
+    "SOCL",
+    "XLE",
+    "XOP"
+  ]
+}

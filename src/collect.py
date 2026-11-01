@@ -34,6 +34,7 @@ from digest import facts_digest  # noqa: E402
 from etf_universe import (  # noqa: E402
     BENCHMARKS,
     CMF_WINDOWS,
+    LETF_WINDOWS,
     MACRO_FACTOR_DIFF,
     MACRO_FACTORS,
     RUN_CONFIG,
@@ -120,6 +121,14 @@ def _fund_facts(ticker: str) -> dict:
     return facts
 
 
+def _letf_underlyings(meta: pd.DataFrame, ticks: list[str]) -> set[str]:
+    """Underlying tickers of the leveraged / inverse funds among `ticks` (watchlist tags)."""
+    if "underlying" not in meta:
+        return set()
+    tags = meta.loc[[t for t in ticks if t in meta.index], "underlying"]
+    return {u for u in tags if isinstance(u, str) and u}
+
+
 # --------------------------------------------------------------------- collect
 def collect_watchlist(
     tickers: list[str] | None = None,
@@ -165,7 +174,10 @@ def collect_watchlist(
         else BENCHMARKS
     )
     factor_ticks = list(MACRO_FACTORS.values()) if MACRO_FACTORS else []
-    all_ticks = sorted(set(ticks) | set(bench_needed) | set(BENCHMARKS) | set(factor_ticks))
+    letf_under = _letf_underlyings(meta, ticks)
+    all_ticks = sorted(
+        set(ticks) | set(bench_needed) | set(BENCHMARKS) | set(factor_ticks) | letf_under
+    )
 
     px = _download(all_ticks, period, use_cache=use_cache)
     close = {t: ta.as_of(df["Close"].dropna(), as_of) for t, df in px.items() if "Close" in df}
@@ -269,6 +281,17 @@ def collect_watchlist(
                 row["rrg_ratio"] = rrg["rs_ratio"]
                 row["rrg_momentum"] = rrg["rs_momentum"]
                 row["rrg_quadrant"] = rrg["quadrant"]
+
+        lev = meta.loc[t, "leverage"] if t in meta.index and "leverage" in meta else None
+        if pd.notna(lev):
+            under = meta.loc[t, "underlying"]
+            # a tagged underlying without prices falls back to the fund's own variance
+            under = under if isinstance(under, str) and under in close else None
+            row["letf_leverage"] = float(lev)
+            row["letf_underlying"] = under
+            row.update(
+                ta.letf_tracking(c, close.get(under) if under else None, lev, windows=LETF_WINDOWS)
+            )
 
         if with_fund_facts:
             row.update(_fund_facts(t))

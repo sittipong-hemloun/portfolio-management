@@ -1,5 +1,8 @@
 # Editable ETF watchlist. Pure data — add/remove/re-tag freely, no code changes.
 # ticker is the only field the fetcher needs; the rest are your editorial tags.
+# Daily-reset leveraged / inverse funds may add `leverage` (2 = 2x, -1 = inverse)
+# and `underlying` (the ticker their daily target is measured against; a proxy
+# when the fund tracks a custom index). Those two drive the letf_* facts.
 
 watchlist:
 - ticker: URA
@@ -342,6 +345,8 @@ watchlist:
   sub_sector: Inverse S&P 500 (-1x daily)
   group: hedge
   benchmark: SPY
+  leverage: -1
+  underlying: SPY
 - ticker: VIXY
   name: ProShares VIX Short-Term Futures
   sub_sector: Long VIX futures (volatility)
@@ -367,8 +372,11 @@ watchlist:
   sub_sector: 2x daily-reset leveraged uranium miners (swaps + URA/URNM/NLR)
   group: energy_transition
   benchmark: XLE
+  leverage: 2
+  underlying: URA     # proxy: the fund's index blends URA and URNM (issuer summary)
 - ticker: TTXU
   name: Direxion Daily Technology Top 5 Bull 2X ETF
   sub_sector: 2x daily-reset leveraged top-5 US technology mega-caps
   group: ai_automation
   benchmark: XLK
+  leverage: 2         # no single-ticker underlying: tracks a top-5 tech index

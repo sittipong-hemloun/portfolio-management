@@ -48,10 +48,10 @@ class _FakeTicker:
     }
 
 
-def _facts_frame(monkeypatch) -> pd.DataFrame:
+def _facts_frame(monkeypatch, ticker: str | None = None) -> pd.DataFrame:
     meta = universe_frame()
-    ticker = meta.index[0]
-    extra = set(meta["benchmark"])
+    ticker = ticker or meta.index[0]
+    extra = set(meta["benchmark"]) | {u for u in meta["underlying"] if isinstance(u, str)}
 
     def fake_download(ticks, period, use_cache=True):
         return {t: _ohlcv(seed=i) for i, t in enumerate(sorted(set(ticks) | extra))}
@@ -79,6 +79,14 @@ def test_every_facts_column_has_a_legend_entry(monkeypatch):
     assert _uncovered(df.columns) == []
     # a t-stat must not be explained only by the beta_tnx* entry
     assert "*_tstat" in digest._legend_for(["beta_tnx_1y_tstat"])
+
+
+def test_leveraged_fund_columns_have_legend_entries(monkeypatch):
+    df = _facts_frame(monkeypatch, "URAA")
+    letf = [c for c in df.columns if c.startswith("letf_")]
+    assert {"letf_leverage", "letf_beta_1y", "letf_var_drag_1y", "letf_path_12m"} <= set(letf)
+    assert _uncovered(letf) == []
+    assert digest.is_pct_col("letf_cost_3m") and not digest.is_pct_col("letf_beta_1y")
 
 
 def test_facts_rows_carry_the_facts_method(monkeypatch):

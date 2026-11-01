@@ -4,6 +4,10 @@ Everything here is a fact: the broker's own record, or shares x price. No scorin
 no ranking, no advice. The YAML is hand-recorded from the broker app and dated, so
 its price / value / P&L columns describe one moment — `mark_to_prices` recomputes
 them from a fresh price instead of overwriting the broker's figures.
+
+`portfolio_risk` measures the CURRENT mix replayed over past daily returns
+(volatility, each position's share of the risk, drawdown). It describes the mix,
+not the owner's realised history, and says nothing about what the mix should be.
 """
 
 from __future__ import annotations
@@ -11,8 +15,12 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import yaml
+
+from analytics import TRADING_DAYS
+from digest import frame_md
 
 HOLDINGS_PATH = Path(__file__).resolve().parent.parent / "config" / "holdings.yaml"
 
@@ -118,3 +126,117 @@ def last_close(history: pd.DataFrame) -> tuple[str, float] | None:
     if closes.empty:
         return None
     return closes.index[-1].strftime("%Y-%m-%d"), float(closes.iloc[-1])
+
+
+def aligned_returns(closes: pd.DataFrame, window: int = TRADING_DAYS) -> pd.DataFrame:
+    """Daily simple returns on the dates every column traded, the last `window` of them.
+
+    `closes` is wide (rows = dates, columns = tickers). The youngest ticker sets how far
+    back the common history reaches, so check the row count. Fact.
+    """
+    px = closes.sort_index().dropna(how="any")
+    return px.pct_change().dropna(how="any").tail(window)
+
+
+def portfolio_risk(
+    returns: pd.DataFrame,
+    weights: Mapping[str, float],
+    trading_days: int = TRADING_DAYS,
+    worst_window: int = 21,
+) -> tuple[pd.DataFrame, dict]:
+    """Risk of holding `weights`, rebalanced to them daily, over `returns`. Facts.
+
+    Weights are rescaled to sum to 1. Per position (file order):
+      weight             the rescaled weight
+      ann_vol            annualised volatility of the position's daily returns
+      risk_share         share of the portfolio's variance it contributes,
+                         w_i (Cov w)_i / (w' Cov w); the column sums to 1, and a
+                         negative value means it offsets the rest
+      corr_to_portfolio  correlation of its daily returns with the portfolio's
+    Summary: ann_vol, max_drawdown and worst_day of the replayed mix, the worst
+    compounded `worst_window`-day return, and the window's dates and length.
+    """
+    tickers = list(weights)
+    missing = [t for t in tickers if t not in returns.columns]
+    if missing:
+        raise KeyError(f"no returns for {missing}")
+    w = pd.Series(weights, dtype=float)
+    if w.sum() == 0:
+        raise ValueError("weights sum to zero")
+    w = w / w.sum()
+    r = returns[tickers].dropna(how="any")
+    cov = r.cov().to_numpy() * trading_days
+    wv = w.to_numpy()
+    port_var = float(wv @ cov @ wv)
+    port = r @ w
+    per = pd.DataFrame(index=pd.Index(tickers, name="ticker"))
+    per["weight"] = w
+    per["ann_vol"] = r.std() * np.sqrt(trading_days)
+    per["risk_share"] = wv * (cov @ wv) / port_var if port_var > 0 else np.nan
+    per["corr_to_portfolio"] = [r[t].corr(port) for t in tickers]
+
+    wealth = (1 + port).cumprod()
+    rolling = (1 + port).rolling(worst_window).apply(np.prod, raw=True) - 1
+    summary = {
+        "start": r.index[0].strftime("%Y-%m-%d") if len(r) else None,
+        "end": r.index[-1].strftime("%Y-%m-%d") if len(r) else None,
+        "n_days": len(r),
+        "ann_vol": float(np.sqrt(port_var)),
+        "max_drawdown": float((wealth / wealth.cummax() - 1).min()) if len(r) else float("nan"),
+        "worst_day": float(port.min()) if len(r) else float("nan"),
+        f"worst_{worst_window}d": float(rolling.min()) if len(r) >= worst_window else float("nan"),
+    }
+    return per, summary
+
+
+def _risk_report(window: int, period: str) -> str:
+    """Markdown: positions at the last daily close, risk of the mix, correlations."""
+    import yfinance as yf
+
+    doc = load_holdings()
+    broker = positions_frame(doc)
+    raw = yf.download(
+        list(broker.index), period=period, interval="1d", auto_adjust=True, progress=False
+    )["Close"]
+    closes = raw.to_frame(broker.index[0]) if isinstance(raw, pd.Series) else raw
+    last = {t: float(closes[t].dropna().iloc[-1]) for t in broker.index}
+    bar = {t: closes[t].dropna().index[-1].strftime("%Y-%m-%d") for t in broker.index}
+    marked = mark_to_prices(broker, last)
+    marked.insert(0, "bar_date", [bar[t] for t in marked.index])
+    rets = aligned_returns(closes[list(broker.index)], window)
+    per, summ = portfolio_risk(rets, (marked["weight_pct"] / 100).to_dict())
+    t = totals(marked)
+    lines = [
+        f"# Holdings risk facts (holdings.yaml as_of {doc.get('as_of', '?')})",
+        "",
+        "Shares from config/holdings.yaml x the last yfinance daily close (auto-adjusted).",
+        "Not the broker's figures; one source, not cross-checked.",
+        "",
+        frame_md(marked),
+        "",
+        f"Total {t['value_usd']:,.2f} USD vs cost {t['cost_usd']:,.2f} ({t['pnl_pct']:+.2f}%).",
+        "",
+        f"## Current mix replayed over {summ['n_days']} common trading days "
+        f"({summ['start']} to {summ['end']}), rebalanced daily",
+        "",
+        frame_md(per),
+        "",
+        *(f"- {k}: {v:.4f}" if isinstance(v, float) else f"- {k}: {v}" for k, v in summ.items()),
+        "",
+        "## Correlation of daily returns (same window)",
+        "",
+        frame_md(rets.corr(), digits=2),
+        "",
+        "Decimals: 0.12 = 12%. risk_share sums to 1. Facts only; no weights are suggested.",
+    ]
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    import argparse
+
+    p = argparse.ArgumentParser(description="Risk facts for config/holdings.yaml (network).")
+    p.add_argument("--window", type=int, default=TRADING_DAYS, help="trading days of returns")
+    p.add_argument("--period", default="2y", help="yfinance history to download")
+    args = p.parse_args()
+    print(_risk_report(args.window, args.period))

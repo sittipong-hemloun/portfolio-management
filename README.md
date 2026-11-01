@@ -47,7 +47,8 @@ job, done from the tables the code produces.
 | `src/runmeta.py` | provenance sidecar (`.meta.json`): utc time, lib versions, git sha, `git_dirty`, `as_of` |
 | `src/fred.py` | FRED macro series (list in `config/run.yaml` `fred_series`) merged into `macro.snapshot` |
 | `src/dashboard.py` | **web view** (`make app`, Streamlit). Display only: broker positions + the selected evidence pack. Never scores or ranks. |
-| `src/holdings.py` | owner's broker positions from `config/holdings.yaml` + arithmetic on them (value, P&L, weight). Facts only. |
+| `src/holdings.py` | owner's broker positions from `config/holdings.yaml` + arithmetic on them (value, P&L, weight, risk share, drawdown of the mix). Facts only. |
+| `src/outcomes.py` | realised returns and stop / invalidation breaches of the picks recorded in `analysis/runs/<date>/picks.json` |
 | `src/runs.py` | discover + load completed `analysis/runs/<date>/` packs; `facts_history()` for one metric across runs. Read-only. |
 | `src/db.py` | DuckDB SQL over the Parquet copy of every live run (`make query`, `make sync-db`) |
 | `src/data_fetcher.py` | generic OHLCV downloader + disk cache; general-purpose |
@@ -77,6 +78,8 @@ make collect                                      # price/trend facts only
 make profile T=GDXJ                               # deep profile per fund
 jupyter lab notebooks/cio_analysis.ipynb          # charts
 make app                                          # Streamlit dashboard: holdings + evidence pack, localhost:8501
+make outcomes                                     # what every recorded pick (picks.json) did since -> data/outcomes.*
+make holdings                                     # risk of the current holdings mix (vol, risk share, drawdown)
 ```
 
 Past runs live in `analysis/runs/<date>/` and are never overwritten — don't quote

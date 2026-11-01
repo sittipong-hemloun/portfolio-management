@@ -69,6 +69,11 @@ cmf_windows:
   - 10
   - 20
   - 60
+# Windows for the leveraged/inverse-fund facts (letf_*), for watchlist rows that
+# carry a `leverage` tag. Trading days.
+letf_windows:
+  3m: 63
+  12m: 252
 fred_series:
   DFF: Fed Funds Effective Rate (%)
   T10YIE: US 10Y Breakeven Inflation Rate (%)

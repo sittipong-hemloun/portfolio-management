@@ -33,6 +33,14 @@ a Claude session does the analysis.
   versions, git sha, `as_of`) so "why did this number change" is answerable.
 - **On-disk cache** — `collect` caches the yfinance pull under `data/.cache/`
   (TTL from `run.yaml`); same-day reruns are ~20× faster.
+- **Pick ledger** (2026-11-01) — `analysis/runs/<date>/picks.json` + `src/outcomes.py`:
+  realised return vs SPY / benchmark and stop-level breaches of every recorded pick.
+  Out-of-sample evidence on the process (Bailey & López de Prado on selection bias).
+- **Portfolio risk facts** — `holdings.portfolio_risk`: per-position risk share,
+  vol and drawdown of the current mix.
+- **Leveraged-fund decomposition** — `analytics.letf_tracking`: return vs L x
+  underlying = path effect (ideal daily reset) + costs, and the L(L-1)/2 sigma^2
+  variance drag (Avellaneda & Zhang 2010; Cheng & Madhavan 2009).
 
 ## Considered, deliberately skipped
 
@@ -51,3 +59,8 @@ a Claude session does the analysis.
 - Fund-flow history — no clean free source; WebSearch (etf.com / VettaFi), dated.
 - Survivorship: the watchlist is funds that exist today; fine for forward-looking
   work, a caveat for any historical `as_of` study.
+- Research scan 2026-10-31 → [RESEARCH_2026-10-31.md](RESEARCH_2026-10-31.md) §4:
+  pick ledger + outcomes, portfolio risk facts, LETF decay facts, 12-1 / vol-adjusted /
+  frog-in-the-pan momentum, correlation output, own-history percentiles, constituent
+  breadth, FRED leading indicators, CFTC COT, fund inception age. All are facts
+  (bucket A); allocation / optimizer weights stay out of code.

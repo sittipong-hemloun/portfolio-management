@@ -606,3 +606,65 @@ def macro_beta_decomposition(
         r2 = 1.0 - float(np.sum(resid**2)) / ss_tot
         out["macro_r2"] = round(max(0.0, min(1.0, r2)), 4)
     return out
+
+
+# --------------------------------------------------------------------- leveraged / inverse ETFs
+def letf_tracking(
+    fund: pd.Series,
+    underlying: pd.Series | None,
+    leverage: float,
+    windows: dict[str, int] | None = None,
+    trading_days: int = TRADING_DAYS,
+) -> dict[str, float | None]:
+    """How a daily-reset fund's return compares with `leverage` x its underlying. Facts.
+
+    Per window, three decimals that add up (vs_lx = path + cost):
+      letf_vs_lx_<w>  fund return minus leverage x the underlying's return
+      letf_path_<w>   ideal daily-reset return (prod of 1 + L x daily underlying
+                      return, no costs) minus leverage x the underlying's return:
+                      the volatility / path effect alone
+      letf_cost_<w>   fund return minus that ideal: fees, swap financing, index
+                      mismatch and tracking error together
+    Plus, over the trailing `trading_days`:
+      letf_beta_1y      OLS slope of the fund's daily return on the underlying's
+      letf_var_drag_1y  -L(L-1)/2 x annualised variance of the underlying's daily
+                        returns: the log return the daily reset gives up to
+                        volatility per year. With no underlying, the fund's own
+                        variance / L^2 stands in for it.
+    A value is None when the common history is too short for its window.
+    """
+    windows = windows or {"3m": 63, "12m": 252}
+    lev = float(leverage)
+    out: dict[str, float | None] = {"letf_beta_1y": None, "letf_var_drag_1y": None}
+    for label in windows:
+        for kind in ("vs_lx", "path", "cost"):
+            out[f"letf_{kind}_{label}"] = None
+    if lev == 0:
+        return out
+
+    if underlying is None:
+        r_f = fund.dropna().pct_change().dropna().tail(trading_days)
+        if len(r_f) >= trading_days:
+            var_u = float(r_f.var()) * trading_days / lev**2
+            out["letf_var_drag_1y"] = round(-lev * (lev - 1) / 2 * var_u, 6)
+        return out
+
+    px = pd.DataFrame({"f": fund, "u": underlying}).dropna()
+    ret = px.pct_change().dropna()
+    year = ret.tail(trading_days)
+    if len(year) >= trading_days:
+        var_u = float(year["u"].var())
+        if var_u > 0:
+            out["letf_beta_1y"] = round(float(year["f"].cov(year["u"])) / var_u, 4)
+            out["letf_var_drag_1y"] = round(-lev * (lev - 1) / 2 * var_u * trading_days, 6)
+    for label, days in windows.items():
+        if len(ret) < days:
+            continue
+        w = ret.tail(days)
+        fund_ret = float((1 + w["f"]).prod() - 1)
+        lx = lev * float((1 + w["u"]).prod() - 1)
+        ideal = float((1 + lev * w["u"]).prod() - 1)
+        out[f"letf_vs_lx_{label}"] = round(fund_ret - lx, 6)
+        out[f"letf_path_{label}"] = round(ideal - lx, 6)
+        out[f"letf_cost_{label}"] = round(fund_ret - ideal, 6)
+    return out

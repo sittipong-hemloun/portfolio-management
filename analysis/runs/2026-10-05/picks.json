@@ -1,0 +1,86 @@
+{
+  "run_date": "2026-10-05",
+  "base_date": "2026-10-02",
+  "source": "REPORT.md",
+  "recorded": "2026-11-01, backfilled from REPORT.md; prices, ranges and levels as written there",
+  "picks": [
+    {
+      "ticker": "SMH",
+      "rank": 1,
+      "base_close": 630.6,
+      "upside": [
+        0.1,
+        0.3
+      ],
+      "horizon_months": [
+        6,
+        12
+      ],
+      "levels": [
+        {
+          "label": "stop",
+          "price": 535.0,
+          "basis": "close"
+        },
+        {
+          "label": "invalidation_sma200",
+          "price": 500.0,
+          "basis": "close"
+        }
+      ],
+      "note": "SMA200 level was ~$500 and rising when written"
+    },
+    {
+      "ticker": "FDN",
+      "rank": 2,
+      "base_close": 291.75,
+      "upside": [
+        0.1,
+        0.2
+      ],
+      "horizon_months": [
+        6,
+        12
+      ],
+      "levels": [
+        {
+          "label": "stop",
+          "price": 275.0,
+          "basis": "close"
+        },
+        {
+          "label": "invalidation_sma200",
+          "price": 266.0,
+          "basis": "close"
+        }
+      ],
+      "note": "SMA200 level was ~$266 when written"
+    },
+    {
+      "ticker": "IGV",
+      "rank": 3,
+      "base_close": 108.43,
+      "upside": [
+        0.12,
+        0.25
+      ],
+      "horizon_months": [
+        3,
+        12
+      ],
+      "levels": [
+        {
+          "label": "stop",
+          "price": 95.7,
+          "basis": "close"
+        },
+        {
+          "label": "invalidation_sma200",
+          "price": 93.6,
+          "basis": "close"
+        }
+      ],
+      "note": "SMA200 level was ~$93.6 when written"
+    }
+  ]
+}
