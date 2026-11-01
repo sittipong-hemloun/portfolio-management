@@ -1,0 +1,25 @@
+{
+  "generated_utc": "2026-11-01T02:34:21+00:00",
+  "as_of": null,
+  "point_in_time": false,
+  "python": "3.13.0",
+  "yfinance": "1.7.0",
+  "pandas": "3.0.5",
+  "git_sha": "ab7555b",
+  "git_dirty": false,
+  "argv": "src/brief.py --tickers DRAM PSI CLOU BBH XLK QQQ",
+  "run_date": "2026-11-01",
+  "n_etfs": 6,
+  "tickers": [
+    "DRAM",
+    "PSI",
+    "CLOU",
+    "BBH",
+    "XLK",
+    "QQQ"
+  ],
+  "with_fundamentals": true,
+  "fundamentals_source": "live",
+  "fundamentals_snapshot_date": null,
+  "risk_free_annual": "auto"
+}

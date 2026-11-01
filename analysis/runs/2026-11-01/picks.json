@@ -1,0 +1,102 @@
+{
+  "run_date": "2026-11-01",
+  "base_date": "2026-10-30",
+  "source": "REPORT.md",
+  "recorded": "2026-11-01, written with REPORT.md",
+  "picks": [
+    {
+      "ticker": "SMH",
+      "rank": 1,
+      "base_close": 522.49,
+      "upside": [
+        0.1,
+        0.28
+      ],
+      "horizon_months": [
+        6,
+        12
+      ],
+      "levels": [
+        {
+          "label": "veto_sma200",
+          "price": 519.5,
+          "basis": "close"
+        },
+        {
+          "label": "stop",
+          "price": 465.13,
+          "basis": "close"
+        }
+      ],
+      "note": "veto_sma200 is the 2026-10-30 SMA200 (rising); below it the pick becomes watch-and-reclaim. Stop applies to positions already held. Also invalidated by NVDA 11-17 guide below consensus or breadth < 70%."
+    },
+    {
+      "ticker": "SKYY",
+      "rank": 2,
+      "base_close": 159.77,
+      "upside": [
+        0.1,
+        0.22
+      ],
+      "horizon_months": [
+        3,
+        12
+      ],
+      "levels": [
+        {
+          "label": "stop",
+          "price": 146.85,
+          "basis": "close"
+        }
+      ],
+      "note": "Entry zone 156.3-160. Also invalidated by CoreWeave 11-10 cutting backlog/guide or breadth < 65%."
+    },
+    {
+      "ticker": "IBB",
+      "rank": 3,
+      "base_close": 217.61,
+      "upside": [
+        0.06,
+        0.14
+      ],
+      "horizon_months": [
+        6,
+        12
+      ],
+      "levels": [
+        {
+          "label": "stop",
+          "price": 196.04,
+          "basis": "close"
+        }
+      ],
+      "note": "Entry zone 206-212. Also invalidated by the 10Y closing above 5.10% or breadth < 50%."
+    }
+  ],
+  "considered": [
+    "SOXQ",
+    "SOXX",
+    "XSD",
+    "PSI",
+    "DRAM",
+    "AIS",
+    "IGPT",
+    "XLK",
+    "QQQ",
+    "IGV",
+    "WCLD",
+    "CLOU",
+    "CIBR",
+    "BUG",
+    "FDN",
+    "XBI",
+    "BBH",
+    "ARKG",
+    "OIH",
+    "FCG",
+    "GRID",
+    "DTCR",
+    "GDXJ",
+    "QTUM"
+  ]
+}
