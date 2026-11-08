@@ -1,14 +1,66 @@
 from __future__ import annotations
 
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
 import numpy as np
 import pandas as pd
 import pytest
 
 import review as rv
+import watch
+
+NY = ZoneInfo("America/New_York")
+PACK_1108 = Path(__file__).resolve().parent.parent / "analysis" / "runs" / "2026-11-08"
+
+# The spec section 6 example (docs/superpowers/specs/2026-11-08-port-review-design.md).
+# Value assertions live on this copy, not on config/target.yaml, which the owner edits.
+SPEC_TARGET = """\
+as_of: "2026-11-08"
+note: "path 2 — 30/35/35 model from REPORT 2026-11-01/11-08"
+rules:
+  band_pp: 5
+  min_growth: 0.0
+  slow_growth: 0.07
+  min_coverage: 0.5
+  fresh_death_cross_days: 10
+  on_gate_fail: cash
+  on_unknown: keep
+  max_pack_age_days: 14
+  max_holdings_age_days: 7
+targets:
+- ticker: IBB
+  weight: 35
+  wait_for: {when: close_below, level: 212.00}
+  exit_if:  {when: close_below, level: 196.04}
+- ticker: SKYY
+  weight: 35
+  wait_for: {when: close_above, level: 155.76}
+  exit_if:  {when: close_below, level: 135.23}
+- ticker: SMH
+  weight: 30
+  wait_for: {when: close_above_sma200}
+- ticker: TTXU
+  freeze: true
+- ticker: AIS
+  freeze: true
+"""
 
 
 def test_real_target_file_loads():
-    t = rv.load_target()
+    t = rv.load_target()  # structure only: the owner edits the values
+    tickers = [r.ticker for r in t.rows]
+    assert len(set(tickers)) == len(tickers)
+    assert sum(r.weight for r in t.rows if not r.freeze and r.weight is not None) <= 100
+    conds = [c for r in t.rows for c in (r.wait_for, r.exit_if) if c is not None]
+    assert all(c["when"] in watch.KINDS for c in conds)
+
+
+def test_spec_example_target_values(tmp_path):
+    p = tmp_path / "t.yaml"
+    p.write_text(SPEC_TARGET)
+    t = rv.load_target(p)
     assert [r.ticker for r in t.rows] == ["IBB", "SKYY", "SMH", "TTXU", "AIS"]
     ibb = t.rows[0]
     assert (
@@ -21,6 +73,7 @@ def test_real_target_file_loads():
     assert t.rows[3].freeze and t.rows[3].weight is None
     assert t.rules.band_pp == 5 and t.rules.on_gate_fail == "cash"
     assert t.rows[2].wait_for["level"] is None
+    assert t.rules.dust_usd == 5.0 and t.rules.max_price_age_bdays == 3  # defaults
 
 
 @pytest.mark.parametrize(
@@ -40,6 +93,8 @@ def test_real_target_file_loads():
         "rules: {band_pp: -1}\ntargets:\n- {ticker: A, weight: 10}\n",
         "rules: {min_coverage: 1.5}\ntargets:\n- {ticker: A, weight: 10}\n",
         "rules: {band_pp_typo: 3}\ntargets:\n- {ticker: A, weight: 10}\n",
+        "rules: {dust_usd: -1}\ntargets:\n- {ticker: A, weight: 10}\n",
+        "rules: {max_price_age_bdays: -1}\ntargets:\n- {ticker: A, weight: 10}\n",
         "targets:\n- {ticker: A, weight: 10, wieght: 5}\n",
         "rules: {}\n",
         "",
@@ -161,6 +216,36 @@ def test_trend_gate_on_closes_skips_trailing_nan_and_short_history():
     assert pct > 0 and pct == pytest.approx(g["sma200"] / g["last_close"] - 1, abs=0.001)
 
 
+def _path(points, n):
+    """Log-linear closes through (bar position, price) anchors, n business days to 2026-11-06."""
+    xs, ys = zip(*points, strict=True)
+    idx = pd.bdate_range(end="2026-11-06", periods=n)
+    return pd.Series(np.exp(np.interp(np.arange(n), xs, np.log(ys))), index=idx)
+
+
+def test_trend_gate_death_cross_only_has_flip_text():
+    # flat-ish rise, sharp dip, sharp rebound: above SMA200 but SMA50 crossed down 9 sessions ago
+    g = rv.trend_gate(_path([(0, 100), (379, 110), (394, 80), (399, 120)], 400), R)
+    assert g["fail"] == ["fresh_death_cross"] and g["cross_days"] == 9
+    assert g["flip"] == (
+        "death cross 9 sessions ago (≤ 10); clears after 2 more sessions or SMA50 > SMA200"
+    )
+
+
+def test_gate_table_cross_days_render_as_integers():
+    from digest import frame_md
+
+    g = rv.gate("U", _path([(0, 20), (335, 49), (499, 13.24)], 500), None, None, R)
+    t = rv.gate_table({"U": g, "N": rv.gate("N", None, None, None, R)}, ["U", "N"])
+    assert str(t["cross_days"].dtype) == "Int64" and t.loc["U", "cross_days"] == 114
+    md = frame_md(t, digits=3)
+    assert "| 114 |" in md and "114.000" not in md
+
+
+def test_gate_table_empty_keeps_columns():
+    assert "cross_days" in rv.gate_table({}, []).columns
+
+
 def test_gate_verdict_combines():
     assert rv.gate_verdict({"status": "pass"}, {"status": "pass", "fail": []}) == ("pass", [])
     assert rv.gate_verdict({"status": "unknown"}, {"status": "fail", "fail": ["below_sma200"]}) == (
@@ -236,12 +321,22 @@ def _c(met):
     return {"met": met, "distance": 0.01, "level": 1.0, "error": None, "when": "close_below"}
 
 
-def _held_cur(pct):
-    if pct is None:
-        return pd.DataFrame({"shares": [], "current_pct": []}, dtype=float).rename_axis("ticker")
+def _cur_frame(**rows):  # ticker -> (shares, value_usd, current_pct)
     return pd.DataFrame(
-        {"shares": [1.0], "current_pct": [pct]}, index=pd.Index(["X"], name="ticker")
+        {
+            "shares": [s for s, _, _ in rows.values()],
+            "value_usd": [v for _, v, _ in rows.values()],
+            "current_pct": [p for _, _, p in rows.values()],
+        },
+        index=pd.Index(list(rows), name="ticker"),
+        dtype=float,
     )
+
+
+def _held_cur(pct, total=1000.0):
+    if pct is None:
+        return _cur_frame()
+    return _cur_frame(X=(1.0, pct * total / 100, pct))
 
 
 def _row(**kw):
@@ -380,9 +475,7 @@ def test_frozen_not_held_is_zero_and_frozen():
 
 
 def test_cash_row_is_the_remainder():
-    cur = pd.DataFrame(
-        {"shares": [5.0], "current_pct": [88.0]}, index=pd.Index(["URAA"], name="ticker")
-    )
+    cur = _cur_frame(URAA=(440.0, 880.0, 88.0))
     rows = [
         rv.TargetRow("IBB", 35.0, False, {**_WAIT, "ticker": "IBB"}),
         rv.TargetRow("SKYY", 35.0, False, {**_WAIT, "ticker": "SKYY"}),
@@ -395,10 +488,9 @@ def test_cash_row_is_the_remainder():
     out = rv.actions(eff, {"URAA": 2.0}, 1000.0, 5.0)
     assert out.loc["CASH", "effective_pct"] == pytest.approx(100.0)
     assert out.loc["CASH", "current_pct"] == pytest.approx(12.0)
-    assert out.loc["URAA", "action"] == "SELL" and out.loc["URAA", "trade_shares"] == pytest.approx(
-        -440.0
-    )
+    assert out.loc["URAA", "action"] == "SELL" and out.loc["URAA", "trade_shares"] == -440.0
     assert np.isnan(out.loc["IBB", "trade_shares"])  # no price given -> NaN
+    assert out.loc["CASH", "to_pct"] == pytest.approx(100.0)  # cash after the listed trades
 
 
 def test_evaluate_conditions_uses_watch_vocabulary():
@@ -450,9 +542,7 @@ def test_current_weights_zero_shares_is_allowed_not_held():
 
 
 def test_cash_shortfall_flagged_not_rescaled():
-    cur = pd.DataFrame(
-        {"shares": [1.0], "current_pct": [6.0]}, index=pd.Index(["TTXU"], name="ticker")
-    )
+    cur = _cur_frame(TTXU=(1.0, 60.0, 6.0))
     rows = [rv.TargetRow("TTXU", None, True)] + [
         rv.TargetRow(t, w) for t, w in (("IBB", 35.0), ("SKYY", 35.0), ("SMH", 30.0))
     ]
@@ -481,6 +571,96 @@ def test_actions_raise_on_non_finite_weight(col):
     eff.loc["X", col] = np.nan
     with pytest.raises(ValueError, match="X"):
         rv.actions(eff, {"X": 10.0}, 1000.0, 5.0)
+
+
+_SKYY_WAIT = {"ticker": "SKYY", "when": "close_above", "level": 155.76, "note": "wait_for"}
+
+
+def _skyy(shares, cash=2156.88):
+    """The reviewer's case: SKYY at 140, wait_for close_above 155.76 not met, gate pass."""
+    pos, px = _cur({"SKYY": (shares, 140.0)})
+    cur, total = rv.current_weights(pos, px, cash)
+    target = rv.Target(None, rv.Rules(), [rv.TargetRow("SKYY", 35.0, False, _SKYY_WAIT)])
+    conds = {("SKYY", "wait_for"): {**_c(False), "when": "close_above", "level": 155.76}}
+    eff = rv.effective_targets(cur, target, {"SKYY": _gate("pass")}, conds)
+    return eff, rv.actions(eff, px, total, target.rules.band_pp)
+
+
+def test_dust_position_counts_as_not_held_so_entry_rule_applies():
+    eff, out = _skyy(0.01)  # $1.40 < dust_usd 5
+    r = out.loc["SKYY"]
+    assert not r["held"] and r["action"] == "WAIT" and r["effective_pct"] == 0
+    assert r["primary_reason"] == "waiting" and r["reasons"] == ["waiting", "dust"]
+    assert r["trade_usd"] == 0.0
+    # the dust still counts in total and current_pct
+    assert r["current_pct"] == pytest.approx(1.4 / (1.4 + 2156.88) * 100)
+    assert out.loc["CASH", "current_pct"] == pytest.approx(100 - r["current_pct"])
+    _, none = _skyy(0.0)
+    assert none.loc["SKYY", "action"] == "WAIT" and "dust" not in none.loc["SKYY", "reasons"]
+
+
+def test_position_at_or_above_dust_is_held_and_unaffected():
+    for shares in (5.0 / 140.0, 0.05):  # exactly dust_usd, and $7.00
+        _, out = _skyy(shares)
+        r = out.loc["SKYY"]
+        assert r["held"] and "dust" not in r["reasons"]
+        assert r["action"] == "ADD"  # wait_for is ignored once held
+
+
+def test_dust_is_never_the_primary_reason():
+    pos, px = _cur({"X": (0.01, 10.0)})  # $0.10, targeted, no conditions, gate pass
+    cur, total = rv.current_weights(pos, px, 1000.0)
+    eff = rv.effective_targets(cur, rv.Target(None, rv.Rules(), [_row()]), {"X": _gate("pass")}, {})
+    assert eff.loc["X", "reasons"] == ["dust"] and eff.loc["X", "primary_reason"] is None
+    out = rv.actions(eff, px, total, 5.0)
+    assert out.loc["X", "action"] == "ADD"
+    assert out.loc["X", "trade_usd"] == pytest.approx(
+        round((35 - cur.loc["X", "current_pct"]) * total / 100, 2)
+    )
+
+
+def test_sell_sizes_are_the_whole_position():
+    pos, px = _cur({"X": (5.0, 7.333)})  # $36.665: cents rounding would bite
+    cur, total = rv.current_weights(pos, px, 963.5)
+    eff = rv.effective_targets(cur, rv.Target(None, rv.Rules(), []), {"X": _FAIL_T}, {})
+    out = rv.actions(eff, px, total, 5.0)
+    r = out.loc["X"]
+    assert r["action"] == "SELL" and r["to_pct"] == 0.0
+    assert r["trade_shares"] == -5.0  # exactly, not a rounded USD / price
+    assert r["trade_usd"] == -cur.loc["X", "value_usd"]
+
+
+def test_cash_to_pct_is_cash_after_the_listed_trades():
+    cur = _cur_frame(A=(1.0, 330.0, 33.0))  # HOLD (within band of 35)
+    rows = [rv.TargetRow("A", 35.0), rv.TargetRow("B", 20.0, False, {**_WAIT, "ticker": "B"})]
+    conds = {("B", "wait_for"): _c(False)}
+    gates = {"A": _gate("pass"), "B": _gate("pass")}
+    out = rv.actions(
+        rv.effective_targets(cur, rv.Target(None, rv.Rules(), rows), gates, conds),
+        {"A": 330.0},
+        1000.0,
+        5.0,
+    )
+    assert out.loc["A", "action"] == "HOLD" and out.loc["B", "action"] == "WAIT"
+    assert out.loc["CASH", "effective_pct"] == pytest.approx(65.0)
+    assert out.loc["CASH", "to_pct"] == pytest.approx(67.0)
+
+
+def test_cash_row_has_no_negative_zero():
+    # 18.4 + 68.4 + 13.2 sums to 100 + 1.4e-14 in floats: CASH would print "-0.00"
+    cur = _cur_frame(A=(1.0, 18.4, 18.4), B=(1.0, 68.4, 68.4), C=(1.0, 13.2, 13.2))
+    rows = [rv.TargetRow(t, None, True) for t in "ABC"]
+    gates = {t: _gate("pass") for t in "ABC"}
+    out = rv.actions(
+        rv.effective_targets(cur, rv.Target(None, rv.Rules(), rows), gates, {}), {}, 100.0, 5.0
+    )
+    assert 100.0 - float(cur["current_pct"].sum()) < 0  # the noise is really there
+    for col in ("current_pct", "effective_pct", "gap_pp", "from_pct", "to_pct"):
+        v = out.loc["CASH", col]
+        assert v == 0.0 and np.copysign(1.0, v) == 1.0, col
+    from digest import frame_md
+
+    assert "-0.00" not in frame_md(out.loc[["CASH"], ["current_pct", "to_pct"]], digits=2)
 
 
 # ---- challengers / replacement options (Task 5) ----
@@ -639,6 +819,96 @@ def test_cash_shortfall_and_condition_error_warnings():
     assert quiet == []
 
 
+def _warn(**kw):
+    return rv.staleness_warnings(
+        "2026-11-06", "2026-11-06", "2026-11-06", rv.Rules(), [], True, [], **kw
+    )
+
+
+def test_old_price_date_warns_in_business_days():
+    # Fri 2026-11-06 -> Wed 11-11 is 3 business days (Fri, Mon, Tue): not over max 3
+    assert _warn(today="2026-11-11") == []
+    w = _warn(today="2026-11-12")  # 4 business days
+    assert len(w) == 1 and "2026-11-06" in w[0] and "4" in w[0] and "2026-11-12" in w[0]
+    assert _warn(today="2026-11-09") == []  # weekend in between, 1 business day
+
+
+def test_stale_ticker_bar_warns():
+    w = _warn(bar_dates={"IBB": "2026-11-05", "SKYY": "2026-11-06", "NEW": None})
+    assert len(w) == 2
+    assert "IBB" in w[0] and "2026-11-05" in w[0]
+    assert "NEW" in w[1]
+
+
+def test_dropped_bar_warning_names_both_dates():
+    w = _warn(dropped_bar="2026-11-09")
+    assert w == ["dropped today's unfinished bar (2026-11-09); using the 2026-11-06 close"]
+
+
+def test_pack_without_fundamentals_warns():
+    w = _warn(pack_has_fundamentals=False)
+    assert len(w) == 1 and "fundamentals" in w[0] and "unknown" in w[0]
+    assert rv.staleness_warnings(
+        "2026-11-06", None, "2026-11-06", rv.Rules(), [], True, [], pack_has_fundamentals=False
+    ) == ["ไม่มี evidence pack: ยังไม่มีข้อมูลพื้นฐาน gate ธุรกิจจะเป็น unknown (make brief)"]
+
+
+def test_dust_warning_per_ticker():
+    assert _warn(dust={"SKYY": 1.4}) == [
+        "SKYY: dust position $1.40 < dust_usd 5.00 — treated as not held (entry rules apply)"
+    ]
+
+
+def test_warning_order_holdings_first_then_prices():
+    w = rv.staleness_warnings(
+        "2026-11-06",
+        None,
+        "2026-10-02",
+        rv.Rules(),
+        ["XYZ"],
+        False,
+        ["IBB exit_if: fewer_than_200_bars"],
+        cash_shortfall_pp=1.0,
+        today="2026-11-20",
+        dropped_bar="2026-11-20",
+        bar_dates={"IBB": "2026-11-05"},
+        dust={"SKYY": 1.4},
+    )
+    keys = ["holdings.yaml as_of", "dropped", "วันทำการ", "IBB: ", "evidence pack", "XYZ"]
+    keys += ["ไม่มี cash_usd", "freeze", "dust", "IBB exit_if"]
+    assert [next(i for i, x in enumerate(w) if k in x) for k in keys] == list(range(len(keys)))
+
+
+def test_drop_unfinished_bar():
+    idx = pd.bdate_range(end="2026-11-09", periods=3)  # Thu, Fri, Mon
+    closes = pd.DataFrame({"A": [1.0, 2.0, 3.0]}, index=idx)
+    intraday = datetime(2026, 11, 9, 11, 0, tzinfo=NY)
+    out, dropped = rv.drop_unfinished_bar(closes, intraday)
+    assert dropped == "2026-11-09" and list(out.index) == list(idx[:2])
+    # the same instant seen from Bangkok (23:00) is still before the New York close
+    bkk = datetime(2026, 11, 9, 23, 0, tzinfo=ZoneInfo("Asia/Bangkok"))
+    assert rv.drop_unfinished_bar(closes, bkk)[1] == "2026-11-09"
+    for now in (
+        datetime(2026, 11, 9, 16, 0, tzinfo=NY),  # session closed
+        datetime(2026, 11, 10, 9, 0, tzinfo=NY),  # a later day: the bar is complete
+    ):
+        same, none = rv.drop_unfinished_bar(closes, now)
+        assert none is None and same.equals(closes)
+    assert rv.drop_unfinished_bar(closes.iloc[:0], intraday)[1] is None
+
+
+def test_condition_error_labels_name_role_and_error():
+    conds = {
+        ("IBB", "wait_for"): _c(False),
+        ("IBB", "exit_if"): {**_c(None), "error": "fewer_than_200_bars"},
+        ("SKYY", "exit_if"): {**_c(None), "error": None},
+    }
+    assert rv.condition_error_labels(conds) == [
+        "IBB exit_if: fewer_than_200_bars",
+        "SKYY exit_if: not evaluated",
+    ]
+
+
 def _sample_actions():
     cols = [
         "target_pct",
@@ -775,6 +1045,48 @@ def test_review_md_sell_without_options_and_risk_sections(sample_inputs):
     assert "options, not chosen: none passing" in md and "### now" in md
 
 
+def _thai(text):
+    return any("฀" <= ch <= "๿" for ch in text)
+
+
+def test_review_md_each_section_has_a_thai_explanation(sample_inputs):
+    lines = rv.review_md(**sample_inputs).splitlines()
+    heads = [i for i, ln in enumerate(lines) if ln.startswith("## ")]
+    assert len(heads) == 6
+    expl = {}
+    for i in heads:
+        nxt = next(ln for ln in lines[i + 1 :] if ln.strip())
+        assert _thai(nxt) and not nxt.startswith(("|", "#", "-")), lines[i]
+        expl[lines[i][3]] = nxt
+    assert "0.099 = 9.9%" in expl["1"] and "0.099 = 9.9%" in expl["2"]
+    assert "เป้าตอนนี้: ส่วนที่ยังรอสัญญาณนับเป็นเงินสด" in expl["3"]
+    assert "จุดเปอร์เซ็นต์" in expl["3"] and "จุดเปอร์เซ็นต์" in expl["4"]
+    assert "ไม่ใช่คำแนะนำ" in expl["4"] and "CASH" in expl["4"]
+
+
+def test_review_md_wait_keeps_secondary_reasons(sample_inputs):
+    sample_inputs["actions"].at["IBB", "reasons"] = ["waiting", "gate_fail_trend", "dust"]
+    conds = {
+        ("IBB", "wait_for"): {
+            "met": False,
+            "distance": 0.125,
+            "level": 185.76,
+            "error": None,
+            "when": "close_above_sma200",
+        }
+    }
+    md = rv.review_md(**sample_inputs, conds=conds)
+    assert "| waiting: close_above_sma200 185.76 (now +12.5%); gate_fail_trend, dust |" in md
+    plain = rv.review_md(**sample_inputs)
+    assert "| waiting; gate_fail_trend, dust |" in plain
+
+
+def test_review_md_marks_sell_shares_as_all(sample_inputs):
+    md = rv.review_md(**sample_inputs)
+    row = next(ln for ln in md.splitlines() if ln.startswith("| URAA | SELL"))
+    assert row.endswith("| -4.0 (all) |")
+
+
 def _cli_files(tmp_path, held_ticker="AAA"):
     t = tmp_path / "t.yaml"
     t.write_text("targets:\n- {ticker: AAA, weight: 60}\n")
@@ -786,34 +1098,19 @@ def _cli_files(tmp_path, held_ticker="AAA"):
     return t, h
 
 
+FAKE_IDX = pd.bdate_range("2025-01-01", periods=300)  # last bar 2026-02-24 (Tue)
+FAKE_LAST = f"{FAKE_IDX[-1]:%Y-%m-%d}"
+
+
 def _fake_closes(tickers, period):
-    idx = pd.bdate_range("2025-01-01", periods=300)
-    return pd.DataFrame({t: np.linspace(10, 20, len(idx)) for t in tickers}, index=idx)
+    return pd.DataFrame({t: np.linspace(10, 20, len(FAKE_IDX)) for t in tickers}, index=FAKE_IDX)
 
 
-def test_main_writes_review_md_and_sidecar(tmp_path, monkeypatch):
-    t, h = _cli_files(tmp_path)
-    monkeypatch.setattr(rv, "_download_closes", _fake_closes)
-    stem = tmp_path / "out" / "review"
-    rc = rv.main(["--target", str(t), "--holdings", str(h), "--stem", str(stem)])
-    assert rc == 0
-    md = (tmp_path / "out" / "review.md").read_text()
-    assert "## 4. การปรับตามกฎของคุณ" in md
-    assert (tmp_path / "out" / "review.md.meta.json").exists()
+def _clock(monkeypatch, *args):
+    monkeypatch.setattr(rv, "_now", lambda: datetime(*args, tzinfo=NY))
 
 
-def test_main_unpriced_held_ticker_returns_1_and_writes_nothing(tmp_path, monkeypatch):
-    t, h = _cli_files(tmp_path, held_ticker="ZZZ")
-    monkeypatch.setattr(
-        rv, "_download_closes", lambda tk, p: _fake_closes([x for x in tk if x != "ZZZ"], p)
-    )
-    stem = tmp_path / "out" / "review"
-    rc = rv.main(["--target", str(t), "--holdings", str(h), "--stem", str(stem)])
-    assert rc == 1
-    assert not (tmp_path / "out" / "review.md").exists()
-
-
-def _pack(root, date="2026-11-08"):
+def _pack(root, date="2026-11-08", fundamentals=True):
     d = root / date
     d.mkdir(parents=True)
     (d / "run_meta.json").write_text("{}")
@@ -825,14 +1122,15 @@ def _pack(root, date="2026-11-08"):
             "letf_underlying": [None, None],
         }
     ).to_csv(d / "facts.csv", index=False)
-    pd.DataFrame(
-        {
-            "etf": ["HELD", "CHAL"],
-            "est_rev_growth_1y_lookthru": [0.2, 0.2],
-            "est_rev_growth_1y_lookthru_cov": [0.9, 0.9],
-            "weight_covered": [0.9, 0.9],
-        }
-    ).to_csv(d / "fundamentals.csv", index=False)
+    if fundamentals:
+        pd.DataFrame(
+            {
+                "etf": ["HELD", "CHAL"],
+                "est_rev_growth_1y_lookthru": [0.2, 0.2],
+                "est_rev_growth_1y_lookthru_cov": [0.9, 0.9],
+                "weight_covered": [0.9, 0.9],
+            }
+        ).to_csv(d / "fundamentals.csv", index=False)
     pd.DataFrame({"ticker": ["HELD", "CHAL"], "HELD": [1.0, 0.1], "CHAL": [0.1, 1.0]}).to_csv(
         d / "correlation_1y.csv", index=False
     )
@@ -848,6 +1146,8 @@ def cli_env(tmp_path, monkeypatch):
     monkeypatch.setattr(runs, "RUNS_DIR", root)
     monkeypatch.setattr(etf_universe, "universe_tickers", lambda: ["HELD", "CHAL", "AAA"])
     monkeypatch.setattr(rv, "_download_closes", _fake_closes)
+    last = FAKE_IDX[-1]
+    _clock(monkeypatch, last.year, last.month, last.day, 20, 0)  # after that day's close
     return tmp_path, root
 
 
@@ -855,6 +1155,95 @@ def _run(tmp_path, t, h, *extra):
     stem = tmp_path / "out" / "review"
     rc = rv.main(["--target", str(t), "--holdings", str(h), "--stem", str(stem), *extra])
     return rc, stem.with_suffix(".md")
+
+
+def test_main_writes_review_md_and_sidecar(cli_env):
+    tmp_path, root = cli_env
+    t, h = _cli_files(tmp_path)
+    rc, md = _run(tmp_path, t, h)
+    assert rc == 0
+    text = md.read_text()
+    assert "## 4. การปรับตามกฎของคุณ" in text and f"ราคา (yfinance) ณ: {FAKE_LAST}" in text
+    assert "dropped today" not in text and "วันทำการ (เกิน" not in text  # fresh, complete bar
+    assert (tmp_path / "out" / "review.md.meta.json").exists()
+
+
+def test_main_unpriced_held_ticker_returns_1_and_writes_nothing(cli_env, monkeypatch):
+    tmp_path, root = cli_env
+    t, h = _cli_files(tmp_path, held_ticker="ZZZ")
+    monkeypatch.setattr(
+        rv, "_download_closes", lambda tk, p: _fake_closes([x for x in tk if x != "ZZZ"], p)
+    )
+    rc, md = _run(tmp_path, t, h)
+    assert rc == 1 and not md.exists()
+
+
+def test_main_bad_shares_returns_1_with_clean_message(cli_env, capsys):
+    tmp_path, root = cli_env
+    t, h = _cli_files(tmp_path)
+    h.write_text(h.read_text().replace("shares: 2", "shares: abc"))
+    rc, md = _run(tmp_path, t, h)
+    assert rc == 1 and not md.exists()
+    assert "shares must be a finite number >= 0 for: ['AAA']" in capsys.readouterr().err
+
+
+def test_main_drops_todays_unfinished_bar(cli_env, monkeypatch):
+    tmp_path, root = cli_env
+    last, prev = FAKE_IDX[-1], f"{FAKE_IDX[-2]:%Y-%m-%d}"
+    _clock(monkeypatch, last.year, last.month, last.day, 11, 30)  # session still open
+    t, h = _cli_files(tmp_path)
+    rc, md = _run(tmp_path, t, h)
+    text = md.read_text()
+    assert rc == 0 and f"ราคา (yfinance) ณ: {prev}" in text
+    assert f"dropped today's unfinished bar ({FAKE_LAST}); using the {prev} close" in text
+
+
+def test_main_warns_on_old_prices_and_stale_ticker(cli_env, monkeypatch):
+    tmp_path, root = cli_env
+    _clock(monkeypatch, 2026, 3, 10, 12, 0)  # 10 business days after the last bar
+
+    def stale_aaa(tickers, period):
+        df = _fake_closes(tickers, period)
+        df.loc[df.index[-1], "AAA"] = np.nan  # AAA's own last bar is a day older
+        return df
+
+    monkeypatch.setattr(rv, "_download_closes", stale_aaa)
+    t, h = _cli_files(tmp_path)
+    t.write_text("targets:\n- {ticker: AAA, weight: 60}\n- {ticker: BBB, weight: 10}\n")
+    rc, md = _run(tmp_path, t, h)
+    text = md.read_text()
+    assert rc == 0
+    assert f"ราคาล่าสุด {FAKE_LAST} เก่า 10 วันทำการ" in text
+    assert f"AAA: ราคาล่าสุดของตัวนี้ {FAKE_IDX[-2]:%Y-%m-%d}" in text
+    assert "BBB: ราคาล่าสุด" not in text
+
+
+def test_main_dust_position_warns_and_waits(cli_env):
+    tmp_path, root = cli_env
+    t, h = _cli_files(tmp_path)
+    h.write_text(h.read_text().replace("shares: 2", "shares: 0.01"))  # $0.20 at 20.0
+    rc, md = _run(tmp_path, t, h)
+    text = md.read_text()
+    assert rc == 0
+    assert "AAA: dust position $0.20 < dust_usd 5.00 — treated as not held" in text
+    assert "| AAA | WAIT | gate_unknown; dust |" in text
+
+
+def test_main_condition_error_warning_names_role_and_error(cli_env, monkeypatch):
+    tmp_path, root = cli_env
+    monkeypatch.setattr(rv, "_download_closes", lambda tk, p: _fake_closes(tk, p).tail(50))
+    t, h = _cli_files(tmp_path)
+    t.write_text("targets:\n- {ticker: AAA, weight: 60, exit_if: {when: close_below_sma200}}\n")
+    rc, md = _run(tmp_path, t, h)
+    assert rc == 0 and "ประเมินเงื่อนไขไม่ได้: AAA exit_if: fewer_than_200_bars" in md.read_text()
+
+
+def test_main_pack_without_fundamentals_warns(cli_env):
+    tmp_path, root = cli_env
+    _pack(root, fundamentals=False)
+    t, h = _cli_files(tmp_path)
+    rc, md = _run(tmp_path, t, h)
+    assert rc == 0 and "evidence pack 2026-11-08 ไม่มี fundamentals" in md.read_text()
 
 
 def test_main_sell_path_lists_options(cli_env):
@@ -909,3 +1298,99 @@ def test_main_all_cash_account(cli_env):
     h.write_text('as_of: "2026-10-02"\ncash_usd: 500\nholdings: []\n')
     rc, md = _run(tmp_path, t, h)
     assert rc == 0 and "## 4. การปรับตามกฎของคุณ" in md.read_text()
+
+
+# ---- golden: the spec section 8 worked example on the committed 2026-11-08 pack ----------
+
+# (bar position, close) anchors over 500 sessions to 2026-11-06, shaped after the pack's
+# 11-06 facts: URAA ~57% below its SMA200 with a death cross 114 sessions back, IBB at
+# 213.63 above its SMA200, SKYY 146.45 (< 155.76) above its SMA200, SMH below its SMA200.
+_GOLD_SHAPES = {
+    "URAA": [(0, 20), (335, 49), (499, 13.24)],
+    "IBB": [(0, 150), (499, 213.63)],
+    "SKYY": [(0, 80), (470, 160), (499, 146.45)],
+    "SMH": [(0, 300), (470, 600), (499, 463.96)],
+    "TTXU": [(0, 20), (499, 27.197)],
+    "AIS": [(0, 40), (499, 50.34)],
+}
+_GOLD_OTHER = [(0, 35), (499, 50)]  # every other pack ticker: a steady rise (trend pass)
+
+GOLD_HOLDINGS = """\
+as_of: "2026-10-02"
+holdings:
+- {ticker: URAA, shares: 113.2021985, avg_cost_usd: 24.2928, cost_usd: 2750.00}
+- {ticker: TTXU, shares: 4.0, avg_cost_usd: 37.50, cost_usd: 150.00}
+- {ticker: AIS, shares: 1.9722662, avg_cost_usd: 75.72, cost_usd: 149.34}
+"""
+
+
+def _gold_closes(tickers, period):
+    return pd.DataFrame({t: _path(_GOLD_SHAPES.get(t, _GOLD_OTHER), 500) for t in tickers})
+
+
+def _section(md, n):
+    lines = md.splitlines()
+    start = next(i for i, ln in enumerate(lines) if ln.startswith(f"## {n}."))
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+    return lines[start:end]
+
+
+def _table(lines):
+    rows = [ln for ln in lines if ln.startswith("| ")]
+    head = [c.strip() for c in rows[0].strip("|").split("|")]
+    out = {}
+    for ln in rows[1:]:
+        cells = [c.strip() for c in ln.strip("|").split("|")]
+        out[cells[0]] = dict(zip(head[1:], cells[1:], strict=True))
+    return out
+
+
+@pytest.fixture
+def golden_md(tmp_path, monkeypatch):
+    import etf_universe
+    import runs
+
+    root = tmp_path / "runs"
+    root.mkdir()
+    (root / "2026-11-08").symlink_to(PACK_1108, target_is_directory=True)  # read-only use
+    monkeypatch.setattr(runs, "RUNS_DIR", root)
+    pack_tickers = list(pd.read_csv(PACK_1108 / "facts.csv", usecols=["ticker"])["ticker"])
+    monkeypatch.setattr(etf_universe, "universe_tickers", lambda: pack_tickers)
+    monkeypatch.setattr(rv, "_download_closes", _gold_closes)
+    _clock(monkeypatch, 2026, 11, 7, 10, 0)  # Saturday morning: 11-06 is the last close
+    t, h = tmp_path / "t.yaml", tmp_path / "h.yaml"
+    t.write_text(SPEC_TARGET)
+    h.write_text(GOLD_HOLDINGS)
+    rc, md = _run(tmp_path, t, h)
+    assert rc == 0
+    return md.read_text()
+
+
+def test_golden_spec_worked_example(golden_md):
+    md = golden_md
+    assert "- ราคา (yfinance) ณ: 2026-11-06" in md and "- evidence pack: 2026-11-08" in md
+    s1 = _table(_section(md, 1))
+    assert s1["URAA"]["via"] == "URA" and s1["URAA"]["verdict"] == "fail"
+    assert float(s1["URAA"]["close_vs_sma200"]) == pytest.approx(-0.57, abs=0.005)
+    assert s1["URAA"]["cross_dir"] == "down" and s1["URAA"]["cross_days"] == "114"
+
+    s4 = _table(_section(md, 4))
+    assert list(s4) == ["URAA", "TTXU", "AIS", "IBB", "SKYY", "SMH", "CASH"]
+    uraa = s4["URAA"]
+    assert uraa["action"] == "SELL"
+    assert {"not_in_target", "gate_fail_trend"} <= set(uraa["reasons"].split(", "))
+    assert uraa["trade_shares"] == "-113.2021985 (all)" and uraa["to_pct"] == "0.00"
+    opts = [ln for ln in md.splitlines() if ln.startswith("URAA: options, not chosen: ")]
+    assert len(opts) == 1 and "none passing" not in opts[0]
+    assert s4["TTXU"]["action"] == "FROZEN" and s4["AIS"]["action"] == "FROZEN"
+    assert s4["IBB"]["action"] == "WAIT"
+    assert s4["IBB"]["reasons"] == "waiting: close_below 212.00 (now +0.8%)"
+    assert s4["SKYY"]["action"] == "WAIT"
+    assert s4["SKYY"]["reasons"].startswith("waiting: close_above 155.76 (now -6.0%)")
+    assert s4["SMH"]["action"] == "WAIT"
+    assert s4["SMH"]["reasons"].startswith("waiting: close_above_sma200 ")
+    assert s4["SMH"]["reasons"].endswith("; gate_fail_trend")
+    assert s4["CASH"]["action"] == "" and s4["CASH"]["from_pct"] == "0.00"  # no cash_usd
+    s3 = _table(_section(md, 3))
+    cells = [v for tbl in (s3, s4) for row in tbl.values() for v in row.values()]
+    assert not any(v in ("-0.0", "-0.00") for v in cells)

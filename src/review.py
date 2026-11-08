@@ -14,7 +14,9 @@ from __future__ import annotations
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, time
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -29,6 +31,15 @@ import watch  # noqa: E402
 
 TARGET_PATH = _ROOT / "config" / "target.yaml"
 GATE_POLICIES = ("cash", "keep")
+NY_TZ = ZoneInfo("America/New_York")
+US_CLOSE = time(16, 0)  # regular-session close, New York time (market hours, not a rule)
+_EPS = 1e-9  # float tolerance for weight comparisons
+
+
+def _now() -> datetime:
+    """The clock, New York time. Tests monkeypatch it."""
+    return datetime.now(NY_TZ)
+
 
 _TOP_KEYS = {"as_of", "note", "rules", "targets"}
 _ROW_KEYS = {"ticker", "weight", "freeze", "wait_for", "exit_if", "on_gate_fail", "on_unknown"}
@@ -46,6 +57,8 @@ class Rules:
     on_unknown: str = "keep"
     max_pack_age_days: int = 14
     max_holdings_age_days: int = 7
+    max_price_age_bdays: int = 3
+    dust_usd: float = 5.0
 
 
 @dataclass(frozen=True)
@@ -75,12 +88,17 @@ def _rules(raw: object) -> Rules:
     if unknown:
         raise ValueError(f"unknown rules key(s): {sorted(unknown)}")
     r = Rules(**raw)
-    if r.band_pp < 0:
-        raise ValueError(f"band_pp must be >= 0, got {r.band_pp}")
     for name in ("min_coverage", "min_fund_cov"):
         if not 0 <= getattr(r, name) <= 1:
             raise ValueError(f"{name} must be within [0, 1], got {getattr(r, name)}")
-    for name in ("fresh_death_cross_days", "max_pack_age_days", "max_holdings_age_days"):
+    for name in (
+        "band_pp",
+        "dust_usd",
+        "fresh_death_cross_days",
+        "max_pack_age_days",
+        "max_holdings_age_days",
+        "max_price_age_bdays",
+    ):
         if getattr(r, name) < 0:
             raise ValueError(f"{name} must be >= 0, got {getattr(r, name)}")
     for name in ("on_gate_fail", "on_unknown"):
@@ -287,8 +305,16 @@ def trend_gate(close: pd.Series, rules: Rules, sma_window: int = 200, fast: int 
     out["status"], out["fail"] = trend_status(
         out["close_vs_sma200"], out["cross_dir"], out["cross_days"], rules
     )
+    flips = []
     if "below_sma200" in out["fail"]:
-        out["flip"] = f"close > {ma:.2f} (SMA200, {float(ma) / last - 1:+.1%})"
+        flips.append(f"close > {ma:.2f} (SMA200, {float(ma) / last - 1:+.1%})")
+    if "fresh_death_cross" in out["fail"]:
+        days, fresh = int(out["cross_days"]), rules.fresh_death_cross_days
+        flips.append(
+            f"death cross {days} sessions ago (≤ {fresh}); "
+            f"clears after {fresh - days + 1} more sessions or SMA50 > SMA200"
+        )
+    out["flip"] = "; ".join(flips) or None
     return out
 
 
@@ -324,8 +350,26 @@ def gate(
     return {"business": business, "trend": trend, "verdict": verdict, "reasons": reasons}
 
 
+GATE_COLS = [
+    "verdict",
+    "metric",
+    "via",
+    "cov",
+    "fund_cov",
+    "low_fund_cov",
+    "breadth",
+    "trailing",
+    "profitable",
+    "slow",
+    "close_vs_sma200",
+    "cross_dir",
+    "cross_days",
+    "flip",
+]
+
+
 def gate_table(gates: Mapping[str, dict], tickers: list[str]) -> pd.DataFrame:
-    """Section 1 rows, index = tickers."""
+    """Section 1 rows, index = tickers. `cross_days` is a nullable integer (sessions)."""
     rows = []
     for t in tickers:
         g = gates[t]
@@ -349,7 +393,9 @@ def gate_table(gates: Mapping[str, dict], tickers: list[str]) -> pd.DataFrame:
                 "flip": "; ".join(flips) or None,
             }
         )
-    return pd.DataFrame(rows, index=pd.Index(tickers, name="ticker"))
+    out = pd.DataFrame(rows, index=pd.Index(tickers, name="ticker"), columns=GATE_COLS)
+    out["cross_days"] = pd.to_numeric(out["cross_days"], errors="coerce").astype("Int64")
+    return out
 
 
 _CUR_COLS = ["shares", "price_usd", "value_usd", "current_pct"]
@@ -427,6 +473,9 @@ def evaluate_conditions(
     return out
 
 
+_SECONDARY_REASONS = ("dust", "condition_error")  # recorded, never the primary reason
+
+
 def effective_targets(
     cur: pd.DataFrame,
     target: Target,
@@ -435,23 +484,31 @@ def effective_targets(
 ) -> pd.DataFrame:
     """Spec section 8 effective-target table, first matching rule wins.
 
-    Index = held (cur order) then targeted-but-not-held (target order). Held means
-    shares > 0 in `cur`. Columns: held, current_pct (0 when not held), target_pct (NaN
+    `cur` is the `current_weights` frame (shares, value_usd, current_pct). Index =
+    positions with shares > 0 (cur order) then targeted tickers without shares (target
+    order). Held means shares > 0 and a value of at least `rules.dust_usd`: a smaller
+    *dust* position counts as not held for these rules (so `wait_for` / `exit_if` act
+    as entry rules), keeps its real current_pct, and gets reason `dust`.
+    Columns: held, shares, value_usd, current_pct (0 without shares), target_pct (NaN
     when not targeted or frozen), effective_pct, reasons (every reason that applies,
-    primary first), primary_reason (None when the plain target applies). A ticker
-    missing from `gates` counts as verdict 'unknown'. An unevaluable condition
-    (met None) counts as not met and adds `condition_error`, which never changes the
-    effective target by itself.
+    primary first), primary_reason (None when the plain target applies; never `dust` or
+    `condition_error`). A ticker missing from `gates` counts as verdict 'unknown'. An
+    unevaluable condition (met None) counts as not met and adds `condition_error`,
+    which never changes the effective target by itself.
     """
     rules = target.rules
     rows = {r.ticker: r for r in target.rows}
-    held_now = [t for t in cur.index if cur.loc[t, "shares"] > 0]
-    order = held_now + [t for t in rows if t not in held_now]
+    owned = [t for t in cur.index if cur.loc[t, "shares"] > 0]
+    order = owned + [t for t in rows if t not in owned]
     recs = []
     for t in order:
         row = rows.get(t)
-        held = t in held_now
-        cur_pct = float(cur.loc[t, "current_pct"]) if held else 0.0
+        has = t in owned
+        shares = float(cur.loc[t, "shares"]) if has else 0.0
+        value = float(cur.loc[t, "value_usd"]) if has else 0.0
+        cur_pct = float(cur.loc[t, "current_pct"]) if has else 0.0
+        dust = has and value < rules.dust_usd
+        held = has and not dust
         wait = conds.get((t, "wait_for")) if row and row.wait_for else None
         stop = conds.get((t, "exit_if")) if row and row.exit_if else None
         stop_met = bool(stop and stop["met"])
@@ -484,9 +541,11 @@ def effective_targets(
             if not entry_ok:
                 reasons.append("waiting")
         reasons += gate_reasons
+        if dust:
+            reasons.append("dust")
         if errored:
             reasons.append("condition_error")
-        primary = next((r for r in reasons if r != "condition_error"), None)
+        primary = next((r for r in reasons if r not in _SECONDARY_REASONS), None)
 
         weight = None if row is None or row.freeze else row.weight
         if frozen:
@@ -503,6 +562,8 @@ def effective_targets(
             {
                 "ticker": t,
                 "held": held,
+                "shares": shares,
+                "value_usd": value,
                 "current_pct": cur_pct,
                 "target_pct": np.nan if weight is None else float(weight),
                 "effective_pct": eff,
@@ -510,8 +571,10 @@ def effective_targets(
                 "primary_reason": primary,
             }
         )
-    cols = ["ticker", "held", "current_pct", "target_pct", "effective_pct", "reasons"]
-    df = pd.DataFrame(recs, columns=[*cols, "primary_reason"]).set_index("ticker")
+    cols = ["ticker", "held", "shares", "value_usd", "current_pct", "target_pct"]
+    df = pd.DataFrame(
+        recs, columns=[*cols, "effective_pct", "reasons", "primary_reason"]
+    ).set_index("ticker")
     df["held"] = df["held"].astype(bool)
     return df
 
@@ -524,16 +587,21 @@ def actions(
     Adds gap_pp (effective - current), action (HOLD / ADD / TRIM / SELL / WAIT /
     FROZEN), from_pct (current), to_pct (effective for ADD / TRIM / SELL, else the
     current weight), trade_usd (cents; exactly 0.0 for HOLD / WAIT / FROZEN) and
-    trade_shares (trade_usd / price, NaN without a price). `|gap| == band_pp` is HOLD
+    trade_shares (trade_usd / price, NaN without a price). A SELL is the whole
+    position, exactly: trade_shares = -shares held and trade_usd = -value_usd (eff's
+    columns), never a rounded USD divided by the price. `|gap| == band_pp` is HOLD
     for a held ticker. A first entry (not held, effective > 0) is always ADD, whatever
     the band, so a target smaller than the band is still bought.
     The appended CASH row has current_pct = 100 - sum of the ticker rows' current_pct,
-    effective_pct = 100 - sum of their effective_pct, gap_pp, no action (None) and
-    trade_usd / trade_shares 0.0; held False, target_pct NaN. Reasons are empty unless
-    the CASH effective weight is negative (the owner's weights plus frozen holdings
-    exceed 100): then reasons == ["cash_shortfall"] and primary_reason the same. The
-    weights are never rescaled. A non-finite current / effective weight on a ticker row
-    raises ValueError naming it.
+    effective_pct = 100 - sum of their effective_pct (the cash target), gap_pp, to_pct =
+    100 - sum of the ticker rows' to_pct (the cash left after the listed trades, which
+    differs from the cash target when a HOLD sits inside the band), no action (None)
+    and trade_usd / trade_shares 0.0; held False, target_pct NaN. CASH values within
+    float noise of 0 are exactly 0.0 (never "-0.00"). Reasons are empty unless the
+    CASH effective weight is negative (the owner's weights plus frozen holdings exceed
+    100): then reasons == ["cash_shortfall"] and primary_reason the same. The weights
+    are never rescaled. A non-finite current / effective weight on a ticker row raises
+    ValueError naming it.
     """
     nonfinite = [
         str(t)
@@ -554,14 +622,18 @@ def actions(
             act = "WAIT"
         elif not r["held"]:
             act = "ADD"  # first entry (effective > 0) bypasses the band
-        elif abs(gap) <= band_pp + 1e-9:
+        elif abs(gap) <= band_pp + _EPS:
             act = "HOLD"
         else:
             act = "ADD" if gap > 0 else "TRIM"
         trades = act in ("ADD", "TRIM", "SELL")
-        usd = round(gap * total_usd / 100, 2) if trades else 0.0
         px = prices.get(str(t))
-        shares = usd / px if px is not None and not pd.isna(px) and px > 0 else np.nan
+        priced = px is not None and not pd.isna(px) and px > 0
+        if act == "SELL":  # all of it: exact shares, not a rounded USD over the price
+            usd, shares = -float(r["value_usd"]), -float(r["shares"])
+        else:
+            usd = round(gap * total_usd / 100, 2) if trades else 0.0
+            shares = usd / px if priced else np.nan
         recs.append(
             {
                 "ticker": t,
@@ -574,27 +646,35 @@ def actions(
                 "trade_shares": shares,
             }
         )
-    cash_cur = 100.0 - float(eff["current_pct"].sum())
-    cash_eff = 100.0 - float(eff["effective_pct"].sum())
-    short = cash_eff < -1e-9
+    cash_cur = _clip0(100.0 - float(eff["current_pct"].sum()))
+    cash_eff = _clip0(100.0 - float(eff["effective_pct"].sum()))
+    cash_to = _clip0(100.0 - sum(rec["to_pct"] for rec in recs))
+    short = cash_eff < -_EPS
     recs.append(
         {
             "ticker": "CASH",
             "held": False,
+            "shares": np.nan,
+            "value_usd": np.nan,
             "current_pct": cash_cur,
             "target_pct": np.nan,
             "effective_pct": cash_eff,
             "reasons": ["cash_shortfall"] if short else [],
             "primary_reason": "cash_shortfall" if short else None,
-            "gap_pp": cash_eff - cash_cur,
+            "gap_pp": _clip0(cash_eff - cash_cur),
             "action": None,
             "from_pct": cash_cur,
-            "to_pct": cash_eff,
+            "to_pct": cash_to,
             "trade_usd": 0.0,
             "trade_shares": 0.0,
         }
     )
     return pd.DataFrame(recs).set_index("ticker")
+
+
+def _clip0(x: float) -> float:
+    """Float noise around zero (e.g. 100 - 100.00000000000001) as exactly 0.0."""
+    return 0.0 if abs(x) < _EPS else x
 
 
 CHALLENGER_COLS = [
@@ -714,6 +794,11 @@ def _age_days(later: str, earlier: str) -> int:
     return (pd.Timestamp(later) - pd.Timestamp(earlier)).days
 
 
+def _age_bdays(earlier: str, later: str) -> int:
+    """Business days (Mon-Fri, holidays not excluded) from `earlier` up to `later`."""
+    return int(np.busday_count(earlier, later))
+
+
 def staleness_warnings(
     price_date: str,
     pack_date: str | None,
@@ -724,12 +809,22 @@ def staleness_warnings(
     condition_errors: list[str],
     *,
     cash_shortfall_pp: float | None = None,
+    today: str | None = None,
+    dropped_bar: str | None = None,
+    bar_dates: Mapping[str, str | None] | None = None,
+    pack_has_fundamentals: bool = True,
+    dust: Mapping[str, float] | None = None,
 ) -> list[str]:
     """Plain-text warnings, holdings age first.
 
-    Ages are calendar days against `price_date`. Order: holdings age, pack age / no
-    pack, tickers missing from the watchlist, cash_usd absent, cash shortfall, then
-    one warning per condition error. Empty list when nothing is stale.
+    Holdings / pack ages are calendar days against `price_date`; the price age is
+    business days from `price_date` to `today` (New York date), warned above
+    `rules.max_price_age_bdays`. Order: holdings age; today's unfinished bar dropped
+    (`dropped_bar` = its date); price age; each ticker in `bar_dates` whose own last
+    bar is older than `price_date` (or missing); pack age / no pack; pack without
+    fundamentals; tickers missing from the watchlist; cash_usd absent; cash shortfall;
+    one per dust position (`dust` = ticker -> value_usd); one per condition error.
+    Empty list when nothing is stale.
     """
     out: list[str] = []
     if holdings_as_of is None:
@@ -742,6 +837,21 @@ def staleness_warnings(
                 f"(เกิน {rules.max_holdings_age_days} วัน) เทียบราคา {price_date}: "
                 "อัปเดตจำนวนหุ้นและ cash_usd ก่อนใช้"
             )
+    if dropped_bar is not None:
+        out.append(f"dropped today's unfinished bar ({dropped_bar}); using the {price_date} close")
+    if today is not None:
+        age = _age_bdays(price_date, today)
+        if age > rules.max_price_age_bdays:
+            out.append(
+                f"ราคาล่าสุด {price_date} เก่า {age} วันทำการ "
+                f"(เกิน {rules.max_price_age_bdays}) เทียบวันนี้ {today} (นิวยอร์ก): "
+                "ตรวจการดาวน์โหลดราคาก่อนใช้"
+            )
+    for t, bar in (bar_dates or {}).items():
+        if bar is None:
+            out.append(f"{t}: ไม่มีราคาจาก yfinance เลย (gate แนวโน้มและเงื่อนไขประเมินไม่ได้)")
+        elif bar < price_date:
+            out.append(f"{t}: ราคาล่าสุดของตัวนี้ {bar} เก่ากว่าวันราคา {price_date}")
     if pack_date is None:
         out.append("ไม่มี evidence pack: ยังไม่มีข้อมูลพื้นฐาน gate ธุรกิจจะเป็น unknown (make brief)")
     else:
@@ -750,6 +860,11 @@ def staleness_warnings(
             out.append(
                 f"evidence pack {pack_date} เก่า {age} วัน "
                 f"(เกิน {rules.max_pack_age_days} วัน): รัน make brief ใหม่"
+            )
+        if not pack_has_fundamentals:
+            out.append(
+                f"evidence pack {pack_date} ไม่มี fundamentals: gate ธุรกิจทุกตัวเป็น unknown "
+                "(รัน make brief แบบมี fundamentals)"
             )
     if missing_from_watchlist:
         out.append(
@@ -762,32 +877,93 @@ def staleness_warnings(
             f"เป้าหมายรวมตำแหน่งที่ freeze เกิน 100% อยู่ {cash_shortfall_pp:.1f} จุด: "
             "ซื้อ ADD ทั้งหมดจากเงินสดไม่ได้ครบ (ไม่ได้ปรับน้ำหนักให้)"
         )
+    out.extend(
+        f"{t}: dust position ${v:.2f} < dust_usd {rules.dust_usd:.2f} — "
+        "treated as not held (entry rules apply)"
+        for t, v in (dust or {}).items()
+    )
     out.extend(f"ประเมินเงื่อนไขไม่ได้: {e}" for e in condition_errors)
     return out
 
 
+def condition_error_labels(conds: Mapping[tuple[str, str], dict]) -> list[str]:
+    """'<ticker> <wait_for|exit_if>: <error>' for every condition that could not be evaluated."""
+    return [
+        f"{t} {role}: {c.get('error') or 'not evaluated'}"
+        for (t, role), c in conds.items()
+        if c["met"] is None
+    ]
+
+
+def drop_unfinished_bar(closes: pd.DataFrame, now: datetime) -> tuple[pd.DataFrame, str | None]:
+    """Drop the last row when it is today's New York session and that session is still open.
+
+    During US hours yfinance's daily download carries today's live price as a bar; it is
+    not a close. Returns (closes, dropped date or None). `now` must be tz-aware.
+    """
+    if closes.empty:
+        return closes, None
+    ny = now.astimezone(NY_TZ)
+    last = pd.Timestamp(closes.index[-1])
+    if last.date() != ny.date() or ny.time() >= US_CLOSE:
+        return closes, None
+    return closes.iloc[:-1], f"{last:%Y-%m-%d}"
+
+
+def _reason_list(reasons: object) -> list[str]:
+    if isinstance(reasons, (list, tuple)):
+        return [str(r) for r in reasons]
+    return [] if reasons is None or reasons == "" else [str(reasons)]
+
+
 def _wait_text(row: pd.Series, conds: Mapping[tuple[str, str], dict] | None, ticker: str) -> str:
-    """Why a WAIT row waits: the condition with distance, else the primary reason."""
+    """Why a WAIT row waits: the condition with distance (else the primary reason), then
+    every other reason after '; '."""
     primary = str(row.get("primary_reason") or "")
-    if conds is None:
-        return primary
-    if primary == "waiting" and (ticker, "wait_for") in conds:
-        c = conds[(ticker, "wait_for")]
-        key = "wait_for"
-    elif primary == "in_stop_zone" and (ticker, "exit_if") in conds:
-        c = conds[(ticker, "exit_if")]
-        key = "exit_if"
-    else:
-        return primary
-    lvl = "?" if c["level"] is None else f"{c['level']:.2f}"
-    now = "" if c["distance"] is None else f" (now {c['distance'] * 100:+.1f}%)"
-    if c.get("error"):
-        now = f" (not evaluated: {c['error']})"
-    return (
-        f"{primary}: {c['when']} {lvl}{now}"
-        if key == "exit_if"
-        else (f"waiting: {c['when']} {lvl}{now}")
-    )
+    text = primary
+    c = None
+    if conds is not None and primary == "waiting":
+        c = conds.get((ticker, "wait_for"))
+    elif conds is not None and primary == "in_stop_zone":
+        c = conds.get((ticker, "exit_if"))
+    if c is not None:
+        lvl = "?" if c["level"] is None else f"{c['level']:.2f}"
+        now = "" if c["distance"] is None else f" (now {c['distance'] * 100:+.1f}%)"
+        if c.get("error"):
+            now = f" (not evaluated: {c['error']})"
+        text = f"{primary}: {c['when']} {lvl}{now}"
+    others = [r for r in _reason_list(row.get("reasons")) if r != primary]
+    return f"{text}; {', '.join(others)}" if others else text
+
+
+# One Thai line under each section heading (spec section 10): what it shows, in what units.
+_EXPLAIN = {
+    1: (
+        "ตัวที่ถือและตัวในเป้า เทียบ gate ธุรกิจ (metric = consensus revenue growth ปีหน้า "
+        "แบบ look-through) และ gate แนวโน้ม (ราคาปิดเทียบ SMA200, death cross); "
+        "ตัวเลขเป็นสัดส่วน (0.099 = 9.9%), cross_days เป็นจำนวนวันทำการ, "
+        "flip = สิ่งที่ต้องเปลี่ยนจึงจะผ่าน"
+    ),
+    2: (
+        "กองใน watchlist ที่ผ่าน gate ทั้งสองข้อ และยังไม่ได้ถือหรืออยู่ในเป้า "
+        "เรียงตาม metric; ตัวเลขเป็นสัดส่วน (0.099 = 9.9%) — เป็นรายชื่อให้ดู ไม่ได้เลือกให้"
+    ),
+    3: (
+        "หน่วยเป็นจุดเปอร์เซ็นต์ของพอร์ต (35.0 = 35%): target_pct = เป้าในไฟล์, "
+        "effective_pct = เป้าตอนนี้: ส่วนที่ยังรอสัญญาณนับเป็นเงินสด, "
+        "current_pct = น้ำหนักจริงตอนนี้, gap_pp = effective − current"
+    ),
+    4: (
+        "ผลของกฎใน config/target.yaml ไม่ใช่คำแนะนำ: from_pct / to_pct เป็นจุดเปอร์เซ็นต์ของพอร์ต, "
+        "trade_usd เป็น USD (ลบ = ขาย), trade_shares ≈ trade_usd / ราคาปิด "
+        "(all = ขายทั้งหมดที่ถือ); แถว CASH: to_pct = เงินสดที่เหลือหลังทำรายการในตารางนี้"
+    ),
+    5: (
+        "ความเสี่ยงของพอร์ตตอนนี้เทียบพอร์ตตามกฎ (และ --mix) บนผลตอบแทนรายวันชุดเดียวกัน "
+        "ย้อนหลังไม่เกิน 1 ปี; ตัวเลขเป็นสัดส่วน (0.25 = 25%) — replay ไม่ใช่การพยากรณ์"
+    ),
+    6: "สิ่งที่รายงานนี้ไม่ได้ดูหรือวัดไม่ได้ อ่านก่อนใช้ตัวเลขด้านบน",
+}
 
 
 def review_md(
@@ -821,27 +997,29 @@ def review_md(
     if warnings:
         L.append("")
 
-    L += ["## 1. ตัวที่ถือ: ผ่าน gate ไหม", "", frame_md(held_gates, digits=3), ""]
+    L += ["## 1. ตัวที่ถือ: ผ่าน gate ไหม", "", _EXPLAIN[1], ""]
+    L += [frame_md(held_gates, digits=3), ""]
 
-    L += ["## 2. ตัวท้าชิง", ""]
+    L += ["## 2. ตัวท้าชิง", "", _EXPLAIN[2], ""]
     L += [frame_md(challengers, digits=3), ""]
     L += [f"{n_passing} funds pass the gate; top {len(challengers)} shown.", ""]
 
-    L += ["## 3. Drift จากเป้า", ""]
+    L += ["## 3. Drift จากเป้า", "", _EXPLAIN[3], ""]
     drift = actions[["target_pct", "effective_pct", "current_pct", "gap_pp"]]
     L += [frame_md(drift, digits=1), ""]
 
-    L += ["## 4. การปรับตามกฎของคุณ", ""]
+    L += ["## 4. การปรับตามกฎของคุณ", "", _EXPLAIN[4], ""]
     view = actions[["action", "reasons"]].copy()
-    view["reasons"] = [
-        ", ".join(r) if isinstance(r, (list, tuple)) else ("" if r is None else str(r))
-        for r in view["reasons"]
-    ]
+    view["reasons"] = [", ".join(_reason_list(r)) for r in view["reasons"]]
     for t, row in actions.iterrows():
         if row["action"] == "WAIT":
             view.loc[t, "reasons"] = _wait_text(row, conds, str(t))
     for col in ("from_pct", "to_pct", "trade_usd", "trade_shares"):
         view[col] = actions[col]
+    view["trade_shares"] = view["trade_shares"].astype(object)
+    for t, row in actions.iterrows():
+        if row["action"] == "SELL" and not pd.isna(row["trade_shares"]):
+            view.loc[t, "trade_shares"] = f"{float(row['trade_shares'])} (all)"  # exact
     L += [frame_md(view, digits=2), ""]
     for t, row in actions.iterrows():
         if row["action"] == "SELL":
@@ -849,7 +1027,7 @@ def review_md(
             L.append(f"{t}: options, not chosen: {', '.join(opts) if opts else 'none passing'}")
     L.append("")
 
-    L += ["## 5. Risk: พอร์ตตอนนี้ vs พอร์ตตามกฎ", ""]
+    L += ["## 5. Risk: พอร์ตตอนนี้ vs พอร์ตตามกฎ", "", _EXPLAIN[5], ""]
     if risk_summary is None:
         L += ["ไม่ได้คำนวณ risk ในรอบนี้ (risk was not computed).", ""]
     else:
@@ -859,6 +1037,8 @@ def review_md(
 
     L += [
         "## 6. ข้อจำกัด",
+        "",
+        _EXPLAIN[6],
         "",
         "- แหล่งราคาเดียว: yfinance (ตรวจปิดล่าสุดกับแหล่งอื่นก่อนอ้างราคา)",
         f"- pack coverage: ข้อมูลพื้นฐานมาจาก pack {pack_date or 'ไม่มี'}; "
@@ -905,7 +1085,6 @@ def main(argv: list[str] | None = None) -> int:
     doc = holdings.load_holdings(args.holdings, allow_empty=True)
     positions = holdings.positions_frame(doc)
     cash = holdings.cash_usd(doc)
-    held = [t for t in positions.index if float(positions.loc[t, "shares"]) > 0]
     targeted = [r.ticker for r in target.rows]
 
     pack_dates = runs.list_runs()
@@ -924,8 +1103,14 @@ def main(argv: list[str] | None = None) -> int:
 
     pack_tickers = list(facts.index) if facts is not None else []
     mix_tickers = {t for m in extra_mixes.values() for t in m if t != holdings.CASH}
-    tickers = sorted(set(held) | set(targeted) | set(pack_tickers) | mix_tickers)
-    closes = _download_closes(tickers, "2y").dropna(how="all")
+    # every recorded position is downloaded; which are held comes from the validated `cur`
+    tickers = sorted(
+        {str(t) for t in positions.index} | set(targeted) | set(pack_tickers) | mix_tickers
+    )
+    today = _now().astimezone(NY_TZ)
+    closes, dropped_bar = drop_unfinished_bar(
+        _download_closes(tickers, "2y").dropna(how="all"), today
+    )
     price_date = f"{closes.index[-1]:%Y-%m-%d}"
     prices = {
         t: float(closes[t].dropna().iloc[-1])
@@ -938,6 +1123,7 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    held = [str(t) for t in cur.index if cur.loc[t, "shares"] > 0]
 
     gates = {t: gate(t, closes.get(t), fundamentals, facts, rules) for t in tickers}
     conds = evaluate_conditions(target, closes, breadth, pack_date)
@@ -972,10 +1158,12 @@ def main(argv: list[str] | None = None) -> int:
         rets = holdings.aligned_returns(closes[risk_tickers], ta.TRADING_DAYS)
         risk_summary, risk_per_mix = holdings.compare_mixes(rets, mixes)
 
-    cond_errors = [t for t in act.index if "condition_error" in act.loc[t, "reasons"]]
     shortfall = None
     if "CASH" in act.index and "cash_shortfall" in act.loc["CASH", "reasons"]:
         shortfall = -float(act.loc["CASH", "effective_pct"])
+    dust = {
+        str(t): float(eff.loc[t, "value_usd"]) for t in eff.index if "dust" in eff.loc[t, "reasons"]
+    }
     warnings = staleness_warnings(
         price_date,
         pack_date,
@@ -983,8 +1171,13 @@ def main(argv: list[str] | None = None) -> int:
         rules,
         holdings.missing_from_watchlist(held, etf_universe.universe_tickers()),
         cash is not None,
-        cond_errors,
+        condition_error_labels(conds),
         cash_shortfall_pp=shortfall,
+        today=f"{today:%Y-%m-%d}",
+        dropped_bar=dropped_bar,
+        bar_dates={t: gates[t]["trend"]["bar_date"] for t in section1},
+        pack_has_fundamentals=fundamentals is not None and not fundamentals.empty,
+        dust=dust,
     )
 
     md = review_md(

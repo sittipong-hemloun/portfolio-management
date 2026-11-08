@@ -11,12 +11,15 @@ rules:
   min_growth: 0.0            # business gate: est_rev_growth_1y_lookthru must exceed this (0.07 = 7%)
   slow_growth: 0.07          # below this a pass is labelled "slow"
   min_coverage: 0.5          # est_rev_growth_1y_lookthru_cov below this -> business = unknown
-  min_fund_cov: 0.5          # fundamentals coverage below this -> unknown
+  min_fund_cov: 0.5          # flag low_fund_cov when weight_covered x cov is below this (display only, never excludes)
   fresh_death_cross_days: 10 # a death cross (50<200) within this many sessions vetoes
-  on_gate_fail: cash         # cash | keep — a TARGET ticker that fails the gate: its sleeve becomes cash, or stays
-  on_unknown: keep           # keep | cash — gate cannot be evaluated
+  on_gate_fail: cash         # cash | keep — a HELD target ticker that fails the gate: its sleeve becomes cash, or stays;
+                             #   a failing fund that is not held is never entered, whichever you pick
+  on_unknown: keep           # keep | cash — gate cannot be evaluated (same: keep only keeps a held sleeve)
   max_pack_age_days: 14      # warn when the latest pack is older
   max_holdings_age_days: 7   # warn when holdings.yaml as_of is older than this vs the price date
+  max_price_age_bdays: 3     # warn when the last close is more than this many business days before today (New York)
+  dust_usd: 5                # a position worth less than this (USD) counts as not held: wait_for / exit_if apply
 
 targets:                     # weights in percent; the remainder to 100 is CASH
 - ticker: IBB
