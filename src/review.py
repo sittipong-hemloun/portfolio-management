@@ -12,14 +12,18 @@ into target.yaml. The result of the rules is not advice; opinions stay in REPORT
 from __future__ import annotations
 
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
+import pandas as pd
 import yaml
 
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "config"))
 
+import analytics as ta  # noqa: E402
 import watch  # noqa: E402
 
 TARGET_PATH = _ROOT / "config" / "target.yaml"
@@ -164,3 +168,184 @@ def load_target(path: Path | str | None = None) -> Target:
         rules=_rules(doc.get("rules")),
         rows=rows,
     )
+
+
+# ------------------------------------------------------------------------- gate
+def _num(frame: pd.DataFrame | None, key: str, col: str) -> float:
+    """Cell as float; absent frame / row / column, or a non-number, is NaN."""
+    if frame is None or col not in frame.columns or key not in frame.index:
+        return float("nan")
+    v = frame.loc[key, col]
+    if isinstance(v, pd.Series):
+        v = v.iloc[0]
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def _val(x: float) -> float | None:
+    return None if np.isnan(x) else x
+
+
+def business_gate(
+    ticker: str,
+    fundamentals: pd.DataFrame | None,
+    facts: pd.DataFrame | None,
+    rules: Rules,
+) -> dict:
+    """Business-demand gate from consensus look-through revenue growth (spec section 7).
+
+    Own row first; when its coverage is short and the fund is a leveraged one whose
+    `letf_underlying` is in the pack, the underlying's row is used (`via`).
+    """
+    g, c = "est_rev_growth_1y_lookthru", "est_rev_growth_1y_lookthru_cov"
+    row, via = ticker, None
+    own_cov = _num(fundamentals, ticker, c)
+    if np.isnan(own_cov) or own_cov < rules.min_coverage:
+        und = None
+        if facts is not None and "letf_underlying" in facts.columns and ticker in facts.index:
+            und = facts.loc[ticker, "letf_underlying"]
+        if isinstance(und, str) and und and fundamentals is not None and und in fundamentals.index:
+            row, via = und, und
+    metric = _num(fundamentals, row, g)
+    cov = _num(fundamentals, row, c)
+    fund_cov = _num(fundamentals, row, "weight_covered") * cov
+    if np.isnan(metric) or np.isnan(cov) or cov < rules.min_coverage:
+        status = "unknown"
+    elif metric >= rules.min_growth:
+        status = "pass"
+    else:
+        status = "fail"
+    flip = None
+    if status == "fail":
+        flip = f"consensus > {rules.min_growth:.0%} (now {metric:+.1%})"
+    return {
+        "metric": _val(metric),
+        "cov": _val(cov),
+        "via": via,
+        "fund_cov": _val(fund_cov),
+        "low_fund_cov": bool(not np.isnan(fund_cov) and fund_cov < rules.min_fund_cov),
+        "breadth": _val(_num(fundamentals, row, "est_eps_up90_1y_share")),
+        "trailing": _val(_num(fundamentals, row, "rev_growth_lookthru")),
+        "profitable": _val(_num(fundamentals, row, "profitable_share_of_covered")),
+        "status": status,
+        "slow": bool(status == "pass" and metric < rules.slow_growth),
+        "flip": flip,
+    }
+
+
+def trend_status(
+    close_vs_sma200: float | None,
+    cross_dir: str | None,
+    cross_days: int | None,
+    rules: Rules,
+) -> tuple[str, list[str]]:
+    """Trend veto: below SMA200, or a death cross within `fresh_death_cross_days`."""
+    if close_vs_sma200 is None or np.isnan(close_vs_sma200):
+        return "unknown", []
+    fail = []
+    if close_vs_sma200 < 0:
+        fail.append("below_sma200")
+    if (
+        cross_dir == "down"
+        and cross_days is not None
+        and cross_days <= rules.fresh_death_cross_days
+    ):
+        fail.append("fresh_death_cross")
+    return ("fail" if fail else "pass"), fail
+
+
+def trend_gate(close: pd.Series, rules: Rules, sma_window: int = 200, fast: int = 50) -> dict:
+    """Trend gate from daily closes (trailing NaN bars dropped first)."""
+    px = close.dropna()
+    out: dict = {
+        "last_close": None,
+        "bar_date": None,
+        "sma200": None,
+        "close_vs_sma200": None,
+        "cross_dir": None,
+        "cross_days": None,
+        "status": "unknown",
+        "fail": [],
+        "flip": None,
+    }
+    if px.empty:
+        return out
+    last = float(px.iloc[-1])
+    out["last_close"] = last
+    out["bar_date"] = str(px.index[-1].date())
+    ma = ta.sma(px, sma_window).iloc[-1]
+    if np.isnan(ma):
+        return out
+    out["sma200"] = float(ma)
+    out["close_vs_sma200"] = last / float(ma) - 1
+    cross = ta.last_ma_cross(px, fast, sma_window)
+    out["cross_dir"] = cross["direction"]
+    out["cross_days"] = cross["days_since"]
+    out["status"], out["fail"] = trend_status(
+        out["close_vs_sma200"], out["cross_dir"], out["cross_days"], rules
+    )
+    if "below_sma200" in out["fail"]:
+        out["flip"] = f"close > {ma:.2f} (SMA200, {float(ma) / last - 1:+.1%})"
+    return out
+
+
+_TREND_REASON = {
+    "below_sma200": "gate_fail_trend",
+    "fresh_death_cross": "gate_fail_death_cross",
+}
+
+
+def gate_verdict(business: dict, trend: dict) -> tuple[str, list[str]]:
+    """Any fail -> fail (even if the other leg is unknown); else any unknown -> unknown."""
+    reasons = []
+    if business["status"] == "fail":
+        reasons.append("gate_fail_business")
+    reasons += [_TREND_REASON[f] for f in trend["fail"]]
+    if reasons:
+        return "fail", reasons
+    if "unknown" in (business["status"], trend["status"]):
+        return "unknown", []
+    return "pass", []
+
+
+def gate(
+    ticker: str,
+    close: pd.Series | None,
+    fundamentals: pd.DataFrame | None,
+    facts: pd.DataFrame | None,
+    rules: Rules,
+) -> dict:
+    business = business_gate(ticker, fundamentals, facts, rules)
+    trend = trend_gate(close if close is not None else pd.Series(dtype=float), rules)
+    verdict, reasons = gate_verdict(business, trend)
+    return {"business": business, "trend": trend, "verdict": verdict, "reasons": reasons}
+
+
+def gate_table(gates: Mapping[str, dict], tickers: list[str]) -> pd.DataFrame:
+    """Section 1 rows, index = tickers."""
+    rows = []
+    for t in tickers:
+        g = gates[t]
+        b, tr = g["business"], g["trend"]
+        flips = [x for x in (b["flip"], tr["flip"]) if x]
+        rows.append(
+            {
+                "verdict": g["verdict"],
+                "metric": b["metric"],
+                "via": b["via"],
+                "cov": b["cov"],
+                "fund_cov": b["fund_cov"],
+                "low_fund_cov": b["low_fund_cov"],
+                "breadth": b["breadth"],
+                "trailing": b["trailing"],
+                "profitable": b["profitable"],
+                "slow": b["slow"],
+                "close_vs_sma200": tr["close_vs_sma200"],
+                "cross_dir": tr["cross_dir"],
+                "cross_days": tr["cross_days"],
+                "flip": "; ".join(flips) or None,
+            }
+        )
+    return pd.DataFrame(rows, index=pd.Index(tickers, name="ticker"))
