@@ -80,7 +80,12 @@ def cash_usd(doc: Mapping) -> float | None:
 
 
 def positions_frame(doc: Mapping) -> pd.DataFrame:
-    """Broker positions as a ticker-indexed frame, in the file's order."""
+    """Broker positions as a ticker-indexed frame, in the file's order.
+
+    An all-cash account (no holdings) gives an empty frame with the same columns.
+    """
+    if not doc.get("holdings"):
+        return pd.DataFrame(columns=POSITION_COLS, index=pd.Index([], name="ticker"))
     df = pd.DataFrame(doc["holdings"]).set_index("ticker")
     return df.reindex(columns=POSITION_COLS)
 

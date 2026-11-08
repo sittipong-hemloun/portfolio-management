@@ -67,6 +67,15 @@ def test_allow_empty_accepts_all_cash_account(tmp_path):
     assert doc["holdings"] == [] and h.cash_usd(doc) == 2500.0
 
 
+def test_positions_frame_of_all_cash_account_is_empty(tmp_path):
+    p = tmp_path / "h.yaml"
+    p.write_text("cash_usd: 2500\nholdings: []\n")
+    frame = h.positions_frame(h.load_holdings(p, allow_empty=True))
+    assert frame.empty
+    assert frame.index.name == "ticker"
+    assert list(frame.columns) == h.POSITION_COLS
+
+
 def test_tickers_are_uppercased(tmp_path):
     p = tmp_path / "h.yaml"
     p.write_text("holdings:\n- {ticker: ais, shares: 1, cost_usd: 1}\n")
