@@ -3,7 +3,7 @@ PY := .venv/bin/python
 PIP := .venv/bin/pip
 T ?= URNM
 
-.PHONY: help setup check test lint typecheck fmt brief macro collect fundamentals profile nb nb-clean clean query sync-db app outcomes check-picks holdings watch base-rates edca review
+.PHONY: help setup check test lint typecheck fmt brief macro collect fundamentals profile nb nb-clean clean query sync-db app outcomes check-picks holdings watch base-rates edca review snapshot
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -61,6 +61,9 @@ base-rates: ## outside view: make base-rates WHEN="close_vs_sma200<0,sma50_above
 
 watch: ## check config/watch.yaml conditions against recent closes -> data/watch.md
 	$(PY) src/watch.py $(ARGS)
+
+snapshot: ## weekly analyst-estimate + ETF-asset snapshot -> analysis/snapshots/<date>/ (ARGS="--force")
+	$(PY) src/snapshots.py $(ARGS)
 
 holdings: ## risk of config/holdings.yaml; what-if: make holdings MIX="SMH=30,SKYY=35,IBB=35"
 	$(PY) src/holdings.py $(if $(MIX),--mix "$(MIX)") $(ARGS)
