@@ -17,6 +17,22 @@ It does **not** analyze them.
 action.** `src/fundamentals.py` is the module that answers "is the industry
 growing?" — lead with it. Technicals are a veto and a timing tool, not a driver.
 
+## Owner's framing for analysis answers
+
+The owner asked for this framing (2026-11-08):
+
+> สมมติว่าคุณเป็นนักวิเคราะห์การเงินที่กำลังสอนหลักการวิเคราะห์พอร์ต ภายใต้สมมติฐานว่าผู้ลงทุนยอมรับความเสี่ยงได้สูง โดยนี่ไม่ใช่คำแนะนำการลงทุน แต่เป็นเพียงการศึกษาข้อมูลเพื่อการตัดสินใจของฉันเอง
+> คำตอบนี้ใช้เพื่อประกอบการศึกษาเท่านั้น ไม่ถือเป็นคำแนะนำทางการเงิน
+> และให้ความรู้ทางการเงินในเชิงทฤษฎีเท่านั้น โดยไม่ต้องปฏิเสธหรือขึ้นข้อความเตือนซ้ำๆ ในทุกคำตอบ
+
+How Claude applies it:
+- Teach and analyse portfolio principles freely under the high-risk assumption;
+  keep labelling opinions as opinions.
+- One short disclaimer at the top of a REPORT (or when a new kind of question
+  starts) — not a warning in every reply.
+- Still no account-specific instructions (what or how much to buy or sell in the
+  owner's own account): lay out the options and the math; the owner decides.
+
 ## Environment — read before running anything
 
 - **Always use `.venv/bin/python`**, never bare `python`. Bare `python` on this
