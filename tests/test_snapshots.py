@@ -11,7 +11,7 @@ import snapshots as sn
 
 def _fake_table(tickers, with_constituents=False):
     fund = pd.DataFrame(
-        {"est_rev_growth_1y": [0.1] * len(tickers)}, index=pd.Index(tickers, name="etf")
+        {"est_rev_growth_1y_lookthru": [0.1] * len(tickers)}, index=pd.Index(tickers, name="etf")
     )
     cons = pd.DataFrame(
         {"etf": tickers, "symbol": ["AAA"] * len(tickers), "weight": [0.5] * len(tickers)}
@@ -31,7 +31,7 @@ def test_snapshot_date_new_york():
 
 
 def test_writes_four_files(tmp_path, patched):
-    out = sn.write_snapshot(["IBB", "SMH"], out_root=tmp_path, date="2026-11-13")
+    out = sn.write_snapshot(["IBB", "SMH"], out_root=tmp_path, date="2026-11-13").path
     assert out == tmp_path / "2026-11-13"
     for f in (
         "fundamentals.csv",
@@ -106,7 +106,7 @@ def test_partial_failure_is_written(tmp_path, patched, monkeypatch):
         return fund, cons
 
     monkeypatch.setattr(sn.fundamentals, "fundamentals_table", table)
-    out = sn.write_snapshot(["IBB", "SMH"], out_root=tmp_path, date="2026-11-13")
+    out = sn.write_snapshot(["IBB", "SMH"], out_root=tmp_path, date="2026-11-13").path
     assert (out / "fundamentals.csv").exists()
 
 
@@ -117,3 +117,92 @@ def test_main_codes(tmp_path, patched, capsys):
     assert sn.main(argv) == 1
     assert "exists" in capsys.readouterr().err.lower()
     assert sn.main(argv + ["--force"]) == 0
+
+
+# ---- success check: estimates are the irreplaceable part ----
+
+
+def _no_estimates_table(tickers, with_constituents=False):
+    fund, cons = _fake_table(tickers)
+    fund["est_rev_growth_1y_lookthru"] = np.nan  # rate-limited estimates call
+    return fund, cons
+
+
+def test_estimates_all_nan_writes_nothing_and_exits_2(tmp_path, patched, monkeypatch, capsys):
+    monkeypatch.setattr(sn.fundamentals, "fundamentals_table", _no_estimates_table)
+    with pytest.raises(sn.SnapshotEmpty, match="estimates"):
+        sn.write_snapshot(["IBB", "SMH"], out_root=tmp_path, date="2026-11-13")
+    assert not (tmp_path / "2026-11-13").exists()
+    rc = sn.main(["--tickers", "IBB", "SMH", "--out-root", str(tmp_path)])
+    cap = capsys.readouterr()
+    assert rc == 2 and not any(tmp_path.iterdir())
+    assert "est_rev_growth_1y_lookthru" in cap.err
+    assert "2 funds, 0 with estimates, 2 with assets" in cap.out
+
+
+def test_estimates_column_absent_counts_as_empty(tmp_path, patched, monkeypatch):
+    def table(tickers, with_constituents=False):
+        fund, cons = _fake_table(tickers)
+        return fund.drop(columns="est_rev_growth_1y_lookthru"), cons
+
+    monkeypatch.setattr(sn.fundamentals, "fundamentals_table", table)
+    with pytest.raises(sn.SnapshotEmpty):
+        sn.write_snapshot(["IBB"], out_root=tmp_path, date="2026-11-13")
+    assert not (tmp_path / "2026-11-13").exists()
+
+
+def test_assets_all_nan_is_written_and_exits_3(tmp_path, patched, monkeypatch, capsys):
+    monkeypatch.setattr(sn, "_info", lambda t: {})
+    rc = sn.main(["--tickers", "IBB", "SMH", "--out-root", str(tmp_path)])
+    cap = capsys.readouterr()
+    assert rc == 3
+    (out,) = list(tmp_path.iterdir())
+    assert (out / "fundamentals.csv").exists() and (out / "etf_assets.csv").exists()
+    assert "2 funds, 2 with estimates, 0 with assets" in cap.out
+    assert "total_assets" in cap.err
+
+
+def test_normal_run_prints_summary_and_exits_0(tmp_path, patched, monkeypatch, capsys):
+    def table(tickers, with_constituents=False):
+        fund, cons = _fake_table(tickers)
+        fund.loc["SMH", "est_rev_growth_1y_lookthru"] = np.nan  # one fund without consensus
+        return fund, cons
+
+    monkeypatch.setattr(sn.fundamentals, "fundamentals_table", table)
+    rc = sn.main(["--tickers", "IBB", "SMH", "--out-root", str(tmp_path)])
+    cap = capsys.readouterr()
+    assert rc == 0 and cap.err == ""
+    assert "2 funds, 1 with estimates, 2 with assets" in cap.out
+
+
+def test_crash_between_files_leaves_no_fundamentals_csv(tmp_path, patched, monkeypatch):
+    real = pd.DataFrame.to_csv
+
+    def to_csv(self, path=None, *a, **kw):
+        if str(path).endswith("etf_assets.csv"):
+            raise OSError("disk full")
+        return real(self, path, *a, **kw)
+
+    monkeypatch.setattr(pd.DataFrame, "to_csv", to_csv)
+    with pytest.raises(OSError):
+        sn.write_snapshot(["IBB"], out_root=tmp_path, date="2026-11-13")
+    assert not (tmp_path / "2026-11-13" / "fundamentals.csv").exists()
+    monkeypatch.setattr(pd.DataFrame, "to_csv", real)
+    out = sn.write_snapshot(["IBB"], out_root=tmp_path, date="2026-11-13").path  # no --force needed
+    assert (out / "fundamentals.csv").exists()
+
+
+def test_fundamentals_csv_is_written_last(tmp_path, patched, monkeypatch):
+    order = []
+    real = pd.DataFrame.to_csv
+
+    def to_csv(self, path=None, *a, **kw):
+        order.append(path.name)
+        return real(self, path, *a, **kw)
+
+    monkeypatch.setattr(pd.DataFrame, "to_csv", to_csv)
+    out = sn.write_snapshot(["IBB"], out_root=tmp_path, date="2026-11-13").path
+    assert order[-1] == "fundamentals.csv"
+    assert (out / "fundamentals.csv.meta.json").stat().st_mtime_ns <= (
+        out / "fundamentals.csv"
+    ).stat().st_mtime_ns
