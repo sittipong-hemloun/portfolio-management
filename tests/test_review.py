@@ -1612,17 +1612,53 @@ def test_metric_lo_none_when_constituent_columns_missing():
         assert b["metric_lo"] is None and b["lookthru_quality"] == "unreliable"
 
 
-def test_main_skips_unreadable_older_pack_and_uses_oldest_good_one(cli_env):
+def _failing_loader(monkeypatch, bad: dict):
+    """runs.load_run raises bad[date] for those dates, else the real loader."""
+    import runs
+
+    real = runs.load_run
+
+    def load(d, runs_dir=None):
+        if d in bad:
+            raise bad[d]
+        return real(d, runs_dir)
+
+    monkeypatch.setattr(runs, "load_run", load)
+
+
+def test_main_skips_unreadable_middle_pack_and_uses_oldest_fundamentals(cli_env, monkeypatch):
     tmp_path, root = cli_env
     _pack(root, "2026-11-01")
-    _pack(root, "2026-11-05")
-    (root / "2026-11-05" / "fundamentals.csv").write_bytes(b'\x00\xff not,a\ncsv "\n"')
-    (root / "2026-11-05" / "constituents.csv").write_text("")  # empty: EmptyDataError
+    _pack(root, "2026-11-05")  # would be usable if it loaded
     _bad_pack(root, "2026-11-09")
+    _failing_loader(monkeypatch, {"2026-11-05": pd.errors.ParserError("bad csv")})
     t, h = _cli_files(tmp_path, held_ticker="HELD")
     rc, md = _run(tmp_path, t, h)
     text = md.read_text()
     assert rc == 0
-    assert (
-        "latest pack 2026-11-09 has no usable fundamentals; business facts from 2026-11-01" in text
-    )
+    assert "skipped unreadable pack 2026-11-05 (ParserError)" in text
+    assert "business facts from 2026-11-01" in text and "business facts from 2026-11-05" not in text
+
+
+def test_main_unreadable_latest_pack_uses_next_pack_for_facts_and_warns(cli_env, monkeypatch):
+    tmp_path, root = cli_env
+    _pack(root, "2026-11-01")
+    _pack(root, "2026-11-08")
+    _failing_loader(monkeypatch, {"2026-11-08": KeyError("ticker")})
+    t, h = _cli_files(tmp_path, held_ticker="HELD")
+    rc, md = _run(tmp_path, t, h)
+    text = md.read_text()
+    assert rc == 0
+    assert "- evidence pack: 2026-11-01" in text
+    assert "skipped unreadable pack 2026-11-08 (KeyError)" in text
+    assert _table(_section(text, 1))["HELD"]["verdict"] == "pass"
+
+
+def test_main_every_pack_unreadable_behaves_as_no_pack(cli_env, monkeypatch):
+    tmp_path, root = cli_env
+    _pack(root, "2026-11-08")
+    _failing_loader(monkeypatch, {"2026-11-08": ValueError("x")})
+    t, h = _cli_files(tmp_path)
+    rc, md = _run(tmp_path, t, h)
+    text = md.read_text()
+    assert rc == 0 and "- evidence pack: ไม่มี" in text and "skipped unreadable pack" in text

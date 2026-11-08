@@ -41,6 +41,7 @@ def _now() -> datetime:
     return datetime.now(NY_TZ)
 
 
+_PACK_LOAD_ERRORS = (FileNotFoundError, ValueError, KeyError, OSError, pd.errors.ParserError)
 LOW_COVERAGE_POLICIES = ("warn", "unknown")
 _TOP_KEYS = {"as_of", "note", "rules", "targets"}
 _ROW_KEYS = {"ticker", "weight", "freeze", "wait_for", "exit_if", "on_gate_fail", "on_unknown"}
@@ -878,6 +879,7 @@ def staleness_warnings(
     dust: Mapping[str, float] | None = None,
     low_coverage: list[str] | None = None,
     fundamentals_from: tuple[str, str] | None = None,
+    skipped_packs: list[str] | None = None,
 ) -> list[str]:
     """Plain-text warnings, holdings age first.
 
@@ -933,6 +935,8 @@ def staleness_warnings(
                 f"evidence pack {pack_date} ไม่มี fundamentals: gate ธุรกิจทุกตัวเป็น unknown "
                 "(รัน make brief แบบมี fundamentals)"
             )
+    if skipped_packs:
+        out.append("; ".join(skipped_packs))
     if fundamentals_from is not None:
         latest, used = fundamentals_from
         out.append(f"latest pack {latest} has no usable fundamentals; business facts from {used}")
@@ -1160,20 +1164,24 @@ def main(argv: list[str] | None = None) -> int:
     cash = holdings.cash_usd(doc)
     targeted = [r.ticker for r in target.rows]
 
-    pack_dates = runs.list_runs()
-    pack_date = pack_dates[-1] if pack_dates else None
-    run = runs.load_run(pack_date) if pack_date else None
-    facts = run.facts if run is not None else None
-    # business facts: newest pack whose fundamentals are usable (a failed latest pack is skipped)
-    fund_run = run
-    for d in reversed(pack_dates):
+    # packs newest-first through one guarded loader: an unreadable pack is recorded and skipped
+    skipped_packs: list[str] = []
+    run = fund_run = None
+    for d in reversed(runs.list_runs()):
         try:
-            cand = run if run is not None and d == pack_date else runs.load_run(d)
-        except (FileNotFoundError, ValueError, OSError, pd.errors.ParserError):
-            continue  # unreadable pack: skip it, try the next older one
+            cand = runs.load_run(d)
+        except _PACK_LOAD_ERRORS as exc:
+            skipped_packs.append(f"skipped unreadable pack {d} ({type(exc).__name__})")
+            continue
+        if run is None:
+            run = cand  # facts / correlation come from the newest loadable pack
         if fundamentals_usable(cand.fundamentals):
-            fund_run = cand
+            fund_run = cand  # business facts: newest pack whose fundamentals are usable
             break
+    pack_date = run.date if run is not None else None
+    facts = run.facts if run is not None else None
+    if fund_run is None:
+        fund_run = run
     fundamentals = fund_run.fundamentals if fund_run is not None else None
     constituents = fund_run.constituents if fund_run is not None else None
     fundamentals_from = None
@@ -1276,6 +1284,7 @@ def main(argv: list[str] | None = None) -> int:
         dust=dust,
         low_coverage=low_coverage,
         fundamentals_from=fundamentals_from,
+        skipped_packs=skipped_packs,
     )
 
     md = review_md(
