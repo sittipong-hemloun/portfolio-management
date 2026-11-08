@@ -31,6 +31,7 @@ import watch  # noqa: E402
 
 TARGET_PATH = _ROOT / "config" / "target.yaml"
 GATE_POLICIES = ("cash", "keep")
+CLUSTER_POLICIES = ("wait", "warn")
 NY_TZ = ZoneInfo("America/New_York")
 US_CLOSE = time(16, 0)  # regular-session close, New York time (market hours, not a rule)
 _EPS = 1e-9  # float tolerance for weight comparisons
@@ -63,6 +64,10 @@ class Rules:
     max_holdings_age_days: int = 7
     max_price_age_bdays: int = 3
     dust_usd: float = 5.0
+    cluster_rho: float = 0.80
+    max_cluster_pct: float = 50.0
+    min_bets: float = 2.0
+    on_cluster_cap: str = "wait"
 
 
 @dataclass(frozen=True)
@@ -116,6 +121,16 @@ def _rules(raw: object) -> Rules:
     for name in ("on_gate_fail", "on_unknown"):
         if getattr(r, name) not in GATE_POLICIES:
             raise ValueError(f"{name} must be one of {GATE_POLICIES}, got {getattr(r, name)!r}")
+    if not 0 <= r.cluster_rho <= 1:
+        raise ValueError(f"cluster_rho must be within [0, 1], got {r.cluster_rho}")
+    if not 0 <= r.max_cluster_pct <= 100:
+        raise ValueError(f"max_cluster_pct must be within [0, 100], got {r.max_cluster_pct}")
+    if r.min_bets < 1:
+        raise ValueError(f"min_bets must be >= 1, got {r.min_bets}")
+    if r.on_cluster_cap not in CLUSTER_POLICIES:
+        raise ValueError(
+            f"on_cluster_cap must be one of {CLUSTER_POLICIES}, got {r.on_cluster_cap!r}"
+        )
     return r
 
 
@@ -627,6 +642,32 @@ def effective_targets(
     return df
 
 
+def _cash_row(cur_sum: float, eff_sum: float, to_sum: float) -> dict:
+    """The CASH row of the action table from the ticker rows' summed current / effective / to
+    weights (percent). Shared by `actions` and `apply_cluster_cap`."""
+    cash_cur = _clip0(100.0 - cur_sum)
+    cash_eff = _clip0(100.0 - eff_sum)
+    cash_to = _clip0(100.0 - to_sum)
+    short = cash_eff < -_EPS
+    return {
+        "ticker": "CASH",
+        "held": False,
+        "shares": np.nan,
+        "value_usd": np.nan,
+        "current_pct": cash_cur,
+        "target_pct": np.nan,
+        "effective_pct": cash_eff,
+        "reasons": ["cash_shortfall"] if short else [],
+        "primary_reason": "cash_shortfall" if short else None,
+        "gap_pp": _clip0(cash_eff - cash_cur),
+        "action": None,
+        "from_pct": cash_cur,
+        "to_pct": cash_to,
+        "trade_usd": 0.0,
+        "trade_shares": 0.0,
+    }
+
+
 def actions(
     eff: pd.DataFrame, prices: Mapping[str, float], total_usd: float, band_pp: float
 ) -> pd.DataFrame:
@@ -694,28 +735,12 @@ def actions(
                 "trade_shares": shares,
             }
         )
-    cash_cur = _clip0(100.0 - float(eff["current_pct"].sum()))
-    cash_eff = _clip0(100.0 - float(eff["effective_pct"].sum()))
-    cash_to = _clip0(100.0 - sum(rec["to_pct"] for rec in recs))
-    short = cash_eff < -_EPS
     recs.append(
-        {
-            "ticker": "CASH",
-            "held": False,
-            "shares": np.nan,
-            "value_usd": np.nan,
-            "current_pct": cash_cur,
-            "target_pct": np.nan,
-            "effective_pct": cash_eff,
-            "reasons": ["cash_shortfall"] if short else [],
-            "primary_reason": "cash_shortfall" if short else None,
-            "gap_pp": _clip0(cash_eff - cash_cur),
-            "action": None,
-            "from_pct": cash_cur,
-            "to_pct": cash_to,
-            "trade_usd": 0.0,
-            "trade_shares": 0.0,
-        }
+        _cash_row(
+            float(eff["current_pct"].sum()),
+            float(eff["effective_pct"].sum()),
+            sum(rec["to_pct"] for rec in recs),
+        )
     )
     return pd.DataFrame(recs).set_index("ticker")
 
@@ -723,6 +748,115 @@ def actions(
 def _clip0(x: float) -> float:
     """Float noise around zero (e.g. 100 - 100.00000000000001) as exactly 0.0."""
     return 0.0 if abs(x) < _EPS else x
+
+
+def clusters(tickers: list[str], corr: pd.DataFrame | None, rho: float) -> dict[str, int]:
+    """Connected components of the graph 'correlation >= rho' (no scipy). A ticker missing
+    from `corr`, or `corr` None, is its own cluster. Ids 0..k-1 by first appearance."""
+    uniq = list(dict.fromkeys(str(t) for t in tickers))
+    parent = {t: t for t in uniq}
+
+    def find(t: str) -> str:
+        while parent[t] != t:
+            parent[t] = parent[parent[t]]
+            t = parent[t]
+        return t
+
+    for i, a in enumerate(uniq):
+        for b in uniq[i + 1 :]:
+            c = _pair_corr(corr, a, b)
+            if np.isfinite(c) and c >= rho:
+                parent[find(b)] = find(a)
+    ids: dict[str, int] = {}
+    out: dict[str, int] = {}
+    for t in uniq:
+        out[t] = ids.setdefault(find(t), len(ids))
+    return out
+
+
+def concentration(weights: Mapping[str, float], cluster_of: Mapping[str, int]) -> dict:
+    """Cluster exposure of a mix. `weights` are percent of the account (CASH ignored; a ticker
+    without a cluster id is its own). Returns cluster_pct {id: pct}, members {id: [tickers]},
+    max_cluster_pct and enb = 1 / sum(share of the invested part)^2 (NaN when nothing is
+    invested)."""
+    pct: dict[int, float] = {}
+    members: dict[int, list[str]] = {}
+    nxt = max(cluster_of.values(), default=-1) + 1
+    for t, w in weights.items():
+        if t == holdings.CASH or not w:
+            continue
+        cid = cluster_of.get(t)
+        if cid is None:
+            cid, nxt = nxt, nxt + 1
+        pct[cid] = pct.get(cid, 0.0) + float(w)
+        members.setdefault(cid, []).append(str(t))
+    invested = sum(pct.values())
+    enb = 1.0 / sum((v / invested) ** 2 for v in pct.values()) if invested > 0 else float("nan")
+    return {
+        "cluster_pct": pct,
+        "members": members,
+        "max_cluster_pct": max(pct.values(), default=0.0),
+        "enb": enb,
+    }
+
+
+def apply_cluster_cap(
+    acts: pd.DataFrame,
+    cluster_of: Mapping[str, int],
+    rules: Rules,
+    total_usd: float,
+    prices: Mapping[str, float],
+) -> pd.DataFrame:
+    """Theme cap. With `on_cluster_cap == "wait"`, walk the ADD rows in index order: an ADD
+    whose cluster total would be above `max_cluster_pct` becomes WAIT (effective = to =
+    current, gap 0, no trade, reason `cluster_cap` added and made primary). The total counts
+    the effective_pct of the cluster's HOLD / FROZEN / TRIM rows, the ADDs already accepted
+    earlier in the walk, and the current_pct of ADDs not yet reached, plus this ADD's own
+    effective_pct (so the first ADD that fits stays, the one that tips it over waits). Held positions already over the cap are not trimmed. The CASH row is recomputed.
+    "warn" returns `acts` unchanged. `total_usd` / `prices` are unused: a WAIT trades nothing."""
+    if rules.on_cluster_cap != "wait":
+        return acts
+    out = acts.copy()
+    tick = [t for t in out.index if t != "CASH"]
+    changed = False
+    adds = [t for t in tick if out.loc[t, "action"] == "ADD"]
+    # running per-ticker weight: ADDs not yet reached sit at their current weight
+    running = {
+        str(t): float(out.loc[t, "current_pct" if t in adds else "effective_pct"]) for t in tick
+    }
+    for t in adds:
+        cid = cluster_of.get(str(t))
+        if cid is None:
+            continue
+        total = sum(w for m, w in running.items() if cluster_of.get(m) == cid)
+        cur = float(out.loc[t, "current_pct"])
+        eff = float(out.loc[t, "effective_pct"])
+        if total - cur + eff <= rules.max_cluster_pct + _EPS:
+            running[str(t)] = eff
+            continue
+        out.loc[t, ["effective_pct", "to_pct"]] = cur
+        out.loc[t, "gap_pp"] = 0.0
+        out.loc[t, "action"] = "WAIT"
+        out.loc[t, "trade_usd"] = 0.0
+        out.loc[t, "trade_shares"] = 0.0
+        old = _reason_list(out.loc[t, "reasons"])
+        out.at[t, "reasons"] = ["cluster_cap", *[r for r in old if r != "cluster_cap"]]
+        out.loc[t, "primary_reason"] = "cluster_cap"
+        changed = True
+    if changed and "CASH" in out.index:
+        cash = _cash_row(
+            float(out.loc[tick, "current_pct"].sum()),
+            float(out.loc[tick, "effective_pct"].sum()),
+            float(out.loc[tick, "to_pct"].sum()),
+        )
+        for k, v in cash.items():
+            if k == "ticker":
+                continue
+            if k == "reasons":
+                out.at["CASH", k] = v
+            else:
+                out.loc["CASH", k] = v
+    return out
 
 
 CHALLENGER_COLS = [
@@ -880,6 +1014,7 @@ def staleness_warnings(
     low_coverage: list[str] | None = None,
     fundamentals_from: tuple[str, str] | None = None,
     skipped_packs: list[str] | None = None,
+    concentration_notes: list[str] | None = None,
 ) -> list[str]:
     """Plain-text warnings, holdings age first.
 
@@ -892,7 +1027,8 @@ def staleness_warnings(
     one per dust position (`dust` = ticker -> value_usd); one per `low_coverage` entry
     (pre-formatted by the caller); one per condition error. `fundamentals_from` =
     (latest pack date, pack the business facts came from) when they differ: one warning
-    right after the pack age / no-fundamentals lines.
+    right after the pack age / no-fundamentals lines. `concentration_notes` (pre-formatted
+    by `concentration_notes()`) come last.
     Empty list when nothing is stale.
     """
     out: list[str] = []
@@ -958,6 +1094,43 @@ def staleness_warnings(
     )
     out.extend(low_coverage or [])
     out.extend(f"ประเมินเงื่อนไขไม่ได้: {e}" for e in condition_errors)
+    out.extend(concentration_notes or [])
+    return out
+
+
+def concentration_notes(
+    rules: Rules,
+    rule_conc: Mapping,
+    acts_before: pd.DataFrame,
+    acts_after: pd.DataFrame,
+    cluster_of: Mapping[str, int],
+) -> list[str]:
+    """Warnings from the concentration of the rule-implied mix (`rule_conc` = `concentration`
+    of it): too few bets, a cluster still above the cap (held, not trimmed), and each ADD the
+    cap turned into WAIT (`acts_before` vs `acts_after`)."""
+    out: list[str] = []
+    members: Mapping[int, list[str]] = rule_conc["members"]
+    enb = rule_conc["enb"]
+    if np.isfinite(enb) and enb < rules.min_bets:
+        out.append(
+            f"จำนวน bet อิสระของพอร์ตตามกฎ (ENB) = {enb:.2f} ต่ำกว่า min_bets {rules.min_bets:g}: "
+            "ตัวที่ถืออยู่ขยับไปทางเดียวกัน"
+        )
+    for cid, pct in rule_conc["cluster_pct"].items():
+        if pct > rules.max_cluster_pct + _EPS:
+            out.append(
+                f"ธีมเดียวกัน ({', '.join(members[cid])}) รวม {pct:.1f}% เกินเพดาน "
+                f"{rules.max_cluster_pct:g}% (ถืออยู่แล้ว ไม่ได้สั่งขาย)"
+            )
+    for t in acts_after.index:
+        if t == "CASH":
+            continue
+        if acts_before.loc[t, "action"] == "ADD" and acts_after.loc[t, "action"] == "WAIT":
+            group = [m for m, c in cluster_of.items() if c == cluster_of.get(str(t))]
+            out.append(
+                f"{t}: ADD ถูกเปลี่ยนเป็น WAIT เพราะธีมเดียวกัน ({', '.join(group)}) "
+                f"จะเกินเพดาน {rules.max_cluster_pct:g}%"
+            )
     return out
 
 
@@ -1037,7 +1210,9 @@ _EXPLAIN = {
     ),
     5: (
         "ความเสี่ยงของพอร์ตตอนนี้เทียบพอร์ตตามกฎ (และ --mix) บนผลตอบแทนรายวันชุดเดียวกัน "
-        "ย้อนหลังไม่เกิน 1 ปี; ตัวเลขเป็นสัดส่วน (0.25 = 25%) — replay ไม่ใช่การพยากรณ์"
+        "ย้อนหลังไม่เกิน 1 ปี; ตัวเลขเป็นสัดส่วน (0.25 = 25%) — replay ไม่ใช่การพยากรณ์; "
+        "cluster = กลุ่มกองที่ correlation รายวัน 1 ปี ≥ cluster_rho (ธีมเดียวกัน), "
+        "ENB = จำนวน bet อิสระ = 1 / Σ(สัดส่วนของ cluster)² ของส่วนที่ลงทุน"
     ),
     6: "สิ่งที่รายงานนี้ไม่ได้ดูหรือวัดไม่ได้ อ่านก่อนใช้ตัวเลขด้านบน",
 }
@@ -1057,6 +1232,7 @@ def review_md(
     risk_summary: pd.DataFrame | None,
     risk_per_mix: Mapping[str, pd.DataFrame] | None,
     conds: Mapping[tuple[str, str], dict] | None = None,
+    concentration_per_mix: Mapping[str, Mapping] | None = None,
 ) -> str:
     """The port-review page (spec section 10). Facts and rule results; no choices."""
     from digest import frame_md
@@ -1105,6 +1281,23 @@ def review_md(
     L.append("")
 
     L += ["## 5. Risk: พอร์ตตอนนี้ vs พอร์ตตามกฎ", "", _EXPLAIN[5], ""]
+    if concentration_per_mix:
+        L += ["### การกระจุกตัว", ""]
+        for name, c in concentration_per_mix.items():
+            rows = [
+                {
+                    "cluster": cid,
+                    "members": ", ".join(c["members"][cid]),
+                    "pct": c["cluster_pct"][cid],
+                }
+                for cid in sorted(c["cluster_pct"])
+            ]
+            L += [f"**{name}**", ""]
+            if rows:
+                tbl = pd.DataFrame(rows).set_index("cluster")
+                L += [frame_md(tbl, digits=1), ""]
+            enb = f"{c['enb']:.2f}" if np.isfinite(c["enb"]) else "n/a"
+            L += [f"- max cluster: {c['max_cluster_pct']:.1f}%", f"- ENB: {enb}", ""]
     if risk_summary is None:
         L += ["ไม่ได้คำนวณ risk ในรอบนี้ (risk was not computed).", ""]
     else:
@@ -1223,7 +1416,11 @@ def main(argv: list[str] | None = None) -> int:
     gates = {t: gate(t, closes.get(t), fundamentals, facts, rules, constituents) for t in tickers}
     conds = evaluate_conditions(target, closes, breadth, pack_date)
     eff = effective_targets(cur, target, gates, conds)
-    act = actions(eff, prices, total, rules.band_pp)
+    act0 = actions(eff, prices, total, rules.band_pp)
+    mix_in = {t for m in extra_mixes.values() for t in m if t != holdings.CASH}
+    cl_tickers = list(dict.fromkeys([*held, *targeted, *sorted(mix_in)]))
+    cluster_of = clusters(cl_tickers, corr, rules.cluster_rho)
+    act = apply_cluster_cap(act0, cluster_of, rules, total, prices)
 
     section1 = held + [t for t in targeted if t not in held]
     held_gates = gate_table(gates, section1)
@@ -1248,6 +1445,10 @@ def main(argv: list[str] | None = None) -> int:
     if unpriced:
         print(f"no price history for {unpriced}", file=sys.stderr)
         return 1
+    conc_per_mix = {
+        k: concentration({t: w for t, w in m.items() if t != holdings.CASH}, cluster_of)
+        for k, m in mixes.items()
+    }
     risk_summary = risk_per_mix = None
     if risk_tickers:
         rets = holdings.aligned_returns(closes[risk_tickers], ta.TRADING_DAYS)
@@ -1285,6 +1486,9 @@ def main(argv: list[str] | None = None) -> int:
         low_coverage=low_coverage,
         fundamentals_from=fundamentals_from,
         skipped_packs=skipped_packs,
+        concentration_notes=concentration_notes(
+            rules, conc_per_mix["rule-implied"], act0, act, cluster_of
+        ),
     )
 
     md = review_md(
@@ -1300,6 +1504,7 @@ def main(argv: list[str] | None = None) -> int:
         risk_summary=risk_summary,
         risk_per_mix=risk_per_mix,
         conds=conds,
+        concentration_per_mix=conc_per_mix,
     )
     stem = Path(args.stem or _ROOT / "data" / "review")
     stem.parent.mkdir(parents=True, exist_ok=True)

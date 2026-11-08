@@ -1662,3 +1662,149 @@ def test_main_every_pack_unreadable_behaves_as_no_pack(cli_env, monkeypatch):
     rc, md = _run(tmp_path, t, h)
     text = md.read_text()
     assert rc == 0 and "- evidence pack: ไม่มี" in text and "skipped unreadable pack" in text
+
+
+# ---- concentration: clusters, effective number of bets, theme cap ----
+
+
+def _corr(pairs, names):
+    m = pd.DataFrame(np.eye(len(names)), index=names, columns=names)
+    for (a, b), v in pairs.items():
+        m.loc[a, b] = m.loc[b, a] = v
+    m.index.name = "ticker"
+    return m
+
+
+def test_clusters_chain_is_one_cluster_and_missing_is_isolated():
+    corr = _corr({("A", "B"): 0.85, ("B", "C"): 0.82, ("A", "C"): 0.5}, ["A", "B", "C", "D"])
+    out = rv.clusters(["A", "B", "C", "D", "Z"], corr, 0.8)
+    assert out["A"] == out["B"] == out["C"] == 0
+    assert out["D"] == 1 and out["Z"] == 2
+    assert rv.clusters(["X", "Y"], None, 0.8) == {"X": 0, "Y": 1}
+
+
+def test_concentration_enb():
+    one = rv.concentration({"A": 50, "B": 50}, {"A": 0, "B": 0})
+    two = rv.concentration({"A": 50, "B": 50}, {"A": 0, "B": 1})
+    assert one["enb"] == pytest.approx(1.0) and one["max_cluster_pct"] == 100.0
+    assert two["enb"] == pytest.approx(2.0) and two["members"] == {0: ["A"], 1: ["B"]}
+    cash = rv.concentration({"A": 30, "B": 30, "CASH": 40}, {"A": 0, "B": 1})
+    assert cash["enb"] == pytest.approx(2.0) and cash["cluster_pct"] == {0: 30.0, 1: 30.0}
+    assert np.isnan(rv.concentration({"CASH": 100}, {})["enb"])
+
+
+def _cap_acts():
+    cols = [
+        "held", "shares", "value_usd", "current_pct", "target_pct", "effective_pct",
+        "reasons", "primary_reason", "gap_pp", "action", "from_pct", "to_pct",
+        "trade_usd", "trade_shares",
+    ]  # fmt: skip
+    rows = {
+        "A": [False, 0, 0, 0.0, 35.0, 35.0, ["target"], "target", 35.0, "ADD", 0.0, 35.0, 350.0, 3.5],
+        "B": [False, 0, 0, 0.0, 30.0, 30.0, ["target"], "target", 30.0, "ADD", 0.0, 30.0, 300.0, 3.0],
+        "C": [False, 0, 0, 0.0, 20.0, 20.0, ["target"], "target", 20.0, "ADD", 0.0, 20.0, 200.0, 2.0],
+        "CASH": [False, np.nan, np.nan, 100.0, np.nan, 15.0, [], None, -85.0, None, 100.0, 15.0, 0.0, 0.0],
+    }  # fmt: skip
+    return pd.DataFrame.from_dict(rows, orient="index", columns=cols).rename_axis("ticker")
+
+
+def test_cluster_cap_waits_second_add_and_recomputes_cash():
+    acts = _cap_acts()
+    out = rv.apply_cluster_cap(acts, {"A": 0, "B": 0, "C": 1}, rv.Rules(), 1000.0, {})
+    assert out.loc["A", "action"] == "ADD" and out.loc["C", "action"] == "ADD"
+    b = out.loc["B"]
+    assert b["action"] == "WAIT" and b["effective_pct"] == 0.0 and b["to_pct"] == 0.0
+    assert b["trade_usd"] == 0.0 and b["trade_shares"] == 0.0 and b["gap_pp"] == 0.0
+    assert b["primary_reason"] == "cluster_cap" and b["reasons"][0] == "cluster_cap"
+    assert out.loc["CASH", "effective_pct"] == pytest.approx(45.0)
+    assert out.loc["CASH", "to_pct"] == pytest.approx(45.0)
+    assert acts.loc["B", "action"] == "ADD"  # input untouched
+
+
+def test_cluster_cap_warn_mode_unchanged():
+    acts = _cap_acts()
+    out = rv.apply_cluster_cap(
+        acts, {"A": 0, "B": 0, "C": 1}, rv.Rules(on_cluster_cap="warn"), 1000.0, {}
+    )
+    pd.testing.assert_frame_equal(out, acts)
+
+
+def test_cluster_rules_validated():
+    for bad in (
+        {"cluster_rho": 1.5},
+        {"max_cluster_pct": 120},
+        {"min_bets": 0.5},
+        {"on_cluster_cap": "x"},
+    ):
+        with pytest.raises(ValueError):
+            rv._rules(bad)
+    assert rv._rules({}).on_cluster_cap == "wait"
+
+
+def test_held_cluster_over_cap_is_not_trimmed_and_noted():
+    acts = _cap_acts().iloc[:0]
+    acts = pd.DataFrame(
+        {
+            "held": [True, True],
+            "shares": [6.0, 1.0],
+            "value_usd": [600.0, 100.0],
+            "current_pct": [60.0, 10.0],
+            "target_pct": [60.0, 10.0],
+            "effective_pct": [60.0, 10.0],
+            "reasons": [["target"], ["target"]],
+            "primary_reason": ["target", "target"],
+            "gap_pp": [0.0, 0.0],
+            "action": ["HOLD", "HOLD"],
+            "from_pct": [60.0, 10.0],
+            "to_pct": [60.0, 10.0],
+            "trade_usd": [0.0, 0.0],
+            "trade_shares": [0.0, 0.0],
+        },
+        index=pd.Index(["A", "B"], name="ticker"),
+    )
+    cof = {"A": 0, "B": 0}
+    out = rv.apply_cluster_cap(acts, cof, rv.Rules(), 1000.0, {})
+    assert list(out["action"]) == ["HOLD", "HOLD"]
+    conc = rv.concentration({"A": 60.0, "B": 10.0}, cof)
+    notes = rv.concentration_notes(rv.Rules(), conc, acts, out, cof)
+    assert any("A, B" in n and "70.0%" in n for n in notes)
+    assert any("ENB" in n and "1.00" in n for n in notes)
+    waited = rv.apply_cluster_cap(_cap_acts(), {"A": 0, "B": 0, "C": 1}, rv.Rules(), 1000.0, {})
+    cof2 = {"A": 0, "B": 0, "C": 1}
+    notes2 = rv.concentration_notes(
+        rv.Rules(), rv.concentration({"A": 35, "C": 20}, cof2), _cap_acts(), waited, cof2
+    )
+    assert any(n.startswith("B:") and "A, B" in n and "50%" in n for n in notes2)
+    warns = rv.staleness_warnings(
+        "2026-11-06",
+        "2026-11-06",
+        "2026-11-06",
+        rv.Rules(),
+        [],
+        True,
+        [],
+        concentration_notes=notes2,
+    )
+    assert warns[-len(notes2) :] == notes2
+
+
+def test_review_md_section5_concentration(sample_inputs):
+    cof = {"IBB": 0, "SKYY": 0, "SMH": 1}
+    conc = {
+        "current": rv.concentration({"IBB": 20.0}, cof),
+        "rule-implied": rv.concentration({"IBB": 35.0, "SKYY": 30.0, "SMH": 20.0}, cof),
+    }
+    md = rv.review_md(**sample_inputs, concentration_per_mix=conc)
+    heads = [ln for ln in md.splitlines() if ln.startswith("## ")]
+    assert heads == [
+        "## 1. ตัวที่ถือ: ผ่าน gate ไหม",
+        "## 2. ตัวท้าชิง",
+        "## 3. Drift จากเป้า",
+        "## 4. การปรับตามกฎของคุณ",
+        "## 5. Risk: พอร์ตตอนนี้ vs พอร์ตตามกฎ",
+        "## 6. ข้อจำกัด",
+    ]
+    sec = "\n".join(_section(md, 5))
+    assert sec.index("### การกระจุกตัว") < sec.index("ไม่ได้คำนวณ risk")
+    assert "IBB, SKYY" in sec and "- ENB: 1.56" in sec and "- max cluster: 65.0%" in sec
+    print(sec)
