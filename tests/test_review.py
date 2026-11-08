@@ -199,3 +199,232 @@ def test_business_gate_is_strict_at_min_growth():
         }
     )
     assert rv.business_gate("Z", f, None, R)["status"] == "fail"
+
+
+# ---- Task 4: current weights, conditions, effective targets, actions -------------------
+
+
+def _cur(rows):  # ticker -> (shares, price)
+    pos = pd.DataFrame(
+        {"shares": [s for s, _ in rows.values()], "cost_usd": 1.0},
+        index=pd.Index(list(rows), name="ticker"),
+    )
+    return pos, {t: p for t, (_, p) in rows.items()}
+
+
+def test_current_weights_include_cash_and_reject_missing_price():
+    pos, px = _cur({"A": (10, 10.0)})
+    cur, total = rv.current_weights(pos, px, 100.0)
+    assert total == 200.0 and cur.loc["A", "current_pct"] == pytest.approx(50.0)
+    with pytest.raises(ValueError, match="B"):
+        rv.current_weights(*_cur({"A": (1, 1.0), "B": (1, np.nan)}), None)
+
+
+def test_current_weights_all_cash():
+    empty = pd.DataFrame(columns=["shares", "cost_usd"]).rename_axis("ticker")
+    cur, total = rv.current_weights(empty, {}, 500.0)
+    assert total == 500.0 and cur.empty
+
+
+def _gate(verdict, reasons=()):
+    return {"business": {}, "trend": {}, "verdict": verdict, "reasons": list(reasons)}
+
+
+def _c(met):
+    return {"met": met, "distance": 0.01, "level": 1.0, "error": None, "when": "close_below"}
+
+
+def _held_cur(pct):
+    if pct is None:
+        return pd.DataFrame({"shares": [], "current_pct": []}, dtype=float).rename_axis("ticker")
+    return pd.DataFrame(
+        {"shares": [1.0], "current_pct": [pct]}, index=pd.Index(["X"], name="ticker")
+    )
+
+
+def _row(**kw):
+    kw.setdefault("weight", 35.0)
+    kw.setdefault("freeze", False)
+    return rv.TargetRow(ticker="X", **kw)
+
+
+_WAIT = {"ticker": "X", "when": "close_below", "level": 1.0, "note": "wait_for"}
+_STOP = {"ticker": "X", "when": "close_below", "level": 1.0, "note": "exit_if"}
+_FAIL_B = _gate("fail", ["gate_fail_business"])
+_FAIL_T = _gate("fail", ["gate_fail_trend"])
+
+_CASES = [
+    # id, held pct, row (None = not in target), gate, conds, expect (eff, primary, action)
+    ("frozen", 6, _row(weight=None, freeze=True), _FAIL_B, {}, (6, "frozen", "FROZEN")),
+    ("not_in_target", 88, None, _FAIL_T, {}, (0, "not_in_target", "SELL")),
+    (
+        "stop_hit",
+        35,
+        _row(exit_if=_STOP),
+        _gate("pass"),
+        {("X", "exit_if"): _c(True)},
+        (0, "stop_hit", "SELL"),
+    ),
+    ("gate_fail_cash", 35, _row(), _FAIL_B, {}, (0, "gate_fail_business", "SELL")),
+    (
+        "gate_fail_keep",
+        35,
+        _row(on_gate_fail="keep"),
+        _FAIL_B,
+        {},
+        (35, "gate_fail_business", "HOLD"),
+    ),
+    ("unknown_keep", 29, _row(), _gate("unknown"), {}, (35, "gate_unknown", "ADD")),
+    (
+        "stop_zone",
+        None,
+        _row(exit_if=_STOP),
+        _gate("pass"),
+        {("X", "exit_if"): _c(True)},
+        (0, "in_stop_zone", "WAIT"),
+    ),
+    (
+        "waiting",
+        None,
+        _row(wait_for=_WAIT),
+        _gate("pass"),
+        {("X", "wait_for"): _c(False)},
+        (0, "waiting", "WAIT"),
+    ),
+    (
+        "wait_ignored_once_held",
+        35,
+        _row(wait_for=_WAIT),
+        _gate("pass"),
+        {("X", "wait_for"): _c(False)},
+        (35, None, "HOLD"),
+    ),
+    ("not_held_gate_fail", None, _row(), _FAIL_T, {}, (0, "gate_fail_trend", "WAIT")),
+    (
+        "entry",
+        None,
+        _row(wait_for=_WAIT),
+        _gate("pass"),
+        {("X", "wait_for"): _c(True)},
+        (35, None, "ADD"),
+    ),
+    ("band_edge", 30, _row(), _gate("pass"), {}, (35, None, "HOLD")),
+    ("over_band", 29.99, _row(), _gate("pass"), {}, (35, None, "ADD")),
+    ("trim", 45, _row(), _gate("pass"), {}, (35, None, "TRIM")),
+    (
+        "condition_error",
+        35,
+        _row(exit_if=_STOP),
+        _gate("pass"),
+        {("X", "exit_if"): _c(None)},
+        (35, None, "HOLD"),
+    ),
+    ("target_not_in_pack", None, _row(), _gate("unknown"), {}, (0, "gate_unknown", "WAIT")),
+]
+
+
+@pytest.mark.parametrize(
+    "pct,row,gate,conds,expect",
+    [c[1:] for c in _CASES],
+    ids=[c[0] for c in _CASES],
+)
+def test_effective_target_and_action_table(pct, row, gate, conds, expect):
+    target = rv.Target(None, rv.Rules(), [row] if row else [])
+    gates = {"X": gate}
+    eff = rv.effective_targets(_held_cur(pct), target, gates, conds)
+    total = 1000.0
+    out = rv.actions(eff, {"X": 10.0}, total, target.rules.band_pp)
+    e, primary, act = expect
+    r = out.loc["X"]
+    assert r["effective_pct"] == pytest.approx(e)
+    assert r["primary_reason"] == primary
+    assert r["action"] == act
+    if act in ("HOLD", "WAIT", "FROZEN"):
+        assert r["trade_usd"] == 0.0
+    if act == "ADD" and pct is None:
+        assert r["trade_usd"] == pytest.approx(0.35 * total)
+    if act == "TRIM":
+        assert r["trade_usd"] < 0
+    if act == "SELL":
+        assert r["trade_usd"] == pytest.approx(-(pct or 0) * total / 100)
+    if gate["verdict"] == "fail":
+        assert set(gate["reasons"]) <= set(r["reasons"])
+    if row is None:
+        assert "not_in_target" in r["reasons"]
+    if conds.get(("X", "exit_if"), {}).get("met", True) is None:
+        assert "condition_error" in r["reasons"]
+
+
+def test_reasons_collect_every_applicable_reason():
+    eff = rv.effective_targets(_held_cur(88), rv.Target(None, rv.Rules(), []), {"X": _FAIL_T}, {})
+    assert eff.loc["X", "reasons"] == ["not_in_target", "gate_fail_trend"]
+
+
+def test_missing_gate_counts_as_unknown_and_wait_for_error_flags():
+    row = _row(wait_for=_WAIT)
+    target = rv.Target(None, rv.Rules(), [row])
+    eff = rv.effective_targets(_held_cur(None), target, {}, {("X", "wait_for"): _c(None)})
+    assert eff.loc["X", "primary_reason"] == "waiting"
+    assert {"waiting", "gate_unknown", "condition_error"} <= set(eff.loc["X", "reasons"])
+    assert eff.loc["X", "effective_pct"] == 0
+
+
+def test_frozen_not_held_is_zero_and_frozen():
+    target = rv.Target(None, rv.Rules(), [_row(weight=None, freeze=True)])
+    eff = rv.effective_targets(_held_cur(None), target, {"X": _gate("pass")}, {})
+    out = rv.actions(eff, {}, 1000.0, 5.0)
+    assert out.loc["X", "effective_pct"] == 0 and out.loc["X", "action"] == "FROZEN"
+
+
+def test_cash_row_is_the_remainder():
+    cur = pd.DataFrame(
+        {"shares": [5.0], "current_pct": [88.0]}, index=pd.Index(["URAA"], name="ticker")
+    )
+    rows = [
+        rv.TargetRow("IBB", 35.0, False, {**_WAIT, "ticker": "IBB"}),
+        rv.TargetRow("SKYY", 35.0, False, {**_WAIT, "ticker": "SKYY"}),
+    ]
+    target = rv.Target(None, rv.Rules(), rows)
+    conds = {("IBB", "wait_for"): _c(False), ("SKYY", "wait_for"): _c(False)}
+    gates = {"URAA": _FAIL_T, "IBB": _gate("pass"), "SKYY": _gate("pass")}
+    eff = rv.effective_targets(cur, target, gates, conds)
+    assert list(eff.index) == ["URAA", "IBB", "SKYY"]
+    out = rv.actions(eff, {"URAA": 2.0}, 1000.0, 5.0)
+    assert out.loc["CASH", "effective_pct"] == pytest.approx(100.0)
+    assert out.loc["CASH", "current_pct"] == pytest.approx(12.0)
+    assert out.loc["URAA", "action"] == "SELL" and out.loc["URAA", "trade_shares"] == pytest.approx(
+        -440.0
+    )
+    assert np.isnan(out.loc["IBB", "trade_shares"])  # no price given -> NaN
+
+
+def test_evaluate_conditions_uses_watch_vocabulary():
+    idx = pd.bdate_range("2026-10-01", periods=5)
+    closes = pd.DataFrame({"IBB": [210.0, 211.0, 212.5, 214.0, 213.63]}, index=idx)
+    row = rv.TargetRow(
+        "IBB",
+        35.0,
+        False,
+        {"ticker": "IBB", "when": "close_below", "level": 212.0, "note": "wait_for"},
+        {"ticker": "IBB", "when": "close_below_sma200", "level": None, "note": "exit_if"},
+    )
+    c = rv.evaluate_conditions(rv.Target(None, rv.Rules(), [row]), closes, None, None)
+    w = c[("IBB", "wait_for")]
+    assert w["met"] is False and w["when"] == "close_below"
+    assert w["distance"] == pytest.approx(213.63 / 212 - 1, abs=1e-4)
+    e = c[("IBB", "exit_if")]  # 5 bars < 200 -> cannot evaluate
+    assert e["met"] is None and e["error"] == "fewer_than_200_bars"
+    assert c.keys() == {("IBB", "wait_for"), ("IBB", "exit_if")}
+
+
+def test_all_cash_account_flows_through_without_warnings():
+    import holdings
+
+    cur, total = rv.current_weights(holdings.positions_frame({}), {}, 1000.0)
+    row = rv.TargetRow("IBB", 35.0, False, {**_WAIT, "ticker": "IBB"})
+    target = rv.Target(None, rv.Rules(), [row])
+    eff = rv.effective_targets(cur, target, {"IBB": _gate("pass")}, {("IBB", "wait_for"): _c(True)})
+    out = rv.actions(eff, {"IBB": 200.0}, total, 5.0)
+    assert out.loc["IBB", "action"] == "ADD" and out.loc["IBB", "trade_usd"] == 350.0
+    assert out.loc["IBB", "trade_shares"] == pytest.approx(1.75)
+    assert out.loc["CASH", "current_pct"] == pytest.approx(100.0)

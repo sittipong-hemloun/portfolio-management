@@ -24,6 +24,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "config"))
 
 import analytics as ta  # noqa: E402
+import holdings  # noqa: E402
 import watch  # noqa: E402
 
 TARGET_PATH = _ROOT / "config" / "target.yaml"
@@ -349,3 +350,228 @@ def gate_table(gates: Mapping[str, dict], tickers: list[str]) -> pd.DataFrame:
             }
         )
     return pd.DataFrame(rows, index=pd.Index(tickers, name="ticker"))
+
+
+_CUR_COLS = ["shares", "price_usd", "value_usd", "current_pct"]
+
+
+def current_weights(
+    positions: pd.DataFrame, prices: Mapping[str, float], cash: float | None
+) -> tuple[pd.DataFrame, float]:
+    """Frame indexed by ticker (shares, price_usd, value_usd, current_pct) and total USD.
+
+    `current_pct` is value / (positions + cash) x 100, so the rows plus the cash share
+    sum to 100. A ticker with shares > 0 and no usable price raises ValueError naming
+    every such ticker. An all-cash account gives an empty frame and total = cash.
+    """
+    cash_v = float(cash) if cash is not None else 0.0
+    if positions.empty:
+        empty = pd.DataFrame({c: pd.Series(dtype=float) for c in _CUR_COLS})
+        return empty.rename_axis("ticker"), cash_v
+    pos = positions.copy()
+    pos["shares"] = pd.to_numeric(pos["shares"], errors="coerce").fillna(0.0).astype(float)
+    pos["cost_usd"] = pd.to_numeric(pos["cost_usd"], errors="coerce").astype(float)
+    marked = holdings.mark_to_prices(pos, prices)
+    held = pos["shares"] > 0
+    missing = [str(t) for t in pos.index[held & marked["price_usd"].isna()]]
+    if missing:
+        raise ValueError(f"no fresh price for held ticker(s): {missing}")
+    out = pd.DataFrame(index=pos.index)
+    out["shares"] = pos["shares"]
+    out["price_usd"] = marked["price_usd"]
+    out["value_usd"] = marked["value_usd"].where(held, 0.0).fillna(0.0)
+    total = float(out["value_usd"].sum()) + cash_v
+    out["current_pct"] = out["value_usd"] / total * 100 if total > 0 else 0.0
+    return out, total
+
+
+def evaluate_conditions(
+    target: Target,
+    closes: pd.DataFrame,
+    breadth: Mapping[str, float] | None,
+    breadth_date: str | None,
+) -> dict[tuple[str, str], dict]:
+    """Key (ticker, 'wait_for' | 'exit_if') -> met / distance / level / error / when.
+
+    `met` is None when watch.check could not evaluate the condition (see `error`).
+    Latest close only (lookback=1). `distance` is None for breadth conditions.
+    """
+    conds = [c for r in target.rows for c in (r.wait_for, r.exit_if) if c is not None]
+    if not conds:
+        return {}
+    res = watch.check(conds, closes, breadth, breadth_date=breadth_date, lookback=1)
+
+    def _get(row: pd.Series, key: str):
+        v = row.get(key)
+        return None if v is None or pd.isna(v) else v
+
+    out: dict[tuple[str, str], dict] = {}
+    for c, (_, row) in zip(conds, res.iterrows(), strict=True):
+        err = _get(row, "error")
+        met = _get(row, "met_latest")
+        level = _get(row, "level")
+        if level is None:
+            level = c["level"]
+        dist = _get(row, "distance")
+        out[(c["ticker"], c["note"])] = {
+            "met": None if err is not None or met is None else bool(met),
+            "distance": None if dist is None else float(dist),
+            "level": None if level is None else float(level),
+            "error": None if err is None else str(err),
+            "when": c["when"],
+        }
+    return out
+
+
+def effective_targets(
+    cur: pd.DataFrame,
+    target: Target,
+    gates: Mapping[str, dict],
+    conds: Mapping[tuple[str, str], dict],
+) -> pd.DataFrame:
+    """Spec section 8 effective-target table, first matching rule wins.
+
+    Index = held (cur order) then targeted-but-not-held (target order). Held means
+    shares > 0 in `cur`. Columns: held, current_pct (0 when not held), target_pct (NaN
+    when not targeted or frozen), effective_pct, reasons (every reason that applies,
+    primary first), primary_reason (None when the plain target applies). A ticker
+    missing from `gates` counts as verdict 'unknown'. An unevaluable condition
+    (met None) counts as not met and adds `condition_error`, which never changes the
+    effective target by itself.
+    """
+    rules = target.rules
+    rows = {r.ticker: r for r in target.rows}
+    held_now = [t for t in cur.index if cur.loc[t, "shares"] > 0]
+    order = held_now + [t for t in rows if t not in held_now]
+    recs = []
+    for t in order:
+        row = rows.get(t)
+        held = t in held_now
+        cur_pct = float(cur.loc[t, "current_pct"]) if held else 0.0
+        wait = conds.get((t, "wait_for")) if row and row.wait_for else None
+        stop = conds.get((t, "exit_if")) if row and row.exit_if else None
+        stop_met = bool(stop and stop["met"])
+        has_entry = row is not None and row.wait_for is not None
+        entry_ok = not has_entry or bool(wait and wait["met"])
+        errored = (has_entry and not (wait and wait["met"] is not None)) or (
+            row is not None and row.exit_if is not None and not (stop and stop["met"] is not None)
+        )
+        g = gates.get(t, {"verdict": "unknown", "reasons": []})
+        if g["verdict"] == "fail":
+            gate_reasons = list(g["reasons"])
+            policy = (row.on_gate_fail if row else None) or rules.on_gate_fail
+        elif g["verdict"] == "unknown":
+            gate_reasons = ["gate_unknown"]
+            policy = (row.on_unknown if row else None) or rules.on_unknown
+        else:
+            gate_reasons, policy = [], "keep"
+
+        frozen = row is not None and row.freeze
+        reasons: list[str] = []
+        if frozen:
+            reasons.append("frozen")
+        if row is None:
+            reasons.append("not_in_target")
+        if held and stop_met:
+            reasons.append("stop_hit")
+        if not held and not frozen:
+            if stop_met:
+                reasons.append("in_stop_zone")
+            if not entry_ok:
+                reasons.append("waiting")
+        reasons += gate_reasons
+        if errored:
+            reasons.append("condition_error")
+        primary = next((r for r in reasons if r != "condition_error"), None)
+
+        weight = None if row is None or row.freeze else row.weight
+        if frozen:
+            eff = cur_pct
+        elif weight is None or (held and stop_met):
+            eff = 0.0
+        elif held:
+            eff = float(weight) if not gate_reasons or policy == "keep" else 0.0
+        elif stop_met or not entry_ok or gate_reasons:
+            eff = 0.0
+        else:
+            eff = float(weight)
+        recs.append(
+            {
+                "ticker": t,
+                "held": held,
+                "current_pct": cur_pct,
+                "target_pct": np.nan if weight is None else float(weight),
+                "effective_pct": eff,
+                "reasons": reasons,
+                "primary_reason": primary,
+            }
+        )
+    cols = ["ticker", "held", "current_pct", "target_pct", "effective_pct", "reasons"]
+    df = pd.DataFrame(recs, columns=[*cols, "primary_reason"]).set_index("ticker")
+    df["held"] = df["held"].astype(bool)
+    return df
+
+
+def actions(
+    eff: pd.DataFrame, prices: Mapping[str, float], total_usd: float, band_pp: float
+) -> pd.DataFrame:
+    """Spec section 8 action table on top of `effective_targets`.
+
+    Adds gap_pp (effective - current), action (HOLD / ADD / TRIM / SELL / WAIT /
+    FROZEN), from_pct (current), to_pct (effective for ADD / TRIM / SELL, else the
+    current weight), trade_usd (cents; exactly 0.0 for HOLD / WAIT / FROZEN) and
+    trade_shares (trade_usd / price, NaN without a price). `|gap| == band_pp` is HOLD.
+    The appended CASH row has current_pct = 100 - sum of the ticker rows' current_pct,
+    effective_pct = 100 - sum of their effective_pct, gap_pp, no action (None) and
+    trade_usd / trade_shares 0.0; held False, target_pct NaN, no reasons.
+    """
+    recs = []
+    for t, r in eff.iterrows():
+        cur, e = float(r["current_pct"]), float(r["effective_pct"])
+        gap = e - cur
+        if r["primary_reason"] == "frozen":
+            act = "FROZEN"
+        elif e == 0 and r["held"]:
+            act = "SELL"
+        elif e == 0:
+            act = "WAIT"
+        elif abs(gap) <= band_pp + 1e-9:
+            act = "HOLD"
+        else:
+            act = "ADD" if gap > 0 else "TRIM"
+        trades = act in ("ADD", "TRIM", "SELL")
+        usd = round(gap * total_usd / 100, 2) if trades else 0.0
+        px = prices.get(str(t))
+        shares = usd / px if px is not None and not pd.isna(px) and px > 0 else np.nan
+        recs.append(
+            {
+                "ticker": t,
+                **r.to_dict(),
+                "gap_pp": gap,
+                "action": act,
+                "from_pct": cur,
+                "to_pct": e if trades else cur,
+                "trade_usd": usd,
+                "trade_shares": shares,
+            }
+        )
+    cash_cur = 100.0 - float(eff["current_pct"].sum())
+    cash_eff = 100.0 - float(eff["effective_pct"].sum())
+    recs.append(
+        {
+            "ticker": "CASH",
+            "held": False,
+            "current_pct": cash_cur,
+            "target_pct": np.nan,
+            "effective_pct": cash_eff,
+            "reasons": [],
+            "primary_reason": None,
+            "gap_pp": cash_eff - cash_cur,
+            "action": None,
+            "from_pct": cash_cur,
+            "to_pct": cash_eff,
+            "trade_usd": 0.0,
+            "trade_shares": 0.0,
+        }
+    )
+    return pd.DataFrame(recs).set_index("ticker")
