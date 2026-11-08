@@ -258,9 +258,12 @@ def business_gate(
         quality = "unreliable"
     metric_lo = float("nan")
     if constituents is not None and not (np.isnan(metric) or np.isnan(fund_cov)):
-        growth = pd.to_numeric(
-            constituents.loc[constituents["etf"] == row, "est_rev_growth_1y"], errors="coerce"
-        ).dropna()
+        growth = pd.Series(dtype=float)
+        if {"etf", "est_rev_growth_1y"} <= set(constituents.columns):
+            growth = pd.to_numeric(
+                constituents.loc[constituents["etf"] == row, "est_rev_growth_1y"],
+                errors="coerce",
+            ).dropna()
         if not growth.empty:
             worst = min(float(growth.min()), 0.0)
             metric_lo = fund_cov * metric + (1 - fund_cov) * worst
@@ -1123,31 +1126,9 @@ def review_md(
 def _download_closes(tickers: list[str], period: str) -> pd.DataFrame:
     import yfinance as yf
 
-    try:
-        raw = yf.download(tickers, period=period, interval="1d", auto_adjust=True, progress=False)
-        closes = raw["Close"] if isinstance(raw, pd.DataFrame) and not raw.empty else None
-        if closes is not None and not closes.dropna(how="all").empty:
-            return closes.to_frame(tickers[0]) if isinstance(closes, pd.Series) else closes
-    except Exception:
-        pass
-
-    cache_dir = Path(__file__).resolve().parent.parent / "data" / ".cache"
-    if cache_dir.exists():
-        for p in sorted(
-            cache_dir.glob("ohlcv_*.parquet"), key=lambda f: f.stat().st_mtime, reverse=True
-        ):
-            try:
-                df = pd.read_parquet(p)
-                close_cols = {c.split("\x1f")[0]: c for c in df.columns if c.endswith("\x1fClose")}
-                matched = [t for t in tickers if t in close_cols]
-                if len(matched) >= max(1, int(len(tickers) * 0.8)):
-                    sub = df[[close_cols[t] for t in matched]].rename(
-                        columns={close_cols[t]: t for t in matched}
-                    )
-                    return sub
-            except Exception:
-                continue
-    return pd.DataFrame()
+    raw = yf.download(tickers, period=period, interval="1d", auto_adjust=True, progress=False)
+    closes = raw["Close"]
+    return closes.to_frame(tickers[0]) if isinstance(closes, pd.Series) else closes
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1186,7 +1167,10 @@ def main(argv: list[str] | None = None) -> int:
     # business facts: newest pack whose fundamentals are usable (a failed latest pack is skipped)
     fund_run = run
     for d in reversed(pack_dates):
-        cand = run if run is not None and d == pack_date else runs.load_run(d)
+        try:
+            cand = run if run is not None and d == pack_date else runs.load_run(d)
+        except (FileNotFoundError, ValueError, OSError, pd.errors.ParserError):
+            continue  # unreadable pack: skip it, try the next older one
         if fundamentals_usable(cand.fundamentals):
             fund_run = cand
             break

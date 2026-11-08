@@ -1600,3 +1600,29 @@ def test_fallback_warning_text():
         fundamentals_from=("2026-11-09", "2026-11-08"),
     )
     assert "latest pack 2026-11-09 has no usable fundamentals; business facts from 2026-11-08" in w
+
+
+def test_metric_lo_none_when_constituent_columns_missing():
+    f = _one(0.34)
+    for cons in (
+        pd.DataFrame({"etf": ["F"], "symbol": ["S"]}),
+        pd.DataFrame({"symbol": ["S"], "est_rev_growth_1y": [-0.2]}),
+    ):
+        b = rv.business_gate("F", f, None, R, cons)
+        assert b["metric_lo"] is None and b["lookthru_quality"] == "unreliable"
+
+
+def test_main_skips_unreadable_older_pack_and_uses_oldest_good_one(cli_env):
+    tmp_path, root = cli_env
+    _pack(root, "2026-11-01")
+    _pack(root, "2026-11-05")
+    (root / "2026-11-05" / "fundamentals.csv").write_bytes(b'\x00\xff not,a\ncsv "\n"')
+    (root / "2026-11-05" / "constituents.csv").write_text("")  # empty: EmptyDataError
+    _bad_pack(root, "2026-11-09")
+    t, h = _cli_files(tmp_path, held_ticker="HELD")
+    rc, md = _run(tmp_path, t, h)
+    text = md.read_text()
+    assert rc == 0
+    assert (
+        "latest pack 2026-11-09 has no usable fundamentals; business facts from 2026-11-01" in text
+    )
