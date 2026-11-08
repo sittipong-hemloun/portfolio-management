@@ -55,7 +55,7 @@ job, done from the tables the code produces.
 | `src/db.py` | DuckDB SQL over the Parquet copy of every live run (`make query`, `make sync-db`) |
 | `src/data_fetcher.py` | generic OHLCV downloader + disk cache; general-purpose |
 | `config/watchlist.yaml` | **editable ETF list** — pure data, `ticker` + your tags. Edit freely. |
-| `config/holdings.yaml` | **what the owner actually holds** — hand-recorded broker positions, dated `as_of`. Read by `src/holdings.py` / the dashboard only. |
+| `config/holdings.yaml` | **what the owner actually holds** — hand-recorded broker positions, dated `as_of`. Read by `src/holdings.py`, `src/review.py` and the dashboard. When updating it from a broker screenshot, also record `cash_usd` (uninvested USD); without it `make review` computes weights as if cash were 0. |
 | `config/target.yaml` | **the owner's target rules** — target weights and gate / drift / band rules. Read by `src/review.py` only. |
 | `config/run.yaml` | run params — periods, windows, RRG, benchmarks, macro proxies, cache TTL |
 | `config/etf_universe.py` | thin YAML loader (`ETF_UNIVERSE`, `RUN_CONFIG`, `universe_tickers()`, …) |

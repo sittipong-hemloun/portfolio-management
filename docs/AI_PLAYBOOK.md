@@ -205,9 +205,12 @@ The columns that carry the most information, and why:
 - **`make review`** → `data/review.md` applies the owner's `config/target.yaml`
   rules to `config/holdings.yaml`. Read warnings at the top first, especially a
   stale holdings.yaml. Section 4 lists each position's rule-implied action
-  (HOLD / ADD / TRIM / SELL / WAIT, with USD and shares): it is the result of the
-  owner's own rules, not advice. WAIT shows the condition it waits for. Options
-  under SELL are listed, not chosen. Say so when quoting.
+  (HOLD / ADD / TRIM / SELL / WAIT / FROZEN, with USD and shares; FROZEN = the
+  owner's `freeze: true`, no trade): it is the result of the owner's own rules, not
+  advice. WAIT shows the condition it waits for. Options under SELL are listed, not
+  chosen. Say so when quoting. When you update `config/holdings.yaml` from a broker
+  screenshot, record `cash_usd` (uninvested USD) as well — without it every weight
+  is computed as if cash were 0.
 
 - **`make base-rates`** — the outside view before an opinion. State the
   situation a candidate is in as rules (features: `close_vs_sma200`,
