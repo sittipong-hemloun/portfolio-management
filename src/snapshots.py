@@ -67,6 +67,20 @@ def etf_assets(tickers: list[str]) -> pd.DataFrame:
     return pd.DataFrame(rows).set_index("ticker")
 
 
+class SnapshotEmpty(RuntimeError):
+    """Every fund failed (or no holdings came back): nothing worth recording."""
+
+    def __init__(self, n_failed: int, n_funds: int):
+        self.n_failed, self.n_funds = n_failed, n_funds
+        super().__init__(
+            f"snapshot not written: {n_failed} of {n_funds} funds failed (no usable holdings)"
+        )
+
+
+def _failed_count(fund: pd.DataFrame) -> int:
+    return int(fund["error"].notna().sum()) if "error" in fund.columns else 0
+
+
 def write_snapshot(
     tickers: list[str],
     *,
@@ -80,6 +94,9 @@ def write_snapshot(
     if (out / "fundamentals.csv").exists() and not force:
         raise FileExistsError(f"snapshot {out} already exists (use --force to overwrite)")
     fund, cons = fundamentals.fundamentals_table(tickers, with_constituents=True)
+    n_failed = _failed_count(fund)
+    if cons.empty or (len(fund) > 0 and n_failed == len(fund)):
+        raise SnapshotEmpty(n_failed, len(fund))
     assets = etf_assets(tickers)
     if out.exists():
         shutil.rmtree(out)
@@ -104,6 +121,9 @@ def main(argv: list[str] | None = None) -> int:
     except FileExistsError as e:
         print(str(e), file=sys.stderr)
         return 1
+    except SnapshotEmpty as e:
+        print(str(e), file=sys.stderr)
+        return 2
     print(f"snapshot written -> {out}")
     return 0
 

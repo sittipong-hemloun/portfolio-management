@@ -72,6 +72,44 @@ def test_etf_assets_numbers(monkeypatch):
     assert df.loc["X", "total_assets"] == 2e9 and not np.isnan(df.loc["X", "nav_price"])
 
 
+def _failed_table(tickers, with_constituents=False):
+    fund = pd.DataFrame(
+        {"error": ["no_holdings"] * len(tickers)}, index=pd.Index(tickers, name="etf")
+    )
+    return fund, pd.DataFrame()
+
+
+def test_all_failed_raises_and_writes_nothing(tmp_path, patched, monkeypatch):
+    monkeypatch.setattr(sn.fundamentals, "fundamentals_table", _failed_table)
+    with pytest.raises(sn.SnapshotEmpty):
+        sn.write_snapshot(["IBB", "SMH"], out_root=tmp_path, date="2026-11-13")
+    assert not (tmp_path / "2026-11-13").exists()
+    assert sn.main(["--tickers", "IBB", "--out-root", str(tmp_path)]) == 2
+
+
+def test_all_errors_with_constituents_still_raises(tmp_path, patched, monkeypatch):
+    def table(tickers, with_constituents=False):
+        fund, cons = _fake_table(tickers)
+        fund["error"] = "no_holdings"
+        return fund, cons
+
+    monkeypatch.setattr(sn.fundamentals, "fundamentals_table", table)
+    with pytest.raises(sn.SnapshotEmpty):
+        sn.write_snapshot(["IBB"], out_root=tmp_path, date="2026-11-13")
+    assert not (tmp_path / "2026-11-13").exists()
+
+
+def test_partial_failure_is_written(tmp_path, patched, monkeypatch):
+    def table(tickers, with_constituents=False):
+        fund, cons = _fake_table(tickers)
+        fund["error"] = [None] + ["no_holdings"] * (len(tickers) - 1)
+        return fund, cons
+
+    monkeypatch.setattr(sn.fundamentals, "fundamentals_table", table)
+    out = sn.write_snapshot(["IBB", "SMH"], out_root=tmp_path, date="2026-11-13")
+    assert (out / "fundamentals.csv").exists()
+
+
 def test_main_codes(tmp_path, patched, capsys):
     argv = ["--tickers", "IBB", "--out-root", str(tmp_path)]
     assert sn.main(argv) == 0
