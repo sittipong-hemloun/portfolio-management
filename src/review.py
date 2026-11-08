@@ -245,7 +245,7 @@ def trend_status(
     if close_vs_sma200 is None or np.isnan(close_vs_sma200):
         return "unknown", []
     fail = []
-    if close_vs_sma200 < 0:
+    if close_vs_sma200 <= 0:
         fail.append("below_sma200")
     if (
         cross_dir == "down"

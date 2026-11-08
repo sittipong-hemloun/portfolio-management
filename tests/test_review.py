@@ -132,6 +132,7 @@ def test_business_unknown_and_slow():
     "vs, d, days, status, fail",
     [
         (0.067, "up", 102, "pass", []),
+        (0.0, "up", 50, "fail", ["below_sma200"]),  # close == SMA200 -> fail (spec: <=)
         (-0.111, "up", 342, "fail", ["below_sma200"]),
         (0.05, "down", 10, "fail", ["fresh_death_cross"]),  # = fresh_death_cross_days -> veto
         (0.05, "down", 11, "pass", []),
