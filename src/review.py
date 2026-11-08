@@ -520,7 +520,9 @@ def actions(
     Adds gap_pp (effective - current), action (HOLD / ADD / TRIM / SELL / WAIT /
     FROZEN), from_pct (current), to_pct (effective for ADD / TRIM / SELL, else the
     current weight), trade_usd (cents; exactly 0.0 for HOLD / WAIT / FROZEN) and
-    trade_shares (trade_usd / price, NaN without a price). `|gap| == band_pp` is HOLD.
+    trade_shares (trade_usd / price, NaN without a price). `|gap| == band_pp` is HOLD
+    for a held ticker. A first entry (not held, effective > 0) is always ADD, whatever
+    the band, so a target smaller than the band is still bought.
     The appended CASH row has current_pct = 100 - sum of the ticker rows' current_pct,
     effective_pct = 100 - sum of their effective_pct, gap_pp, no action (None) and
     trade_usd / trade_shares 0.0; held False, target_pct NaN, no reasons.
@@ -535,6 +537,8 @@ def actions(
             act = "SELL"
         elif e == 0:
             act = "WAIT"
+        elif not r["held"]:
+            act = "ADD"  # first entry (effective > 0) bypasses the band
         elif abs(gap) <= band_pp + 1e-9:
             act = "HOLD"
         else:

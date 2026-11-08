@@ -308,6 +308,7 @@ _CASES = [
         {("X", "wait_for"): _c(True)},
         (35, None, "ADD"),
     ),
+    ("first_entry_below_band", None, _row(weight=3.0), _gate("pass"), {}, (3, None, "ADD")),
     ("band_edge", 30, _row(), _gate("pass"), {}, (35, None, "HOLD")),
     ("over_band", 29.99, _row(), _gate("pass"), {}, (35, None, "ADD")),
     ("trim", 45, _row(), _gate("pass"), {}, (35, None, "TRIM")),
@@ -342,7 +343,7 @@ def test_effective_target_and_action_table(pct, row, gate, conds, expect):
     if act in ("HOLD", "WAIT", "FROZEN"):
         assert r["trade_usd"] == 0.0
     if act == "ADD" and pct is None:
-        assert r["trade_usd"] == pytest.approx(0.35 * total)
+        assert r["trade_usd"] == pytest.approx(e / 100 * total)
     if act == "TRIM":
         assert r["trade_usd"] < 0
     if act == "SELL":
