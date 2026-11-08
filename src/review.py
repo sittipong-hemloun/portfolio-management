@@ -781,6 +781,8 @@ def _wait_text(row: pd.Series, conds: Mapping[tuple[str, str], dict] | None, tic
         return primary
     lvl = "?" if c["level"] is None else f"{c['level']:.2f}"
     now = "" if c["distance"] is None else f" (now {c['distance'] * 100:+.1f}%)"
+    if c.get("error"):
+        now = f" (not evaluated: {c['error']})"
     return (
         f"{primary}: {c['when']} {lvl}{now}"
         if key == "exit_if"

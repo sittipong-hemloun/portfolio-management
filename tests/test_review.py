@@ -729,7 +729,38 @@ def test_review_md_wait_shows_condition_and_distance(sample_inputs):
     }
     md = rv.review_md(**sample_inputs, conds=conds)
     assert "waiting: close_below 212.00 (now +0.8%)" in md
-    assert "waiting" in rv.review_md(**sample_inputs)
+    plain = rv.review_md(**sample_inputs)
+    assert "close_below" not in plain and "(now" not in plain
+
+
+def test_review_md_wait_shows_condition_error(sample_inputs):
+    conds = {
+        ("IBB", "wait_for"): {
+            "met": None,
+            "distance": None,
+            "level": 212.0,
+            "error": "no_price_data",
+            "when": "close_below",
+        }
+    }
+    md = rv.review_md(**sample_inputs, conds=conds)
+    assert "waiting: close_below 212.00 (not evaluated: no_price_data)" in md
+
+
+def test_review_md_in_stop_zone_shows_exit_condition(sample_inputs):
+    sample_inputs["actions"].at["IBB", "reasons"] = ["in_stop_zone"]
+    sample_inputs["actions"].at["IBB", "primary_reason"] = "in_stop_zone"
+    conds = {
+        ("IBB", "exit_if"): {
+            "met": True,
+            "distance": -0.02,
+            "level": 196.04,
+            "error": None,
+            "when": "close_below",
+        }
+    }
+    md = rv.review_md(**sample_inputs, conds=conds)
+    assert "in_stop_zone: close_below 196.04 (now -2.0%)" in md
 
 
 def test_review_md_sell_without_options_and_risk_sections(sample_inputs):
