@@ -1,0 +1,36 @@
+# Your target and your rules. Pure data — edit freely.
+# `make review` applies them to config/holdings.yaml; it never writes this file.
+# Weights are percent; whatever is left to 100 is CASH.
+# wait_for / exit_if use the same kinds as config/watch.yaml
+# (close_above | close_below | close_above_sma200 | close_below_sma200 | breadth_above | breadth_below).
+as_of: "2026-11-08"
+note: "path 2 — 30/35/35 model from REPORT 2026-11-01/11-08"
+
+rules:
+  band_pp: 5                 # act only when |current - effective target| > band (percentage points)
+  min_growth: 0.0            # business gate: est_rev_growth_1y_lookthru must exceed this (0.07 = 7%)
+  slow_growth: 0.07          # below this a pass is labelled "slow"
+  min_coverage: 0.5          # est_rev_growth_1y_lookthru_cov below this -> business = unknown
+  min_fund_cov: 0.5          # fundamentals coverage below this -> unknown
+  fresh_death_cross_days: 10 # a death cross (50<200) within this many sessions vetoes
+  on_gate_fail: cash         # cash | keep — a TARGET ticker that fails the gate: its sleeve becomes cash, or stays
+  on_unknown: keep           # keep | cash — gate cannot be evaluated
+  max_pack_age_days: 14      # warn when the latest pack is older
+  max_holdings_age_days: 7   # warn when holdings.yaml as_of is older than this vs the price date
+
+targets:                     # weights in percent; the remainder to 100 is CASH
+- ticker: IBB
+  weight: 35
+  wait_for: {when: close_below, level: 212.00}   # entry zone top (REPORT 11-08: 206-212)
+  exit_if:  {when: close_below, level: 196.04}   # stop
+- ticker: SKYY
+  weight: 35
+  wait_for: {when: close_above, level: 155.76}   # same vocabulary as watch.yaml
+  exit_if:  {when: close_below, level: 135.23}
+- ticker: SMH
+  weight: 30
+  wait_for: {when: close_above_sma200}
+- ticker: TTXU
+  freeze: true               # undecided: show facts, compute no trade
+- ticker: AIS
+  freeze: true
