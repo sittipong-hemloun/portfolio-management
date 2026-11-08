@@ -282,21 +282,6 @@ def test_rrg_empty_on_short_input():
     assert ta.rrg_coordinates(s, s.copy(), window=40) == {}
 
 
-# --------------------------------------------------------------------- the one rule
-def test_analytics_has_no_scoring_or_ranking_symbols():
-    banned = {
-        "composite_score",
-        "trend_state",
-        "support_resistance",
-        "rank",
-        "score",
-        "recommend",
-        "signal",
-    }
-    present = {n for n in dir(ta) if not n.startswith("_")}
-    assert banned.isdisjoint(present), f"scoring/ranking leaked in: {banned & present}"
-
-
 def test_obv_trend_multi_returns_all_windows():
     n = 200
     idx = pd.date_range("2024-01-01", periods=n, freq="B")

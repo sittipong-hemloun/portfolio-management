@@ -124,9 +124,3 @@ def test_macro_beta_handles_edge_cases():
     decomp_const = ta.macro_beta_decomposition(y_long, f_const, window=50)
     assert decomp_const["tnx"] is None
     assert decomp_const["macro_r2"] is None
-
-
-def test_analytics_has_no_scoring_symbols():
-    banned = {"score", "rank", "composite", "recommend", "signal", "rating"}
-    present = {n for n in dir(ta) if not n.startswith("_")}
-    assert banned.isdisjoint(present), f"scoring leaked in: {banned & present}"

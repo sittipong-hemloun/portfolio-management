@@ -6,8 +6,7 @@
 > Last verified **2026-08-30**. Re-verify whenever a call fails — plan tiers change.
 
 The Python toolkit runs on **yfinance only** (keyless, in the venv) and only
-**fetches + computes facts** — no scoring, no ranking, no recommendations. All
-judgement is the analyst's / Claude's.
+**fetches + computes facts**; the analysis happens in the conversation.
 
 The MCP tools below live in the Claude agent session, not the venv — the analyst
 calls them directly and merges results. Simulated "today" in this environment is

@@ -8,6 +8,8 @@ them from a fresh price instead of overwriting the broker's figures.
 `portfolio_risk` measures the CURRENT mix replayed over past daily returns
 (volatility, each position's share of the risk, drawdown). It describes the mix,
 not the owner's realised history, and says nothing about what the mix should be.
+`compare_mixes` does the same for weight sets the OWNER types in (`--mix`); the
+code never proposes one.
 """
 
 from __future__ import annotations
@@ -23,6 +25,8 @@ from analytics import TRADING_DAYS
 from digest import frame_md
 
 HOLDINGS_PATH = Path(__file__).resolve().parent.parent / "config" / "holdings.yaml"
+# Pseudo-ticker for an uninvested slice in a what-if mix: zero return, zero volatility.
+CASH = "CASH"
 
 # What the broker app reports per position (the YAML keys, in display order).
 POSITION_COLS = [
@@ -173,7 +177,10 @@ def portfolio_risk(
     per["weight"] = w
     per["ann_vol"] = r.std() * np.sqrt(trading_days)
     per["risk_share"] = wv * (cov @ wv) / port_var if port_var > 0 else np.nan
-    per["corr_to_portfolio"] = [r[t].corr(port) for t in tickers]
+    # a constant series (cash) has no correlation; skip it instead of dividing by zero
+    per["corr_to_portfolio"] = [
+        r[t].corr(port) if r[t].std() > 0 and port.std() > 0 else np.nan for t in tickers
+    ]
 
     wealth = (1 + port).cumprod()
     rolling = (1 + port).rolling(worst_window).apply(np.prod, raw=True) - 1
@@ -187,6 +194,114 @@ def portfolio_risk(
         f"worst_{worst_window}d": float(rolling.min()) if len(r) >= worst_window else float("nan"),
     }
     return per, summary
+
+
+def parse_mix(text: str) -> dict[str, float]:
+    """Weights from "SMH=30, SKYY=35%, IBB=0.35"-style text, keyed by upper-case ticker.
+
+    A trailing % divides by 100; other numbers are taken as written and only their
+    proportions matter (portfolio_risk rescales). `CASH` is a ticker like any other.
+    Raises ValueError on a malformed pair, a duplicate, a non-positive weight, or a
+    mix of fractions below 1 with numbers above 1 (decimals and percents mixed up).
+    """
+    out: dict[str, float] = {}
+    for part in filter(None, (x.strip() for x in text.split(","))):
+        ticker, sep, value = part.partition("=")
+        ticker = ticker.strip().upper()
+        if not sep or not ticker:
+            raise ValueError(f"expected TICKER=WEIGHT, got {part!r}")
+        value = value.strip()
+        pct = value.endswith("%")
+        try:
+            w = float(value.rstrip("%")) / (100 if pct else 1)
+        except ValueError:
+            raise ValueError(f"weight of {ticker} is not a number: {value!r}") from None
+        if w <= 0:
+            raise ValueError(f"weight of {ticker} must be positive, got {value!r}")
+        if ticker in out:
+            raise ValueError(f"{ticker} appears twice")
+        out[ticker] = w
+    if not out:
+        raise ValueError("empty mix")
+    if any(w < 1 for w in out.values()) and any(w > 1 for w in out.values()):
+        raise ValueError(f"mix blends fractions and whole numbers: {out}; use one unit")
+    return out
+
+
+def compare_mixes(
+    returns: pd.DataFrame,
+    mixes: Mapping[str, Mapping[str, float]],
+    trading_days: int = TRADING_DAYS,
+    worst_window: int = 21,
+) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
+    """`portfolio_risk` for several weight sets over the SAME returns window. Facts.
+
+    `CASH` in a mix is a zero-return, zero-volatility position (no interest assumed).
+    Returns a summary frame (one row per mix, in the order given) and each mix's
+    per-position frame. `top_risk_ticker` / `top_risk_share` name the position with
+    the largest share of that mix's variance — a measurement, not a verdict.
+    """
+    r = returns.copy()
+    if any(CASH in m for m in mixes.values()):
+        r[CASH] = 0.0
+    rows, per_mix = [], {}
+    for name, weights in mixes.items():
+        per, summ = portfolio_risk(r, weights, trading_days, worst_window)
+        top = per["risk_share"].idxmax() if per["risk_share"].notna().any() else None
+        summ["top_risk_ticker"] = top
+        summ["top_risk_share"] = float(per.loc[top, "risk_share"]) if top else float("nan")
+        rows.append({"mix": name, **summ})
+        per_mix[name] = per
+    return pd.DataFrame(rows).set_index("mix"), per_mix
+
+
+def _download_closes(tickers: list[str], period: str) -> pd.DataFrame:
+    import yfinance as yf
+
+    raw = yf.download(tickers, period=period, interval="1d", auto_adjust=True, progress=False)
+    closes = raw["Close"]
+    return closes.to_frame(tickers[0]) if isinstance(closes, pd.Series) else closes
+
+
+def _mix_report(mix_texts: list[str], include_current: bool, window: int, period: str) -> str:
+    """Markdown comparing the user's weight sets (and, optionally, holdings.yaml's mix)."""
+    mixes = {text: parse_mix(text) for text in mix_texts}
+    doc = load_holdings() if include_current else None
+    held = list(positions_frame(doc).index) if doc else []
+    tickers = sorted({t for m in mixes.values() for t in m if t != CASH} | set(held))
+    closes = _download_closes(tickers, period)
+    missing = [t for t in tickers if t not in closes or closes[t].dropna().empty]
+    if missing:
+        raise SystemExit(f"no price history for {missing}")
+    if doc:
+        last = {t: float(closes[t].dropna().iloc[-1]) for t in held}
+        marked = mark_to_prices(positions_frame(doc), last)
+        current = (marked["weight_pct"] / 100).to_dict()
+        mixes = {f"current (holdings.yaml {doc.get('as_of', '?')})": current, **mixes}
+    rets = aligned_returns(closes[tickers], window)
+    summary, per_mix = compare_mixes(rets, mixes)
+    lines = [
+        "# What-if: risk facts of weight sets you chose",
+        "",
+        f"Each mix replayed over the same {len(rets)} common trading days "
+        f"({rets.index[0]:%Y-%m-%d} to {rets.index[-1]:%Y-%m-%d}), rebalanced daily. "
+        "yfinance auto-adjusted closes; CASH earns nothing. The youngest fund sets the "
+        "start. A replay of past returns, not a forecast; correlations rise in crises.",
+        "",
+        frame_md(summary),
+        "",
+    ]
+    for name, per in per_mix.items():
+        lines += [f"## {name}", "", frame_md(per), ""]
+    lines += [
+        "## Correlation of daily returns (same window)",
+        "",
+        frame_md(rets.corr(), digits=2),
+        "",
+        "Decimals: 0.12 = 12%. risk_share sums to 1. The weights are yours; nothing here "
+        "suggests one.",
+    ]
+    return "\n".join(lines)
 
 
 def _risk_report(window: int, period: str) -> str:
@@ -235,8 +350,22 @@ def _risk_report(window: int, period: str) -> str:
 if __name__ == "__main__":
     import argparse
 
-    p = argparse.ArgumentParser(description="Risk facts for config/holdings.yaml (network).")
+    p = argparse.ArgumentParser(
+        description="Risk facts for config/holdings.yaml, or for weight sets you give (network)."
+    )
     p.add_argument("--window", type=int, default=TRADING_DAYS, help="trading days of returns")
     p.add_argument("--period", default="2y", help="yfinance history to download")
+    p.add_argument(
+        "--mix",
+        action="append",
+        default=[],
+        help='weights to replay, e.g. "SMH=30,SKYY=35,IBB=35" (CASH allowed); repeat to compare',
+    )
+    p.add_argument(
+        "--no-current", action="store_true", help="leave holdings.yaml out of a --mix comparison"
+    )
     args = p.parse_args()
-    print(_risk_report(args.window, args.period))
+    if args.mix:
+        print(_mix_report(args.mix, not args.no_current, args.window, args.period))
+    else:
+        print(_risk_report(args.window, args.period))

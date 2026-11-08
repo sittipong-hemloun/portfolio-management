@@ -80,6 +80,9 @@ jupyter lab notebooks/cio_analysis.ipynb          # charts
 make app                                          # Streamlit dashboard: holdings + evidence pack, localhost:8501
 make outcomes                                     # what every recorded pick (picks.json) did since -> data/outcomes.*
 make holdings                                     # risk of the current holdings mix (vol, risk share, drawdown)
+make holdings MIX="SMH=30,SKYY=35,IBB=35"         # what-if: the same facts for weights you choose (CASH allowed)
+make watch                                        # which config/watch.yaml conditions hold on the latest close
+make base-rates WHEN="drawdown_252d<-0.3"         # what happened next, historically, after that condition began
 ```
 
 Past runs live in `analysis/runs/<date>/` and are never overwritten — don't quote

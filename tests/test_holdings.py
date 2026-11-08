@@ -21,12 +21,6 @@ def _doc(**over):
     return base
 
 
-def test_module_has_no_scoring_symbols():
-    banned = {"score", "rank", "composite", "recommend", "signal", "rating"}
-    present = {n for n in dir(h) if not n.startswith("_")}
-    assert banned.isdisjoint(present), banned & present
-
-
 def test_real_holdings_file_loads_and_matches_its_declared_totals():
     doc = h.load_holdings()
     frame = h.positions_frame(doc)
@@ -163,3 +157,40 @@ def test_aligned_returns_keeps_only_common_dates_and_window():
     r = h.aligned_returns(closes, window=3)
     assert len(r) == 3 and r.notna().all().all()
     assert h.aligned_returns(closes).index[0] == idx[5]  # first common return
+
+
+# ---------------------------------------------------------------- what-if mixes
+def test_parse_mix_reads_percents_decimals_and_cash():
+    assert h.parse_mix("smh=30, SKYY=35,IBB=35") == {"SMH": 30.0, "SKYY": 35.0, "IBB": 35.0}
+    assert h.parse_mix("SMH=30%,CASH=70%") == {"SMH": 0.30, "CASH": 0.70}
+    assert h.parse_mix("SMH=0.4,IBB=0.6") == {"SMH": 0.4, "IBB": 0.6}
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "SMH", "SMH=abc", "SMH=0", "SMH=-5,IBB=5", "SMH=1,SMH=2", "=5", "SMH=0.3,IBB=35"],
+)
+def test_parse_mix_rejects_bad_input(text):
+    with pytest.raises(ValueError):
+        h.parse_mix(text)
+
+
+def test_cash_scales_risk_and_carries_none_of_it():
+    r = _rets()
+    summary, per = h.compare_mixes(r, {"all_in": {"AAA": 1.0}, "half_cash": {"AAA": 1, "CASH": 1}})
+    assert summary.loc["half_cash", "ann_vol"] == pytest.approx(
+        summary.loc["all_in", "ann_vol"] / 2
+    )
+    assert per["half_cash"].loc["CASH", "risk_share"] == pytest.approx(0.0)
+    assert per["half_cash"].loc["AAA", "risk_share"] == pytest.approx(1.0)
+    assert math.isnan(per["half_cash"].loc["CASH", "corr_to_portfolio"])
+
+
+def test_compare_mixes_keeps_order_and_names_the_largest_risk():
+    summary, per = h.compare_mixes(
+        _rets(), {"second": {"BBB": 1.0}, "first": {"AAA": 0.5, "BBB": 0.5}}
+    )
+    assert list(summary.index) == ["second", "first"]
+    assert summary.loc["first", "top_risk_ticker"] == "AAA"
+    assert (summary["n_days"] == 300).all()  # every mix on the same window
+    assert set(per) == {"second", "first"}

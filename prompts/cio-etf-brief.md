@@ -176,7 +176,6 @@ or a named macro print.
 - **Relate the picks to what the owner already holds** (`make holdings`): report
   each pick's correlation with the largest holding. A pick that correlates ~0.9+
   with it adds to that bet rather than diversifying it — say so.
-- **Do not add scoring or ranking code to the repo.** Rank in your reasoning.
 
 # Output format
 

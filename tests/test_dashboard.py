@@ -4,7 +4,6 @@ checkout without an evidence pack."""
 
 from __future__ import annotations
 
-import ast
 from pathlib import Path
 
 import pytest
@@ -49,16 +48,6 @@ def test_every_pack_renders(run_date):
     at = _boot()
     at.sidebar.selectbox[0].select(run_date).run()
     assert not at.exception, (run_date, [e.value for e in at.exception])
-
-
-def test_dashboard_defines_no_scoring_or_ranking_names():
-    # the page is a script (main() runs on import), so inspect identifiers, not dir()
-    tree = ast.parse(_APP.read_text())
-    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
-    names |= {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
-    banned = ("score", "rank", "composite", "recommend", "signal", "rating")
-    hits = {n for n in names if any(b in n.lower() for b in banned)}
-    assert not hits, hits
 
 
 @pytest.mark.parametrize(

@@ -1,0 +1,43 @@
+# Conditions you want to be told about. Pure data — add, remove or change freely.
+# `make watch` reports whether each holds on the latest close (and in the last few
+# closes). It never decides anything; the conditions and what you do about them are yours.
+#
+# when: close_above | close_below            (needs level: a price)
+#       close_above_sma200 | close_below_sma200
+#       breadth_above | breadth_below        (needs level: 0-1, est_eps_up90_1y_share
+#                                             from the latest evidence pack)
+
+conditions:
+# re-entry / re-qualify levels named in analysis/runs/2026-11-08/REPORT.md
+- ticker: SKYY
+  when: close_above
+  level: 155.76
+  note: "REPORT 2026-11-08: entry trigger (broken pivot)"
+- ticker: SMH
+  when: close_above_sma200
+  note: "REPORT 2026-11-08: trend veto lifts"
+- ticker: URA
+  when: close_above_sma200
+  note: "REPORT 2026-11-08: uranium trend re-qualifies (price)"
+- ticker: URA
+  when: breadth_above
+  level: 0.50
+  note: "REPORT 2026-11-08: uranium re-qualifies (estimate revisions)"
+# stop levels named in the same REPORT
+- ticker: SKYY
+  when: close_below
+  level: 135.23
+  note: "REPORT 2026-11-08: stop"
+- ticker: IBB
+  when: close_below
+  level: 196.04
+  note: "REPORT 2026-11-08: stop"
+- ticker: PHO
+  when: close_below
+  level: 69.16
+  note: "REPORT 2026-11-08: stop"
+# owner's plan (2026-11-08, path 2): IBB limit-buy zone named in the REPORT
+- ticker: IBB
+  when: close_below
+  level: 212.00
+  note: "REPORT 2026-11-08: top of the IBB entry zone (206-212)"

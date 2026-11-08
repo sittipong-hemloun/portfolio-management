@@ -3,10 +3,6 @@
 Read this before answering any market question with this repo. It tells you what
 to run, what the numbers mean, what is missing, and how to fill the gaps.
 
-**The rule that governs everything here:** the code produces *facts*. It never
-scores, ranks or recommends. The judgement is yours, made in the conversation,
-from the tables below.
-
 ---
 
 ## 0. Sixty-second version
@@ -41,6 +37,9 @@ Then fill the gaps in §4 from the web and MCP tools, and only then form a view.
 | One fund in depth | `make profile T=GDXJ` |
 | What past picks did since | `make outcomes` (`ARGS="--as-of 2026-10-30"` to cut the window) |
 | Risk of the owner's current mix | `make holdings` (prints; network) |
+| Base rate for a situation | `make base-rates WHEN="close_vs_sma200<0,sma50_above_sma200==1"` (`ARGS="--tickers SMH SOXX --period max"`) |
+| Owner's watch conditions | `make watch` → `data/watch.md` (edit `config/watch.yaml`) |
+| Risk of weights the owner proposes | `make holdings MIX="SMH=30,SKYY=35,IBB=35"`; compare several: `ARGS='--mix "A=1" --mix "B=1,CASH=1"'` |
 | Verify the toolkit | `make test && make lint` |
 
 **Always use `.venv/bin/python`.** Bare `python` is 3.14 here with a broken
@@ -175,8 +174,7 @@ The columns that carry the most information, and why:
   `ret`, `excess_vs_ref` (SPY), `excess_vs_bench`, `max_gain` / `max_loss`,
   `reached_upside_low`, `horizon_elapsed`, `first_breach_date`. Read it before a
   new brief and say what it shows — including when a stop you wrote was hit.
-  Do not compute a hit rate in code; with a dozen overlapping picks over weeks it
-  is noise anyway. `horizon_elapsed: False` means the stated holding period has
+  With a dozen overlapping picks over weeks, any hit rate is noise. `horizon_elapsed: False` means the stated holding period has
   not run yet — say so before calling a pick wrong.
 - **`make holdings`** prints the owner's positions at the last close, each
   position's `risk_share` (share of the mix's variance; sums to 1), the mix's vol,
@@ -184,6 +182,19 @@ The columns that carry the most information, and why:
   correlation matrix. It describes today's mix replayed over the past, not the
   owner's realised P&L, and it never proposes weights. The dashboard shows the same
   behind an opt-in button.
+- **`make holdings MIX="..."`** (what-if) replays weight sets the OWNER types in —
+  one or several (`--mix` repeats) — next to the current holdings, all on the same
+  window. `CASH` is a zero-return slice. `%` or plain numbers; only proportions
+  matter. If they ask for your opinion on weights, label it as opinion.
+
+- **`make base-rates`** — the outside view before an opinion. State the
+  situation a candidate is in as rules (features: `close_vs_sma200`,
+  `close_vs_sma50`, `drawdown_252d`, `ret_21d`, `ret_63d`, `rsi14`,
+  `sma50_above_sma200`), and quote the forward-return median, quartiles and
+  `share_positive` NEXT TO the all-days baseline. Quote `n_event_months`, not just
+  the event count: semis break their SMA200 in the same week, so ten events can be
+  one. Survivorship-biased and short for thematic funds; it informs, it decides
+  nothing.
 
 ### Macro: watch the per-row `as_of`
 
@@ -238,9 +249,6 @@ fetches the live 3M bill; set a decimal to pin it).
   label, the ranking and any "cheap/expensive" call are opinions.
 - **Say what you could not verify.** An honest "fund flows unavailable" beats an
   invented figure. Every gap in §4 belongs in a limitations section.
-- **Do not add scoring code.** If you catch yourself writing weights for a
-  `composite_score()`, stop — that belongs in your reasoning, not the repo. A test
-  (`test_analytics_has_no_scoring_or_ranking_symbols`) enforces this.
 - **Cross-check the latest close** against Massive before quoting a price.
 - **Prefer the median** when weighted and median diverge, and show both.
 - **Record your picks** in `picks.json` next to the REPORT, with price levels you

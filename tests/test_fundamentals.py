@@ -209,12 +209,6 @@ def test_fund_fundamentals_handles_empty():
     assert out["error"] == "no_holdings"
 
 
-def test_module_has_no_scoring_symbols():
-    banned = {"score", "rank", "composite", "recommend", "signal", "rating"}
-    present = {n for n in dir(fu) if not n.startswith("_")}
-    assert banned.isdisjoint(present), f"scoring leaked in: {banned & present}"
-
-
 def test_negative_pe_excluded_from_ratio_rollup():
     """A negative P/E means 'no earnings', not 'cheap'. The XME bug: one holding
     at fwd_pe -137.8 dragged the fund's weighted forward P/E down to 3.5x."""

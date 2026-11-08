@@ -48,6 +48,12 @@ a Claude session does the analysis.
 - **Correlation output** — `correlation_1y.csv` per pack + `nearest_fund_*`.
   Hierarchical cluster order (HRP-style) skipped: it would add scipy.
 
+- **Base rates (outside view)** (2026-11-08) — `src/base_rates.py`: episode starts of a
+  stated condition across every fund's history, forward-return stats next to an
+  all-days baseline, with distinct event months as the honest sample size.
+- **Owner tools** — `make holdings MIX=...` (what-if risk of weights the owner types)
+  and `make watch` (`config/watch.yaml` conditions; weekly scheduled task).
+
 ## Considered, deliberately skipped
 
 - **Full backtest engine / walk-forward** — out of scope; `as_of` is enough to
@@ -56,7 +62,8 @@ a Claude session does the analysis.
   this toolkit + MCP covers it; agents would add moving parts, not signal.
 - **RAG over filings** — MCP (`bigdata`, FMP) + WebSearch already cover unstructured.
 - **polars / Dask** — 59 rows; pandas is fine.
-- **A `composite_score`** — the whole point is that judgement stays with the analyst.
+- **A `composite_score`** — skipped while judgement was kept out of code. That rule was
+  lifted on 2026-11-08 at the owner's request; revisit if a score is wanted.
 
 ## Still open (not yet done)
 

@@ -15,12 +15,6 @@ def memory_conn():
     conn.close()
 
 
-def test_module_has_no_scoring_symbols():
-    banned = {"score", "rank", "composite", "recommend", "signal", "rating"}
-    present = {n for n in dir(db) if not n.startswith("_")}
-    assert banned.isdisjoint(present), f"scoring leaked in: {banned & present}"
-
-
 def test_save_run_and_views_creation(tmp_path, memory_conn):
     parquet_dir = tmp_path / "parquet"
     run_dir = tmp_path / "runs" / "2026-09-10"

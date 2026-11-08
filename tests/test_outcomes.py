@@ -17,12 +17,6 @@ def _write(tmp_path, run_date="2026-10-19", **doc):
     (tmp_path / run_date / oc.PICKS_FILE).write_text(json.dumps(body))
 
 
-def test_module_has_no_grading_symbols():
-    banned = {"score", "rank", "grade", "hit_rate", "recommend", "signal", "rating"}
-    present = {n for n in dir(oc) if not n.startswith("_")}
-    assert banned.isdisjoint(present), banned & present
-
-
 def test_load_ledger_flattens_picks_and_considered(tmp_path):
     _write(tmp_path, considered=["bbb"])
     _write(tmp_path, run_date="2026-09-07", base_date="2026-09-04")

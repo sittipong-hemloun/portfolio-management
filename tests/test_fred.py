@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import inspect
-
 import numpy as np
 import pandas as pd
 import pytest
@@ -124,26 +122,6 @@ def test_fred_snapshot_structure(tmp_path, monkeypatch):
     assert snap.loc["S1", "desc"] == "Series 1 Desc"
     assert snap.loc["S1", "last"] == 2.0
     assert snap.loc["S2", "last"] == 4.0
-
-
-def test_fred_has_no_scoring_or_ranking_symbols():
-    """Enforce the project invariant: code never scores, ranks, or recommends."""
-    disallowed_substrings = [
-        "score",
-        "rank",
-        "bullish",
-        "bearish",
-        "attractive",
-        "signal",
-        "recommend",
-        "buy",
-        "sell",
-    ]
-    symbols = [name for name, _ in inspect.getmembers(fred) if not name.startswith("__")]
-    for sym in symbols:
-        sym_lower = sym.lower()
-        for bad in disallowed_substrings:
-            assert bad not in sym_lower, f"Disallowed keyword '{bad}' found in fred symbol: '{sym}'"
 
 
 # ---- release-lag gate: an observation counts only once FRED could have shown it

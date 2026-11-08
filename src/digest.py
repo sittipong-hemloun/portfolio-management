@@ -258,7 +258,7 @@ def frame_md(df: pd.DataFrame, digits: int = 4) -> str:
     label = df.index.name or ""
     cols = [str(c) for c in df.columns]
     lines = [f"| {label} | " + " | ".join(cols) + " |", "|" + "---|" * (len(cols) + 1)]
-    for idx, row in df.iterrows():
+    for idx, row in df.astype(object).iterrows():  # object keeps ints as ints
         cells = [
             "" if pd.isna(v) else f"{v:.{digits}f}" if isinstance(v, float) else str(v) for v in row
         ]

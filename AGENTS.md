@@ -17,22 +17,6 @@ It does **not** analyze them.
 action.** `src/fundamentals.py` is the module that answers "is the industry
 growing?" — lead with it. Technicals are a veto and a timing tool, not a driver.
 
-## The one rule
-
-**Code fetches and computes facts. It never scores, ranks, labels, or recommends.**
-
-- Allowed in code: downloads, and math that is the same for everyone (RSI, SMA,
-  returns %, drawdown, ATR, ratio spreads, mechanical swing pivots, factual
-  crossover dates).
-- Not allowed in code: composite scores, weighted rankings, "bullish / cheap /
-  attractive" labels, sorting the universe by a quality metric, buy/sell logic.
-  All of that is the analyst's / Codex's job, done from the tables at runtime.
-- If you catch yourself writing magic-number weights or a `*_score()` function,
-  stop — that belongs in the conversation, not the repo.
-
-A prior `screener.py` had a `composite_score()` with hand-tuned weights; it was
-removed on purpose. Do not reintroduce that pattern.
-
 ## Environment — read before running anything
 
 - **Always use `.venv/bin/python`**, never bare `python`. Bare `python` on this
@@ -63,6 +47,9 @@ make nb          # execute notebooks/cio_analysis.ipynb headless
 make app         # Streamlit dashboard -> http://localhost:8501 (holdings + evidence pack)
 make outcomes    # realised returns + level breaches of every recorded pick -> data/outcomes.*
 make holdings    # risk facts of config/holdings.yaml at the last close (network, prints only)
+make holdings MIX="SMH=30,SKYY=35,IBB=35"   # what-if: same facts for weights YOU type (CASH ok)
+make watch       # does each config/watch.yaml condition hold on the latest close? -> data/watch.md
+make base-rates WHEN="close_vs_sma200<0,sma50_above_sma200==1"   # what happened next, historically
 ```
 
 `make brief` is the entry point for any analysis. It writes a dated folder under
@@ -100,13 +87,16 @@ Direct equivalents if `make` is unavailable: `.venv/bin/python -m pytest`,
 | `src/digest.py` | `facts_digest()` / `macro_digest()` → compact markdown + a units legend, for pasting into a prompt. `METRIC_LEGEND` is the source of truth for column meanings. |
 | `src/runmeta.py` | provenance stamp (utc time, lib versions, git sha, `git_dirty`, `as_of`) written as a `.meta.json` sidecar next to every artifact. |
 | `src/dashboard.py` | **web view** (`make app`, Streamlit). Display only: broker positions + the selected evidence pack. Never scores or ranks. |
-| `src/holdings.py` | owner's broker positions from `config/holdings.yaml` + arithmetic on them (value, P&L, weight) + `portfolio_risk()`: vol, per-position risk share, drawdown of the CURRENT mix replayed over past returns. Facts only — never a target weight. |
+| `src/holdings.py` | owner's broker positions from `config/holdings.yaml` + arithmetic on them (value, P&L, weight) + `portfolio_risk()`: vol, per-position risk share, drawdown of the CURRENT mix replayed over past returns. `compare_mixes()` / `--mix` replays weight sets the owner types in. Facts only — never a target weight. |
 | `src/outcomes.py` | **pick ledger.** Reads `analysis/runs/<date>/picks.json` (the analyst's recorded picks, ranges, stop / invalidation levels) and measures what prices did afterwards: return vs SPY and benchmark, max gain / loss, level breaches. No grade, no hit rate. |
+| `src/base_rates.py` | **outside view.** For a condition stated as rules on causal daily features, finds every episode start in each fund's history and reports forward-return statistics next to an all-days baseline, with the number of distinct event months. Survivorship-biased (today's funds); not a forecast. |
+| `src/watch.py` | checks the owner's `config/watch.yaml` conditions (price / SMA200 / breadth vs a level) on the latest close and the last few closes. Reports, never decides. A weekly scheduled task runs it. |
 | `src/runs.py` | discover + load completed `analysis/runs/<date>/` packs; `facts_history()` for one metric across runs. Read-only. |
 | `src/db.py` | **local analytics engine.** DuckDB SQL execution over Parquet fact tables stored under `data/parquet/`. |
 | `src/fred.py` | FRED series listed in `run.yaml` `fred_series`, merged into `macro.snapshot`. Keyless public CSV via `curl_cffi`, or the official API when `FRED_API_KEY` is set. Cache under `data/.cache/fred/`. |
 | `src/data_fetcher.py` | generic OHLCV downloader + disk cache. General-purpose, not ETF-specific. |
 | `config/watchlist.yaml` | **editable ETF list** — pure data, `ticker` + your tags. Edit freely, no code change. |
+| `config/watch.yaml` | **the owner's watch conditions** — ticker, comparison, level, note. Pure data. |
 | `config/holdings.yaml` | **what the owner actually holds** — hand-recorded positions (shares, avg cost) from the broker app, dated `as_of`. Read by `src/holdings.py` / the dashboard only. |
 | `config/run.yaml` | run parameters — periods, windows, RRG settings, benchmarks, macro proxies, cache TTL. |
 | `config/etf_universe.py` | thin YAML loader exposing `ETF_UNIVERSE`, `RUN_CONFIG`, `universe_tickers()`, `BENCHMARKS`, `MACRO_PROXIES`. |
@@ -120,7 +110,7 @@ Direct equivalents if `make` is unavailable: `.venv/bin/python -m pytest`,
 - A REPORT's picks belong in `picks.json` beside it (schema: `src/outcomes.py`
   docstring). Write it when the REPORT is written; `brief --force` never deletes it.
   Read `make outcomes` before a new brief — past picks are the only evidence of
-  whether the process works. Never turn it into a score in code.
+  whether the process works.
 - Watchlist rows may carry `leverage` (2, -1 ...) and `underlying`; those rows get
   `letf_*` facts (return vs L x underlying, split into path effect and costs, plus
   the yearly variance drag). `underlying` can be a proxy — URAA's index blends URA
@@ -199,7 +189,6 @@ Direct equivalents if `make` is unavailable: `.venv/bin/python -m pytest`,
 
 ## Off-limits without explicit instruction
 
-- Adding any scoring / ranking / recommendation logic to `src/`.
 - Rewriting the dependency workflow (venv + `requirements.txt`).
 - Committing anything under `data/` or `.venv/`.
 - Deleting or reordering `config/watchlist.yaml` entries — that list is the

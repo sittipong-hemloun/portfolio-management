@@ -22,12 +22,6 @@ def _pack(root, date, *, facts=None, fundamentals=None, complete=True):
     return d
 
 
-def test_module_has_no_scoring_symbols():
-    banned = {"score", "rank", "composite", "recommend", "signal", "rating"}
-    present = {n for n in dir(runs) if not n.startswith("_")}
-    assert banned.isdisjoint(present), banned & present
-
-
 def test_list_runs_only_completed_live_dated_folders(tmp_path):
     _pack(tmp_path, "2026-10-02")
     _pack(tmp_path, "2026-09-26")

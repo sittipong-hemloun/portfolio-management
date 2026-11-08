@@ -3,7 +3,7 @@ PY := .venv/bin/python
 PIP := .venv/bin/pip
 T ?= URNM
 
-.PHONY: help setup test lint fmt brief macro collect fundamentals profile nb clean query sync-db app outcomes holdings
+.PHONY: help setup test lint fmt brief macro collect fundamentals profile nb clean query sync-db app outcomes holdings watch base-rates
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -45,8 +45,14 @@ profile: ## deep profile one ETF:  make profile T=XBI  (ARGS="--as-of 2026-06-30
 outcomes: ## realised returns + level breaches of every analysis/runs/*/picks.json -> data/outcomes.*
 	$(PY) src/outcomes.py $(ARGS)
 
-holdings: ## risk facts of config/holdings.yaml at the last daily close (network, prints only)
-	$(PY) src/holdings.py $(ARGS)
+base-rates: ## outside view: make base-rates WHEN="close_vs_sma200<0,sma50_above_sma200==1"
+	$(PY) src/base_rates.py --when "$(WHEN)" $(ARGS)
+
+watch: ## check config/watch.yaml conditions against recent closes -> data/watch.md
+	$(PY) src/watch.py $(ARGS)
+
+holdings: ## risk of config/holdings.yaml; what-if: make holdings MIX="SMH=30,SKYY=35,IBB=35"
+	$(PY) src/holdings.py $(if $(MIX),--mix "$(MIX)") $(ARGS)
 
 nb: ## execute notebooks/cio_analysis.ipynb headless
 	cd notebooks && ../$(PY) -m jupyter nbconvert --to notebook --execute --inplace \
