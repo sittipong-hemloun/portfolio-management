@@ -248,9 +248,10 @@ def business_gate(
 
     `fund_cov` = share of the fund the look-through sees; `lookthru_quality` tiers it
     (`fund_cov_ok` / `fund_cov_weak`). `metric_lo` is the worst case: the unseen part
-    grows at the worst constituent growth in the pack (floored at 0 from above, i.e.
-    never better than flat). With `on_low_coverage: unknown`, an `unreliable` tier makes
-    the business status `unknown`; with `warn` (default) the status is unchanged.
+    grows at the worst consensus growth among the fund's own visible holdings (that
+    row's constituents; floored at 0 from above, i.e. never better than flat). With
+    `on_low_coverage: unknown`, an `unreliable` tier makes the business status
+    `unknown`; with `warn` (default) the status is unchanged.
     """
     g, c = "est_rev_growth_1y_lookthru", "est_rev_growth_1y_lookthru_cov"
     row, via = ticker, None
@@ -777,8 +778,8 @@ def clusters(tickers: list[str], corr: pd.DataFrame | None, rho: float) -> dict[
 def concentration(weights: Mapping[str, float], cluster_of: Mapping[str, int]) -> dict:
     """Cluster exposure of a mix. `weights` are percent of the account (CASH ignored; a ticker
     without a cluster id is its own). Returns cluster_pct {id: pct}, members {id: [tickers]},
-    max_cluster_pct and enb = 1 / sum(share of the invested part)^2 (NaN when nothing is
-    invested)."""
+    max_cluster_pct, invested_pct (sum of cluster_pct) and enb = 1 / sum(share of the
+    invested part)^2 (NaN when nothing is invested)."""
     pct: dict[int, float] = {}
     members: dict[int, list[str]] = {}
     nxt = max(cluster_of.values(), default=-1) + 1
@@ -796,6 +797,7 @@ def concentration(weights: Mapping[str, float], cluster_of: Mapping[str, int]) -
         "cluster_pct": pct,
         "members": members,
         "max_cluster_pct": max(pct.values(), default=0.0),
+        "invested_pct": invested,
         "enb": enb,
     }
 
@@ -807,23 +809,25 @@ def apply_cluster_cap(
     total_usd: float,
     prices: Mapping[str, float],
 ) -> pd.DataFrame:
-    """Theme cap. With `on_cluster_cap == "wait"`, walk the ADD rows in index order: an ADD
-    whose cluster total would be above `max_cluster_pct` becomes WAIT (effective = to =
-    current, gap 0, no trade, reason `cluster_cap` added and made primary). The total counts
-    the effective_pct of the cluster's HOLD / FROZEN / TRIM rows, the ADDs already accepted
-    earlier in the walk, and the current_pct of ADDs not yet reached, plus this ADD's own
-    effective_pct (so the first ADD that fits stays, the one that tips it over waits). Held positions already over the cap are not trimmed. The CASH row is recomputed.
-    "warn" returns `acts` unchanged. `total_usd` / `prices` are unused: a WAIT trades nothing."""
+    """Theme cap. With `on_cluster_cap == "wait"`, walk the ADD rows in the `acts` index
+    order — held positions first (holdings.yaml order), then targets not held (target.yaml
+    order), as `effective_targets` builds it: an ADD whose cluster total would be above
+    `max_cluster_pct` becomes WAIT (effective = to = current, gap 0, no trade, reason
+    `cluster_cap` added and made primary). The total is post-trade: every non-ADD row of
+    the cluster at its `to_pct` (HOLD / FROZEN / WAIT at current, TRIM / SELL at effective),
+    the ADDs already accepted earlier in the walk at their `to_pct` (= effective), the ADDs
+    not yet reached at current_pct, plus this ADD's own effective_pct (so the first ADD that
+    fits stays, the one that tips it over waits). Held positions already over the cap are
+    not trimmed. The CASH row is recomputed. "warn" returns `acts` unchanged.
+    `total_usd` / `prices` are unused: a WAIT trades nothing."""
     if rules.on_cluster_cap != "wait":
         return acts
     out = acts.copy()
     tick = [t for t in out.index if t != "CASH"]
     changed = False
     adds = [t for t in tick if out.loc[t, "action"] == "ADD"]
-    # running per-ticker weight: ADDs not yet reached sit at their current weight
-    running = {
-        str(t): float(out.loc[t, "current_pct" if t in adds else "effective_pct"]) for t in tick
-    }
+    # running post-trade weight per ticker: ADDs not yet reached sit at their current weight
+    running = {str(t): float(out.loc[t, "current_pct" if t in adds else "to_pct"]) for t in tick}
     for t in adds:
         cid = cluster_of.get(str(t))
         if cid is None:
@@ -1027,8 +1031,9 @@ def staleness_warnings(
     one per dust position (`dust` = ticker -> value_usd); one per `low_coverage` entry
     (pre-formatted by the caller); one per condition error. `fundamentals_from` =
     (latest pack date, pack the business facts came from) when they differ: one warning
-    right after the pack age / no-fundamentals lines. `concentration_notes` (pre-formatted
-    by `concentration_notes()`) come last.
+    right after the pack age / no-fundamentals lines, with the fundamentals pack's age in
+    calendar days vs `price_date`, flagged above `rules.max_pack_age_days`.
+    `concentration_notes` (pre-formatted by `concentration_notes()`) come last.
     Empty list when nothing is stale.
     """
     out: list[str] = []
@@ -1075,7 +1080,14 @@ def staleness_warnings(
         out.append("; ".join(skipped_packs))
     if fundamentals_from is not None:
         latest, used = fundamentals_from
-        out.append(f"latest pack {latest} has no usable fundamentals; business facts from {used}")
+        age = _age_days(price_date, used)
+        line = (
+            f"latest pack {latest} has no usable fundamentals; "
+            f"business facts from {used} ({age} days vs prices {price_date})"
+        )
+        if age > rules.max_pack_age_days:
+            line += f" — older than max_pack_age_days {rules.max_pack_age_days}"
+        out.append(line)
     if missing_from_watchlist:
         out.append(
             "ไม่อยู่ใน config/watchlist.yaml (ไม่มีข้อมูล gate): " + ", ".join(missing_from_watchlist)
@@ -1106,21 +1118,35 @@ def concentration_notes(
     cluster_of: Mapping[str, int],
 ) -> list[str]:
     """Warnings from the concentration of the rule-implied mix (`rule_conc` = `concentration`
-    of it): too few bets, a cluster still above the cap (held, not trimmed), and each ADD the
-    cap turned into WAIT (`acts_before` vs `acts_after`)."""
+    of it): too few bets (ENB shown with the invested %), a cluster still above the cap
+    (held only: not trimmed; with ADDs in it: the ADDs the cap left standing, e.g. under
+    `on_cluster_cap: warn`), and each ADD the cap turned into WAIT (`acts_before` vs
+    `acts_after`)."""
     out: list[str] = []
     members: Mapping[int, list[str]] = rule_conc["members"]
     enb = rule_conc["enb"]
     if np.isfinite(enb) and enb < rules.min_bets:
+        invested = float(rule_conc.get("invested_pct", sum(rule_conc["cluster_pct"].values())))
         out.append(
-            f"จำนวน bet อิสระของพอร์ตตามกฎ (ENB) = {enb:.2f} ต่ำกว่า min_bets {rules.min_bets:g}: "
-            "ตัวที่ถืออยู่ขยับไปทางเดียวกัน"
+            f"จำนวน bet อิสระของพอร์ตตามกฎ (ENB) = {enb:.2f} of {invested:.1f}% invested "
+            f"ต่ำกว่า min_bets {rules.min_bets:g}: ตัวที่ถืออยู่ขยับไปทางเดียวกัน"
         )
     for cid, pct in rule_conc["cluster_pct"].items():
         if pct > rules.max_cluster_pct + _EPS:
+            adds = [
+                m
+                for m in members[cid]
+                if m in acts_after.index and acts_after.loc[m, "action"] == "ADD"
+            ]
+            if not adds:
+                why = "ถืออยู่แล้ว ไม่ได้สั่งขาย"
+            elif rules.on_cluster_cap == "warn":
+                why = f"รวม ADD {', '.join(adds)}; on_cluster_cap: warn จึงไม่ได้เปลี่ยนเป็น WAIT"
+            else:  # the cap counts post-trade weights: a HOLD below its target sits at current
+                why = f"รวม ADD {', '.join(adds)}; ผ่านเพดานเมื่อนับน้ำหนักหลังเทรด"
             out.append(
                 f"ธีมเดียวกัน ({', '.join(members[cid])}) รวม {pct:.1f}% เกินเพดาน "
-                f"{rules.max_cluster_pct:g}% (ถืออยู่แล้ว ไม่ได้สั่งขาย)"
+                f"{rules.max_cluster_pct:g}% ({why})"
             )
     for t in acts_after.index:
         if t == "CASH":
@@ -1192,7 +1218,8 @@ _EXPLAIN = {
         "ตัวเลขเป็นสัดส่วน (0.099 = 9.9%), cross_days เป็นจำนวนวันทำการ, "
         "flip = สิ่งที่ต้องเปลี่ยนจึงจะผ่าน; "
         "lookthru_quality = look-through เห็นกองกี่ส่วน (ok / weak / unreliable) และ "
-        "metric_lo = กรณีแย่สุด: ส่วนที่มองไม่เห็นโตเท่าตัวที่แย่สุดใน pack (ไม่ดีกว่า 0)"
+        "metric_lo = กรณีแย่สุด: ส่วนที่มองไม่เห็นโตเท่าตัวที่แย่สุดในกองนั้น "
+        "(holdings ที่เห็น; ไม่ดีกว่า 0)"
     ),
     2: (
         "กองใน watchlist ที่ผ่าน gate ทั้งสองข้อ และยังไม่ได้ถือหรืออยู่ในเป้า "
@@ -1233,9 +1260,18 @@ def review_md(
     risk_per_mix: Mapping[str, pd.DataFrame] | None,
     conds: Mapping[tuple[str, str], dict] | None = None,
     concentration_per_mix: Mapping[str, Mapping] | None = None,
+    fundamentals_date: str | None = None,
 ) -> str:
-    """The port-review page (spec section 10). Facts and rule results; no choices."""
+    """The port-review page (spec section 10). Facts and rule results; no choices.
+
+    `fundamentals_date` = the pack the business facts came from (default `pack_date`);
+    Section 6 names it, and both dates when it differs from `pack_date`."""
     from digest import frame_md
+
+    fund_date = fundamentals_date or pack_date
+    fund_src = fund_date or "ไม่มี"
+    if fund_date and pack_date and fund_date != pack_date:
+        fund_src = f"{fund_date} (pack ล่าสุด {pack_date} ไม่มีข้อมูลพื้นฐานที่ใช้ได้)"
 
     L: list[str] = ["# Port review", ""]
     L += [
@@ -1296,8 +1332,13 @@ def review_md(
             if rows:
                 tbl = pd.DataFrame(rows).set_index("cluster")
                 L += [frame_md(tbl, digits=1), ""]
+            invested = float(c.get("invested_pct", sum(c["cluster_pct"].values())))
             enb = f"{c['enb']:.2f}" if np.isfinite(c["enb"]) else "n/a"
-            L += [f"- max cluster: {c['max_cluster_pct']:.1f}%", f"- ENB: {enb}", ""]
+            L += [
+                f"- max cluster: {c['max_cluster_pct']:.1f}%",
+                f"- ENB: {enb} of {invested:.1f}% invested",
+                "",
+            ]
     if risk_summary is None:
         L += ["ไม่ได้คำนวณ risk ในรอบนี้ (risk was not computed).", ""]
     else:
@@ -1311,8 +1352,7 @@ def review_md(
         _EXPLAIN[6],
         "",
         "- แหล่งราคาเดียว: yfinance (ตรวจปิดล่าสุดกับแหล่งอื่นก่อนอ้างราคา)",
-        f"- pack coverage: ข้อมูลพื้นฐานมาจาก pack {pack_date or 'ไม่มี'}; "
-        "กองที่ไม่อยู่ใน pack จะเป็น gate unknown",
+        f"- pack coverage: ข้อมูลพื้นฐานมาจาก pack {fund_src}; กองที่ไม่อยู่ใน pack จะเป็น gate unknown",
         "- กอง leverage ใช้ผ่าน underlying (proxy) ไม่ใช่ตัวกองเอง",
         "- replay ≠ forecast: ความเสี่ยงย้อนหลังไม่ใช่การพยากรณ์",
         "",
@@ -1417,9 +1457,8 @@ def main(argv: list[str] | None = None) -> int:
     conds = evaluate_conditions(target, closes, breadth, pack_date)
     eff = effective_targets(cur, target, gates, conds)
     act0 = actions(eff, prices, total, rules.band_pp)
-    mix_in = {t for m in extra_mixes.values() for t in m if t != holdings.CASH}
-    cl_tickers = list(dict.fromkeys([*held, *targeted, *sorted(mix_in)]))
-    cluster_of = clusters(cl_tickers, corr, rules.cluster_rho)
+    # the cap clusters held + targeted only: a --mix ticker must not bridge two clusters
+    cluster_of = clusters(list(dict.fromkeys([*held, *targeted])), corr, rules.cluster_rho)
     act = apply_cluster_cap(act0, cluster_of, rules, total, prices)
 
     section1 = held + [t for t in targeted if t not in held]
@@ -1445,10 +1484,15 @@ def main(argv: list[str] | None = None) -> int:
     if unpriced:
         print(f"no price history for {unpriced}", file=sys.stderr)
         return 1
-    conc_per_mix = {
-        k: concentration({t: w for t, w in m.items() if t != holdings.CASH}, cluster_of)
-        for k, m in mixes.items()
-    }
+    # Section 5 display: current / rule-implied use the cap's clusters; each --mix is
+    # clustered on its own, among its tickers and the held + targeted ones
+    conc_per_mix = {}
+    for k, m in mixes.items():
+        own = {t: w for t, w in m.items() if t != holdings.CASH}
+        cof = cluster_of
+        if k in extra_mixes:
+            cof = clusters(list(dict.fromkeys([*held, *targeted, *own])), corr, rules.cluster_rho)
+        conc_per_mix[k] = concentration(own, cof)
     risk_summary = risk_per_mix = None
     if risk_tickers:
         rets = holdings.aligned_returns(closes[risk_tickers], ta.TRADING_DAYS)
@@ -1505,6 +1549,7 @@ def main(argv: list[str] | None = None) -> int:
         risk_per_mix=risk_per_mix,
         conds=conds,
         concentration_per_mix=conc_per_mix,
+        fundamentals_date=fund_run.date if fund_run is not None else None,
     )
     stem = Path(args.stem or _ROOT / "data" / "review")
     stem.parent.mkdir(parents=True, exist_ok=True)

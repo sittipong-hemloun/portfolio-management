@@ -1599,7 +1599,63 @@ def test_fallback_warning_text():
         [],
         fundamentals_from=("2026-11-09", "2026-11-08"),
     )
-    assert "latest pack 2026-11-09 has no usable fundamentals; business facts from 2026-11-08" in w
+    assert any(
+        x.startswith(
+            "latest pack 2026-11-09 has no usable fundamentals; business facts from 2026-11-08"
+        )
+        for x in w
+    )
+    assert not any("older than max_pack_age_days" in x for x in w)
+
+
+def test_fallback_warning_flags_an_old_fundamentals_pack():
+    w = rv.staleness_warnings(
+        "2026-11-06",
+        "2026-11-05",
+        "2026-11-05",
+        R,
+        [],
+        True,
+        [],
+        fundamentals_from=("2026-11-05", "2026-10-01"),
+    )
+    (line,) = [x for x in w if x.startswith("latest pack 2026-11-05")]
+    assert "business facts from 2026-10-01 (36 days vs prices 2026-11-06)" in line
+    assert line.endswith(f"— older than max_pack_age_days {R.max_pack_age_days}")
+
+
+def test_review_md_section6_names_the_fundamentals_pack(sample_inputs):
+    same = "\n".join(_section(rv.review_md(**sample_inputs), 6))
+    assert "ข้อมูลพื้นฐานมาจาก pack 2026-11-08;" in same
+    md = rv.review_md(**sample_inputs, fundamentals_date="2026-11-01")
+    sec6 = "\n".join(_section(md, 6))
+    assert "ข้อมูลพื้นฐานมาจาก pack 2026-11-01" in sec6 and "2026-11-08" in sec6
+    print([ln for ln in sec6.splitlines() if "pack coverage" in ln][0])
+
+
+def test_main_fallback_section6_and_old_pack_age_flag(cli_env):
+    tmp_path, root = cli_env  # prices end FAKE_LAST = 2026-02-24
+    _pack(root, "2026-01-02")
+    _bad_pack(root, "2026-02-20")
+    t, h = _cli_files(tmp_path, held_ticker="HELD")
+    rc, md = _run(tmp_path, t, h)
+    text = md.read_text()
+    assert rc == 0
+    sec6 = "\n".join(_section(text, 6))
+    assert "ข้อมูลพื้นฐานมาจาก pack 2026-01-02" in sec6 and "2026-02-20" in sec6
+    line = next(ln for ln in text.splitlines() if "has no usable fundamentals" in ln)
+    assert "business facts from 2026-01-02 (53 days vs prices 2026-02-24)" in line
+    assert "older than max_pack_age_days 14" in line
+
+
+def test_main_fallback_section6_names_fundamentals_pack(cli_env):
+    tmp_path, root = cli_env
+    _pack(root, "2026-11-08")
+    _bad_pack(root, "2026-11-09")
+    t, h = _cli_files(tmp_path, held_ticker="HELD")
+    rc, md = _run(tmp_path, t, h)
+    sec6 = "\n".join(_section(md.read_text(), 6))
+    assert rc == 0 and "ข้อมูลพื้นฐานมาจาก pack 2026-11-08" in sec6
 
 
 def test_metric_lo_none_when_constituent_columns_missing():
@@ -1767,8 +1823,8 @@ def test_held_cluster_over_cap_is_not_trimmed_and_noted():
     assert list(out["action"]) == ["HOLD", "HOLD"]
     conc = rv.concentration({"A": 60.0, "B": 10.0}, cof)
     notes = rv.concentration_notes(rv.Rules(), conc, acts, out, cof)
-    assert any("A, B" in n and "70.0%" in n for n in notes)
-    assert any("ENB" in n and "1.00" in n for n in notes)
+    assert any("A, B" in n and "70.0%" in n and "ถืออยู่แล้ว ไม่ได้สั่งขาย" in n for n in notes)
+    assert any("ENB" in n and "1.00 of 70.0% invested" in n for n in notes)
     waited = rv.apply_cluster_cap(_cap_acts(), {"A": 0, "B": 0, "C": 1}, rv.Rules(), 1000.0, {})
     cof2 = {"A": 0, "B": 0, "C": 1}
     notes2 = rv.concentration_notes(
@@ -1807,7 +1863,127 @@ def test_review_md_section5_concentration(sample_inputs):
     sec = "\n".join(_section(md, 5))
     assert sec.index("### การกระจุกตัว") < sec.index("ไม่ได้คำนวณ risk")
     assert "IBB, SKYY" in sec and "- ENB: 1.56" in sec and "- max cluster: 65.0%" in sec
+    assert "- ENB: 1.56 of 85.0% invested" in sec and "- ENB: 1.00 of 20.0% invested" in sec
     print(sec)
+
+
+def _acts(**rows):  # ticker -> (held, current_pct, effective_pct, action, to_pct)
+    recs = {}
+    for t, (held, cur, eff, act, to) in rows.items():
+        recs[t] = {
+            "held": held,
+            "shares": 1.0 if held else 0.0,
+            "value_usd": cur * 10,
+            "current_pct": cur,
+            "target_pct": eff,
+            "effective_pct": eff,
+            "reasons": ["frozen"] if act == "FROZEN" else [],
+            "primary_reason": "frozen" if act == "FROZEN" else None,
+            "gap_pp": eff - cur,
+            "action": act,
+            "from_pct": cur,
+            "to_pct": to,
+            "trade_usd": (to - cur) * 10,
+            "trade_shares": 0.0,
+        }
+    tick = list(recs)
+    cash = rv._cash_row(
+        sum(r["current_pct"] for r in recs.values()),
+        sum(r["effective_pct"] for r in recs.values()),
+        sum(r["to_pct"] for r in recs.values()),
+    )
+    recs["CASH"] = {k: v for k, v in cash.items() if k != "ticker"}
+    df = pd.DataFrame.from_dict(recs, orient="index").rename_axis("ticker")
+    assert list(df.index) == [*tick, "CASH"]
+    return df
+
+
+def test_cluster_cap_counts_frozen_holdings_in_the_cluster():
+    # the owner's path: TTXU and AIS frozen inside SMH's cluster, SMH a first entry at 30
+    acts = _acts(
+        TTXU=(True, 6.37, 6.37, "FROZEN", 6.37),
+        AIS=(True, 5.82, 5.82, "FROZEN", 5.82),
+        SMH=(False, 0.0, 30.0, "ADD", 30.0),
+    )
+    cof = {"TTXU": 0, "AIS": 0, "SMH": 0}
+    fits = rv.apply_cluster_cap(acts, cof, rv.Rules(max_cluster_pct=50), 1000.0, {})
+    assert fits.loc["SMH", "action"] == "ADD"  # 6.37 + 5.82 + 30 = 42.19 <= 50
+    over = rv.apply_cluster_cap(acts, cof, rv.Rules(max_cluster_pct=40), 1000.0, {})
+    assert (
+        over.loc["SMH", "action"] == "WAIT" and over.loc["SMH", "primary_reason"] == "cluster_cap"
+    )
+    assert list(over.loc[["TTXU", "AIS"], "action"]) == ["FROZEN", "FROZEN"]
+    assert over.loc["CASH", "to_pct"] == pytest.approx(100 - 6.37 - 5.82)
+
+
+def test_cluster_cap_counts_hold_at_its_post_trade_weight():
+    # HOLD inside the band stays at 39 (to_pct), not at its 35 target
+    acts = _acts(A=(True, 39.0, 35.0, "HOLD", 39.0), B=(False, 0.0, 15.0, "ADD", 15.0))
+    out = rv.apply_cluster_cap(acts, {"A": 0, "B": 0}, rv.Rules(max_cluster_pct=50), 1000.0, {})
+    assert out.loc["B", "action"] == "WAIT" and out.loc["B", "primary_reason"] == "cluster_cap"
+    # a TRIM counts at its post-trade weight too (60 -> 40): 40 + 10 fits
+    trim = _acts(A=(True, 60.0, 40.0, "TRIM", 40.0), B=(False, 0.0, 10.0, "ADD", 10.0))
+    out2 = rv.apply_cluster_cap(trim, {"A": 0, "B": 0}, rv.Rules(max_cluster_pct=50), 1000.0, {})
+    assert out2.loc["B", "action"] == "ADD"
+
+
+def test_over_cap_note_says_whether_adds_are_in_the_excess():
+    warn = rv.Rules(on_cluster_cap="warn")
+    cof = {"A": 0, "B": 0}
+    held = _acts(A=(True, 60.0, 60.0, "HOLD", 60.0))
+    (n1,) = [
+        n
+        for n in rv.concentration_notes(warn, rv.concentration({"A": 60.0}, cof), held, held, cof)
+        if "เกินเพดาน" in n
+    ]
+    assert "ถืออยู่แล้ว ไม่ได้สั่งขาย" in n1
+    mixed = _acts(A=(True, 40.0, 40.0, "HOLD", 40.0), B=(False, 0.0, 20.0, "ADD", 20.0))
+    conc = rv.concentration({"A": 40.0, "B": 20.0}, cof)
+    (n2,) = [n for n in rv.concentration_notes(warn, conc, mixed, mixed, cof) if "เกินเพดาน" in n]
+    assert "ถืออยู่แล้ว" not in n2 and "ADD B" in n2 and "on_cluster_cap: warn" in n2
+    print(n1)
+    print(n2)
+
+
+def test_main_mix_ticker_does_not_bridge_clusters_for_the_cap(cli_env):
+    tmp_path, root = cli_env
+    names = ["AAA", "BBB", "MMM"]
+    d = root / "2026-11-08"
+    d.mkdir(parents=True)
+    (d / "run_meta.json").write_text("{}")
+    pd.DataFrame(
+        {"ticker": names, "group": "g", "letf_leverage": np.nan, "letf_underlying": None}
+    ).to_csv(d / "facts.csv", index=False)
+    pd.DataFrame(
+        {
+            "etf": names,
+            "est_rev_growth_1y_lookthru": 0.2,
+            "est_rev_growth_1y_lookthru_cov": 0.9,
+            "weight_covered": 0.9,
+        }
+    ).to_csv(d / "fundamentals.csv", index=False)
+    m = np.array([[1, 0.2, 0.85], [0.2, 1, 0.85], [0.85, 0.85, 1]])  # MMM links AAA and BBB
+    pd.DataFrame(m, index=pd.Index(names, name="ticker"), columns=names).to_csv(
+        d / "correlation_1y.csv"
+    )
+    t = tmp_path / "t.yaml"
+    t.write_text(
+        "rules:\n  max_pack_age_days: 100000\n"
+        "targets:\n- {ticker: AAA, weight: 35}\n- {ticker: BBB, weight: 30}\n"
+    )
+    h = tmp_path / "h.yaml"
+    h.write_text('as_of: "2026-02-24"\ncash_usd: 1000\nholdings: []\n')
+    rc, md = _run(tmp_path, t, h, "--mix", "MMM=50,CASH=50")
+    assert rc == 0
+    text = md.read_text()
+    sec4 = "\n".join(_section(text, 4))
+    assert "| AAA | ADD" in sec4 and "| BBB | ADD" in sec4 and "cluster_cap" not in text
+    sec5 = "\n".join(_section(text, 5))
+    rule_part = sec5.split("**rule-implied**")[1].split("**MMM=50,CASH=50**")[0]
+    assert "| 0 | AAA | 35.0 |" in rule_part and "| 1 | BBB | 30.0 |" in rule_part  # two clusters
+    assert "- max cluster: 35.0%" in rule_part
+    mix_part = sec5.split("**MMM=50,CASH=50**")[1]
+    assert "| MMM | 50.0 |" in mix_part.split("###")[0]
 
 
 def _cap_cli(tmp_path, root, rule_lines=""):
@@ -1866,7 +2042,10 @@ def test_main_theme_cap_warn_mode_keeps_add_and_notes(cli_env):
     rc, md = _run(tmp_path, t, h)
     assert rc == 0
     text = md.read_text()
-    assert "| BBB | ADD" in text and "cluster_cap" not in text
-    assert any("AAA, BBB" in ln and "65.0%" in ln and "50%" in ln for ln in text.splitlines())
+    sec4 = "\n".join(_section(text, 4))
+    assert "| BBB | ADD" in sec4 and "cluster_cap" not in sec4
+    note = next(ln for ln in text.splitlines() if "AAA, BBB" in ln and "เกินเพดาน" in ln)
+    assert "65.0%" in note and "50%" in note
+    assert "รวม ADD AAA, BBB; on_cluster_cap: warn" in note and "ถืออยู่แล้ว" not in note
     sec5 = "\n".join(_section(text, 5))
     assert "| 0 | AAA, BBB | 65.0 |" in sec5.split("**rule-implied**")[1]
