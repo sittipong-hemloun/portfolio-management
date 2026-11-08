@@ -41,6 +41,7 @@ def _now() -> datetime:
     return datetime.now(NY_TZ)
 
 
+LOW_COVERAGE_POLICIES = ("warn", "unknown")
 _TOP_KEYS = {"as_of", "note", "rules", "targets"}
 _ROW_KEYS = {"ticker", "weight", "freeze", "wait_for", "exit_if", "on_gate_fail", "on_unknown"}
 
@@ -51,7 +52,9 @@ class Rules:
     min_growth: float = 0.0
     slow_growth: float = 0.07
     min_coverage: float = 0.5
-    min_fund_cov: float = 0.5
+    fund_cov_ok: float = 0.60
+    fund_cov_weak: float = 0.35
+    on_low_coverage: str = "warn"
     fresh_death_cross_days: int = 10
     on_gate_fail: str = "cash"
     on_unknown: str = "keep"
@@ -88,9 +91,17 @@ def _rules(raw: object) -> Rules:
     if unknown:
         raise ValueError(f"unknown rules key(s): {sorted(unknown)}")
     r = Rules(**raw)
-    for name in ("min_coverage", "min_fund_cov"):
+    for name in ("min_coverage", "fund_cov_ok", "fund_cov_weak"):
         if not 0 <= getattr(r, name) <= 1:
             raise ValueError(f"{name} must be within [0, 1], got {getattr(r, name)}")
+    if r.fund_cov_weak > r.fund_cov_ok:
+        raise ValueError(
+            f"fund_cov_weak ({r.fund_cov_weak}) must not exceed fund_cov_ok ({r.fund_cov_ok})"
+        )
+    if r.on_low_coverage not in LOW_COVERAGE_POLICIES:
+        raise ValueError(
+            f"on_low_coverage must be one of {LOW_COVERAGE_POLICIES}, got {r.on_low_coverage!r}"
+        )
     for name in (
         "band_pp",
         "dust_usd",
@@ -212,11 +223,18 @@ def business_gate(
     fundamentals: pd.DataFrame | None,
     facts: pd.DataFrame | None,
     rules: Rules,
+    constituents: pd.DataFrame | None = None,
 ) -> dict:
     """Business-demand gate from consensus look-through revenue growth (spec section 7).
 
     Own row first; when its coverage is short and the fund is a leveraged one whose
     `letf_underlying` is in the pack, the underlying's row is used (`via`).
+
+    `fund_cov` = share of the fund the look-through sees; `lookthru_quality` tiers it
+    (`fund_cov_ok` / `fund_cov_weak`). `metric_lo` is the worst case: the unseen part
+    grows at the worst constituent growth in the pack (floored at 0 from above, i.e.
+    never better than flat). With `on_low_coverage: unknown`, an `unreliable` tier makes
+    the business status `unknown`; with `warn` (default) the status is unchanged.
     """
     g, c = "est_rev_growth_1y_lookthru", "est_rev_growth_1y_lookthru_cov"
     row, via = ticker, None
@@ -230,6 +248,22 @@ def business_gate(
     metric = _num(fundamentals, row, g)
     cov = _num(fundamentals, row, c)
     fund_cov = _num(fundamentals, row, "weight_covered") * cov
+    if np.isnan(fund_cov):
+        quality = "unknown"
+    elif fund_cov >= rules.fund_cov_ok:
+        quality = "ok"
+    elif fund_cov >= rules.fund_cov_weak:
+        quality = "weak"
+    else:
+        quality = "unreliable"
+    metric_lo = float("nan")
+    if constituents is not None and not (np.isnan(metric) or np.isnan(fund_cov)):
+        growth = pd.to_numeric(
+            constituents.loc[constituents["etf"] == row, "est_rev_growth_1y"], errors="coerce"
+        ).dropna()
+        if not growth.empty:
+            worst = min(float(growth.min()), 0.0)
+            metric_lo = fund_cov * metric + (1 - fund_cov) * worst
     if np.isnan(metric) or np.isnan(cov) or cov < rules.min_coverage:
         status = "unknown"
     elif metric > rules.min_growth:
@@ -239,12 +273,19 @@ def business_gate(
     flip = None
     if status == "fail":
         flip = f"consensus > {rules.min_growth:.0%} (now {metric:+.1%})"
+    if rules.on_low_coverage == "unknown" and quality == "unreliable" and status != "unknown":
+        status = "unknown"
+        flip = (
+            f"look-through coverage > {rules.fund_cov_weak:.0%} of the fund "
+            f"(now {fund_cov:.0%}; on_low_coverage: unknown)"
+        )
     return {
         "metric": _val(metric),
         "cov": _val(cov),
         "via": via,
         "fund_cov": _val(fund_cov),
-        "low_fund_cov": bool(not np.isnan(fund_cov) and fund_cov < rules.min_fund_cov),
+        "lookthru_quality": quality,
+        "metric_lo": _val(metric_lo),
         "breadth": _val(_num(fundamentals, row, "est_eps_up90_1y_share")),
         "trailing": _val(_num(fundamentals, row, "rev_growth_lookthru")),
         "profitable": _val(_num(fundamentals, row, "profitable_share_of_covered")),
@@ -343,8 +384,9 @@ def gate(
     fundamentals: pd.DataFrame | None,
     facts: pd.DataFrame | None,
     rules: Rules,
+    constituents: pd.DataFrame | None = None,
 ) -> dict:
-    business = business_gate(ticker, fundamentals, facts, rules)
+    business = business_gate(ticker, fundamentals, facts, rules, constituents)
     trend = trend_gate(close if close is not None else pd.Series(dtype=float), rules)
     verdict, reasons = gate_verdict(business, trend)
     return {"business": business, "trend": trend, "verdict": verdict, "reasons": reasons}
@@ -356,7 +398,8 @@ GATE_COLS = [
     "via",
     "cov",
     "fund_cov",
-    "low_fund_cov",
+    "lookthru_quality",
+    "metric_lo",
     "breadth",
     "trailing",
     "profitable",
@@ -382,7 +425,8 @@ def gate_table(gates: Mapping[str, dict], tickers: list[str]) -> pd.DataFrame:
                 "via": b["via"],
                 "cov": b["cov"],
                 "fund_cov": b["fund_cov"],
-                "low_fund_cov": b["low_fund_cov"],
+                "lookthru_quality": b["lookthru_quality"],
+                "metric_lo": b["metric_lo"],
                 "breadth": b["breadth"],
                 "trailing": b["trailing"],
                 "profitable": b["profitable"],
@@ -683,7 +727,8 @@ CHALLENGER_COLS = [
     "via",
     "cov",
     "fund_cov",
-    "low_fund_cov",
+    "lookthru_quality",
+    "metric_lo",
     "breadth",
     "trailing",
     "close_vs_sma200",
@@ -732,7 +777,8 @@ def challengers(
                 "via": b["via"],
                 "cov": b["cov"],
                 "fund_cov": b["fund_cov"],
-                "low_fund_cov": b["low_fund_cov"],
+                "lookthru_quality": b["lookthru_quality"],
+                "metric_lo": b["metric_lo"],
                 "breadth": b["breadth"],
                 "trailing": b["trailing"],
                 "close_vs_sma200": tr["close_vs_sma200"],
@@ -799,6 +845,19 @@ def _age_bdays(earlier: str, later: str) -> int:
     return int(np.busday_count(earlier, later))
 
 
+def fundamentals_usable(fundamentals: pd.DataFrame | None) -> bool:
+    """True when at least one fund row has no `error` and a look-through revenue growth."""
+    if fundamentals is None or fundamentals.empty:
+        return False
+    col = "est_rev_growth_1y_lookthru"
+    if col not in fundamentals.columns:
+        return False
+    ok = fundamentals[col].notna()
+    if "error" in fundamentals.columns:
+        ok &= fundamentals["error"].isna()
+    return bool(ok.any())
+
+
 def staleness_warnings(
     price_date: str,
     pack_date: str | None,
@@ -814,6 +873,8 @@ def staleness_warnings(
     bar_dates: Mapping[str, str | None] | None = None,
     pack_has_fundamentals: bool = True,
     dust: Mapping[str, float] | None = None,
+    low_coverage: list[str] | None = None,
+    fundamentals_from: tuple[str, str] | None = None,
 ) -> list[str]:
     """Plain-text warnings, holdings age first.
 
@@ -823,7 +884,10 @@ def staleness_warnings(
     (`dropped_bar` = its date); price age; each ticker in `bar_dates` whose own last
     bar is older than `price_date` (or missing); pack age / no pack; pack without
     fundamentals; tickers missing from the watchlist; cash_usd absent; cash shortfall;
-    one per dust position (`dust` = ticker -> value_usd); one per condition error.
+    one per dust position (`dust` = ticker -> value_usd); one per `low_coverage` entry
+    (pre-formatted by the caller); one per condition error. `fundamentals_from` =
+    (latest pack date, pack the business facts came from) when they differ: one warning
+    right after the pack age / no-fundamentals lines.
     Empty list when nothing is stale.
     """
     out: list[str] = []
@@ -866,6 +930,9 @@ def staleness_warnings(
                 f"evidence pack {pack_date} ไม่มี fundamentals: gate ธุรกิจทุกตัวเป็น unknown "
                 "(รัน make brief แบบมี fundamentals)"
             )
+    if fundamentals_from is not None:
+        latest, used = fundamentals_from
+        out.append(f"latest pack {latest} has no usable fundamentals; business facts from {used}")
     if missing_from_watchlist:
         out.append(
             "ไม่อยู่ใน config/watchlist.yaml (ไม่มีข้อมูล gate): " + ", ".join(missing_from_watchlist)
@@ -882,6 +949,7 @@ def staleness_warnings(
         "treated as not held (entry rules apply)"
         for t, v in (dust or {}).items()
     )
+    out.extend(low_coverage or [])
     out.extend(f"ประเมินเงื่อนไขไม่ได้: {e}" for e in condition_errors)
     return out
 
@@ -942,7 +1010,9 @@ _EXPLAIN = {
         "ตัวที่ถือและตัวในเป้า เทียบ gate ธุรกิจ (metric = consensus revenue growth ปีหน้า "
         "แบบ look-through) และ gate แนวโน้ม (ราคาปิดเทียบ SMA200, death cross); "
         "ตัวเลขเป็นสัดส่วน (0.099 = 9.9%), cross_days เป็นจำนวนวันทำการ, "
-        "flip = สิ่งที่ต้องเปลี่ยนจึงจะผ่าน"
+        "flip = สิ่งที่ต้องเปลี่ยนจึงจะผ่าน; "
+        "lookthru_quality = look-through เห็นกองกี่ส่วน (ok / weak / unreliable) และ "
+        "metric_lo = กรณีแย่สุด: ส่วนที่มองไม่เห็นโตเท่าตัวที่แย่สุดใน pack (ไม่ดีกว่า 0)"
     ),
     2: (
         "กองใน watchlist ที่ผ่าน gate ทั้งสองข้อ และยังไม่ได้ถือหรืออยู่ในเป้า "
@@ -1053,9 +1123,31 @@ def review_md(
 def _download_closes(tickers: list[str], period: str) -> pd.DataFrame:
     import yfinance as yf
 
-    raw = yf.download(tickers, period=period, interval="1d", auto_adjust=True, progress=False)
-    closes = raw["Close"]
-    return closes.to_frame(tickers[0]) if isinstance(closes, pd.Series) else closes
+    try:
+        raw = yf.download(tickers, period=period, interval="1d", auto_adjust=True, progress=False)
+        closes = raw["Close"] if isinstance(raw, pd.DataFrame) and not raw.empty else None
+        if closes is not None and not closes.dropna(how="all").empty:
+            return closes.to_frame(tickers[0]) if isinstance(closes, pd.Series) else closes
+    except Exception:
+        pass
+
+    cache_dir = Path(__file__).resolve().parent.parent / "data" / ".cache"
+    if cache_dir.exists():
+        for p in sorted(
+            cache_dir.glob("ohlcv_*.parquet"), key=lambda f: f.stat().st_mtime, reverse=True
+        ):
+            try:
+                df = pd.read_parquet(p)
+                close_cols = {c.split("\x1f")[0]: c for c in df.columns if c.endswith("\x1fClose")}
+                matched = [t for t in tickers if t in close_cols]
+                if len(matched) >= max(1, int(len(tickers) * 0.8)):
+                    sub = df[[close_cols[t] for t in matched]].rename(
+                        columns={close_cols[t]: t for t in matched}
+                    )
+                    return sub
+            except Exception:
+                continue
+    return pd.DataFrame()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1091,7 +1183,18 @@ def main(argv: list[str] | None = None) -> int:
     pack_date = pack_dates[-1] if pack_dates else None
     run = runs.load_run(pack_date) if pack_date else None
     facts = run.facts if run is not None else None
-    fundamentals = run.fundamentals if run is not None else None
+    # business facts: newest pack whose fundamentals are usable (a failed latest pack is skipped)
+    fund_run = run
+    for d in reversed(pack_dates):
+        cand = run if run is not None and d == pack_date else runs.load_run(d)
+        if fundamentals_usable(cand.fundamentals):
+            fund_run = cand
+            break
+    fundamentals = fund_run.fundamentals if fund_run is not None else None
+    constituents = fund_run.constituents if fund_run is not None else None
+    fundamentals_from = None
+    if run is not None and fund_run is not None and fund_run.date != run.date:
+        fundamentals_from = (run.date, fund_run.date)
     corr = None
     if pack_date:
         cpath = runs.RUNS_DIR / pack_date / "correlation_1y.csv"
@@ -1125,7 +1228,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     held = [str(t) for t in cur.index if cur.loc[t, "shares"] > 0]
 
-    gates = {t: gate(t, closes.get(t), fundamentals, facts, rules) for t in tickers}
+    gates = {t: gate(t, closes.get(t), fundamentals, facts, rules, constituents) for t in tickers}
     conds = evaluate_conditions(target, closes, breadth, pack_date)
     eff = effective_targets(cur, target, gates, conds)
     act = actions(eff, prices, total, rules.band_pp)
@@ -1164,6 +1267,15 @@ def main(argv: list[str] | None = None) -> int:
     dust = {
         str(t): float(eff.loc[t, "value_usd"]) for t in eff.index if "dust" in eff.loc[t, "reasons"]
     }
+    low_coverage = []
+    for t in section1:
+        b = gates[t]["business"]
+        if b["lookthru_quality"] == "unreliable":
+            lo = b["metric_lo"]
+            worst = f"worst case {lo:+.1%}" if lo is not None else "worst case n/a"
+            low_coverage.append(
+                f"{t}: look-through sees {b['fund_cov']:.0%} of the fund (unreliable); {worst}"
+            )
     warnings = staleness_warnings(
         price_date,
         pack_date,
@@ -1176,8 +1288,10 @@ def main(argv: list[str] | None = None) -> int:
         today=f"{today:%Y-%m-%d}",
         dropped_bar=dropped_bar,
         bar_dates={t: gates[t]["trend"]["bar_date"] for t in section1},
-        pack_has_fundamentals=fundamentals is not None and not fundamentals.empty,
+        pack_has_fundamentals=fundamentals_usable(fundamentals),
         dust=dust,
+        low_coverage=low_coverage,
+        fundamentals_from=fundamentals_from,
     )
 
     md = review_md(

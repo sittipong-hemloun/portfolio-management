@@ -11,7 +11,10 @@ rules:
   min_growth: 0.0            # business gate: est_rev_growth_1y_lookthru must exceed this (0.07 = 7%)
   slow_growth: 0.07          # below this a pass is labelled "slow"
   min_coverage: 0.5          # est_rev_growth_1y_lookthru_cov below this -> business = unknown
-  min_fund_cov: 0.5          # flag low_fund_cov when weight_covered x cov is below this (display only, never excludes)
+  fund_cov_ok: 0.60          # look-through sees >= this share of the fund (weight_covered x cov) -> quality "ok"
+  fund_cov_weak: 0.35        # >= this -> "weak"; below -> "unreliable" (metric_lo = worst-case bound is shown)
+  on_low_coverage: warn      # warn | unknown — an "unreliable" fund: warn (default) keeps the gate and adds a warning;
+                             #   unknown makes its business gate unknown (so on_unknown applies)
   fresh_death_cross_days: 10 # a death cross (50<200) within this many sessions vetoes
   on_gate_fail: cash         # cash | keep — a HELD target ticker that fails the gate: its sleeve becomes cash, or stays;
                              #   a failing fund that is not held is never entered, whichever you pick

@@ -146,7 +146,7 @@ def test_letf_falls_back_to_underlying():
     assert b["via"] == "URA" and b["status"] == "pass" and b["metric"] == pytest.approx(0.0994)
 
 
-def test_own_row_used_without_underlying_and_low_fund_cov_only_flags():
+def test_own_row_used_without_underlying_and_unreliable_quality_only_flags():
     f = _fund(
         TTXU={
             "est_rev_growth_1y_lookthru": 0.1377,
@@ -156,7 +156,8 @@ def test_own_row_used_without_underlying_and_low_fund_cov_only_flags():
     )
     b = rv.business_gate("TTXU", f, None, R)
     assert b["via"] is None and b["status"] == "pass"
-    assert b["fund_cov"] == pytest.approx(0.072) and b["low_fund_cov"] is True
+    assert b["fund_cov"] == pytest.approx(0.072) and b["lookthru_quality"] == "unreliable"
+    assert b["metric_lo"] is None  # no constituents given
 
 
 def test_business_unknown_and_slow():
@@ -673,7 +674,8 @@ def _g(verdict, metric=None, vs=0.1):
             "via": None,
             "cov": 0.9,
             "fund_cov": 0.8,
-            "low_fund_cov": False,
+            "lookthru_quality": "ok",
+            "metric_lo": 0.1,
             "breadth": 0.5,
             "trailing": 0.1,
         },
@@ -1394,3 +1396,207 @@ def test_golden_spec_worked_example(golden_md):
     s3 = _table(_section(md, 3))
     cells = [v for tbl in (s3, s4) for row in tbl.values() for v in row.values()]
     assert not any(v in ("-0.0", "-0.00") for v in cells)
+
+
+# ---- look-through quality tiers and worst-case bound (Task 2) ----
+
+
+def _one(fc, metric=0.1, **kw):
+    # fund_cov = weight_covered x cov; cov fixed at 1.0 so weight_covered is fund_cov
+    return _fund(
+        F={
+            "est_rev_growth_1y_lookthru": metric,
+            "est_rev_growth_1y_lookthru_cov": 1.0,
+            "weight_covered": fc,
+            **kw,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "fc,tier",
+    [
+        (0.60, "ok"),
+        (0.5999, "weak"),
+        (0.35, "weak"),
+        (0.3499, "unreliable"),
+        (float("nan"), "unknown"),
+    ],
+)
+def test_lookthru_quality_tiers(fc, tier):
+    assert rv.business_gate("F", _one(fc), None, R)["lookthru_quality"] == tier
+
+
+def _cons(etf, growths):
+    return pd.DataFrame(
+        {"etf": etf, "symbol": [f"S{i}" for i in range(len(growths))], "est_rev_growth_1y": growths}
+    )
+
+
+def test_metric_lo_blends_worst_case_for_the_unseen_part():
+    b = rv.business_gate("F", _one(0.34), None, R, _cons("F", [0.3, -0.2, 0.1]))
+    assert b["metric_lo"] == pytest.approx(0.34 * 0.1 + 0.66 * -0.2)
+
+
+def test_metric_lo_floors_worst_at_zero_when_all_positive():
+    b = rv.business_gate("F", _one(0.34), None, R, _cons("F", [0.3, 0.05]))
+    assert b["metric_lo"] == pytest.approx(0.34 * 0.1)
+
+
+def test_metric_lo_missing_inputs_are_none():
+    assert rv.business_gate("F", _one(0.34), None, R)["metric_lo"] is None
+    other = _cons("Z", [-0.1])
+    assert rv.business_gate("F", _one(0.34), None, R, other)["metric_lo"] is None
+    nan_cons = _cons("F", [np.nan])
+    assert rv.business_gate("F", _one(0.34), None, R, nan_cons)["metric_lo"] is None
+    nan_fc = rv.business_gate("F", _one(float("nan")), None, R, _cons("F", [-0.1]))
+    assert nan_fc["metric_lo"] is None
+
+
+def test_metric_lo_via_underlying_uses_underlying_constituents():
+    f = _fund(
+        URAA={
+            "est_rev_growth_1y_lookthru": np.nan,
+            "est_rev_growth_1y_lookthru_cov": 0.0,
+            "weight_covered": 0.2,
+        },
+        URA={
+            "est_rev_growth_1y_lookthru": 0.1,
+            "est_rev_growth_1y_lookthru_cov": 1.0,
+            "weight_covered": 0.5,
+        },
+    )
+    x = pd.DataFrame(
+        {"letf_underlying": ["URA", np.nan]}, index=pd.Index(["URAA", "URA"], name="ticker")
+    )
+    cons = pd.concat([_cons("URAA", [-0.9]), _cons("URA", [-0.4, 0.2])])
+    b = rv.business_gate("URAA", f, x, R, cons)
+    assert b["via"] == "URA"
+    assert b["metric_lo"] == pytest.approx(0.5 * 0.1 + 0.5 * -0.4)
+
+
+def test_rules_quality_defaults_and_removed_min_fund_cov(tmp_path):
+    r = rv.Rules()
+    assert (r.fund_cov_ok, r.fund_cov_weak, r.on_low_coverage) == (0.60, 0.35, "warn")
+    for body, msg in [
+        ("rules: {min_fund_cov: 0.5}\n", "min_fund_cov"),
+        ("rules: {fund_cov_ok: 0.3, fund_cov_weak: 0.5}\n", "fund_cov_weak"),
+        ("rules: {on_low_coverage: block}\n", "on_low_coverage"),
+    ]:
+        p = tmp_path / "t.yaml"
+        p.write_text(body + "targets: []\n")
+        with pytest.raises(ValueError, match=msg):
+            rv.load_target(p)
+
+
+UP = pd.Series(np.linspace(10, 20, 300), index=pd.bdate_range("2025-01-01", periods=300))
+
+
+def test_unknown_mode_turns_unreliable_pass_into_unknown_and_target_waits():
+    f = _one(0.2)
+    warn = rv.gate("F", UP, f, None, R)
+    assert warn["verdict"] == "pass" and warn["business"]["status"] == "pass"
+    rules = rv.Rules(on_low_coverage="unknown")
+    g = rv.gate("F", UP, f, None, rules)
+    assert g["business"]["status"] == "unknown" and g["verdict"] == "unknown"
+    assert "coverage" in g["business"]["flip"]
+    row = rv.TargetRow("F", 50.0, False, {**_WAIT, "ticker": "F"})
+    eff = rv.effective_targets(
+        _cur_frame(), rv.Target(None, rules, [row]), {"F": g}, {("F", "wait_for"): _c(False)}
+    )
+    assert "gate_unknown" in eff.loc["F", "reasons"] and eff.loc["F", "effective_pct"] == 0
+
+
+def test_unknown_mode_leaves_weak_and_ok_alone():
+    rules = rv.Rules(on_low_coverage="unknown")
+    assert rv.business_gate("F", _one(0.5), None, rules)["status"] == "pass"
+
+
+def test_gate_table_and_challengers_carry_quality_columns():
+    g = rv.gate("F", UP, _one(0.2), None, R, _cons("F", [-0.2]))
+    t = rv.gate_table({"F": g}, ["F"])
+    assert t.loc["F", "lookthru_quality"] == "unreliable"
+    assert t.loc["F", "metric_lo"] == pytest.approx(0.2 * 0.1 + 0.8 * -0.2)
+    assert "low_fund_cov" not in rv.GATE_COLS and "low_fund_cov" not in rv.CHALLENGER_COLS
+    assert {"lookthru_quality", "metric_lo"} <= set(rv.CHALLENGER_COLS)
+
+
+def test_low_coverage_warning_lines():
+    w = rv.staleness_warnings(
+        "2026-11-06",
+        "2026-11-06",
+        "2026-11-05",
+        R,
+        [],
+        True,
+        [],
+        low_coverage=["SKYY: look-through sees 34% of the fund (unreliable); worst case -5.0%"],
+    )
+    assert any(x.startswith("SKYY: look-through sees 34%") for x in w)
+
+
+# ---- pack fallback (Task 2) ----
+
+
+def _bad_pack(root, date):
+    d = root / date
+    d.mkdir(parents=True)
+    (d / "run_meta.json").write_text("{}")
+    pd.DataFrame({"ticker": ["HELD", "CHAL"], "group": ["g", "g"]}).to_csv(
+        d / "facts.csv", index=False
+    )
+    pd.DataFrame(
+        {
+            "etf": ["HELD", "CHAL"],
+            "error": ["no_holdings", "no_holdings"],
+            "est_rev_growth_1y_lookthru": [np.nan, np.nan],
+        }
+    ).to_csv(d / "fundamentals.csv", index=False)
+    pd.DataFrame(columns=["etf", "symbol"]).to_csv(d / "constituents.csv", index=False)
+
+
+def test_main_falls_back_to_newest_pack_with_usable_fundamentals(cli_env):
+    tmp_path, root = cli_env
+    _pack(root, "2026-11-08")
+    _bad_pack(root, "2026-11-09")
+    t, h = _cli_files(tmp_path, held_ticker="HELD")
+    rc, md = _run(tmp_path, t, h)
+    text = md.read_text()
+    assert rc == 0
+    assert "- evidence pack: 2026-11-09" in text  # facts come from the latest pack
+    assert (
+        "latest pack 2026-11-09 has no usable fundamentals; business facts from 2026-11-08" in text
+    )
+    assert "ไม่มี fundamentals" not in text
+    assert _table(_section(text, 1))["HELD"]["verdict"] == "pass"
+
+
+def test_main_no_usable_fundamentals_anywhere_warns_as_before(cli_env):
+    tmp_path, root = cli_env
+    _bad_pack(root, "2026-11-09")
+    t, h = _cli_files(tmp_path, held_ticker="HELD")
+    rc, md = _run(tmp_path, t, h)
+    assert rc == 0 and "ไม่มี fundamentals" in md.read_text()
+
+
+def test_usable_fundamentals_predicate():
+    ok = pd.DataFrame({"est_rev_growth_1y_lookthru": [0.1], "error": [None]}, index=["A"])
+    bad = pd.DataFrame({"est_rev_growth_1y_lookthru": [np.nan], "error": ["no_holdings"]})
+    no_err_col = pd.DataFrame({"est_rev_growth_1y_lookthru": [0.1]})
+    assert rv.fundamentals_usable(ok) and rv.fundamentals_usable(no_err_col)
+    assert not rv.fundamentals_usable(bad) and not rv.fundamentals_usable(None)
+    assert not rv.fundamentals_usable(pd.DataFrame())
+
+
+def test_fallback_warning_text():
+    w = rv.staleness_warnings(
+        "2026-11-06",
+        "2026-11-09",
+        "2026-11-05",
+        R,
+        [],
+        True,
+        [],
+        fundamentals_from=("2026-11-09", "2026-11-08"),
+    )
+    assert "latest pack 2026-11-09 has no usable fundamentals; business facts from 2026-11-08" in w
