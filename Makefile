@@ -3,7 +3,7 @@ PY := .venv/bin/python
 PIP := .venv/bin/pip
 T ?= URNM
 
-.PHONY: help setup test lint fmt brief macro collect fundamentals profile nb clean query sync-db app outcomes holdings watch base-rates edca
+.PHONY: help setup check test lint typecheck fmt brief macro collect fundamentals profile nb nb-clean clean query sync-db app outcomes check-picks holdings watch base-rates edca
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -16,12 +16,17 @@ setup: ## create venv (py3.13) and install deps
 	$(PY) -m ipykernel install --user --name portfolio-management
 	@echo "ok — use $(PY)"
 
+check: lint typecheck test ## everything an agent must pass before calling code work done (offline)
+
 test: ## run pytest (offline, no network)
 	$(PY) -m pytest
 
 lint: ## ruff check + format check
 	$(PY) -m ruff check src config tests
 	$(PY) -m ruff format --check src config tests
+
+typecheck: ## pyright, errors only (imports, undefined names); full warning list: .venv/bin/pyright
+	.venv/bin/pyright --level error
 
 fmt: ## apply ruff formatting + import sort
 	$(PY) -m ruff check --fix src config tests
@@ -42,6 +47,9 @@ fundamentals: ## business-demand metrics from constituents:  make fundamentals T
 profile: ## deep profile one ETF:  make profile T=XBI  (ARGS="--as-of 2026-06-30")
 	$(PY) src/fund_profile.py $(T) $(ARGS)
 
+check-picks: ## validate every analysis/runs/*/picks.json (offline, no prices)
+	$(PY) src/outcomes.py --check
+
 outcomes: ## realised returns + level breaches of every analysis/runs/*/picks.json -> data/outcomes.*
 	$(PY) src/outcomes.py $(ARGS)
 
@@ -57,9 +65,12 @@ watch: ## check config/watch.yaml conditions against recent closes -> data/watch
 holdings: ## risk of config/holdings.yaml; what-if: make holdings MIX="SMH=30,SKYY=35,IBB=35"
 	$(PY) src/holdings.py $(if $(MIX),--mix "$(MIX)") $(ARGS)
 
-nb: ## execute notebooks/cio_analysis.ipynb headless
-	cd notebooks && ../$(PY) -m jupyter nbconvert --to notebook --execute --inplace \
-	  cio_analysis.ipynb --ExecutePreprocessor.timeout=300
+nb: ## execute notebooks/cio_analysis.ipynb headless -> data/notebooks/ (committed copy stays output-free)
+	cd notebooks && ../$(PY) -m jupyter nbconvert --to notebook --execute \
+	  --output-dir ../data/notebooks cio_analysis.ipynb --ExecutePreprocessor.timeout=300
+
+nb-clean: ## strip outputs from notebooks/*.ipynb before committing (tests/test_notebooks.py checks)
+	$(PY) -m jupyter nbconvert --clear-output --inplace notebooks/*.ipynb
 
 query: ## run SQL via DuckDB: make query SQL="SELECT * FROM latest_facts LIMIT 5"
 	$(PY) src/db.py "$(SQL)"

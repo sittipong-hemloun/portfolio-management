@@ -1,0 +1,18 @@
+# Read by ripgrep-based search (Claude Code Grep/Glob, Codex, most editors), NOT by
+# git: the evidence packs stay committed. These are the files brief.py generates
+# (brief.GENERATED_FILES; a test keeps this list in step). They repeat every column
+# name once per run and drowned code search (`ret_ytd`: 49 pack files vs 7 in code).
+# Write-ups (REPORT*.md, EVIDENCE.md) and picks.json stay searchable.
+# Need a pack file? Read it by path (analysis/runs/<date>/facts.csv), or search
+# with `rg --no-ignore`.
+analysis/runs/**/run_meta.json
+analysis/runs/**/facts.csv
+analysis/runs/**/facts.json
+analysis/runs/**/facts.md
+analysis/runs/**/macro.csv
+analysis/runs/**/macro_ratios.json
+analysis/runs/**/macro.md
+analysis/runs/**/fundamentals.csv
+analysis/runs/**/constituents.csv
+analysis/runs/**/correlation_1y.csv
+analysis/runs/**/README.md

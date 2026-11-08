@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "ruff>=0.6"]
+dev = ["pytest>=8.0", "ruff>=0.6", "pyright>=1.1.400"]
 
 # requirements.txt is the tested install path; this block mirrors it for tooling.
 
@@ -44,3 +44,28 @@ ignore = ["E501", "B008"]
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["E402"]
 "src/*" = ["E402"]  # sys.path inserts before local imports are intentional
+
+[tool.pyright]
+# src/ modules import each other (and config/) by bare name after a sys.path insert;
+# extraPaths lets pyright and editor/agent language servers resolve those imports.
+include = ["src", "config", "tests"]
+extraPaths = ["src", "config"]
+pythonVersion = "3.13"
+venvPath = "."
+venv = ".venv"
+typeCheckingMode = "basic"
+# pandas-stubs makes these rules noisy (415 hits on adoption; the ones sampled were
+# stub false positives, e.g. DataFrame.cov inferred as Series.cov). They stay
+# visible as warnings; `make typecheck` gates on errors only, so unresolved
+# imports, undefined names and possibly-unbound variables still fail the check.
+reportArgumentType = "warning"
+reportAttributeAccessIssue = "warning"
+reportOptionalMemberAccess = "warning"
+reportOperatorIssue = "warning"
+reportOptionalSubscript = "warning"
+reportReturnType = "warning"
+reportGeneralTypeIssues = "warning"
+reportOptionalOperand = "warning"
+reportCallIssue = "warning"
+reportAssignmentType = "warning"
+reportIndexIssue = "warning"

@@ -35,12 +35,54 @@ def test_load_ledger_flattens_picks_and_considered(tmp_path):
         {"picks": []},
         {"picks": [{"rank": 1}]},
         {"picks": [{"ticker": "A", "levels": [{"label": "x", "price": 1, "basis": "intraday"}]}]},
+        {"base_date": "2026-10-20"},  # after run_date
+        {"picks": [{"ticker": "A"}, {"ticker": "a"}]},  # same ticker twice
+        {"picks": [{"ticker": "A"}], "considered": ["a"]},  # pick and considered
+        {"picks": [{"ticker": "A", "base_close": "539.79"}]},
+        {"picks": [{"ticker": "A", "base_close": -1}]},
+        {"picks": [{"ticker": "A", "upside": [0.25, 0.10]}]},  # low > high
+        {"picks": [{"ticker": "A", "upside": [0.10]}]},
+        {"picks": [{"ticker": "A", "horizon_months": ["6", 12]}]},
+        {"picks": [{"ticker": "A", "levels": [{"price": 90}]}]},  # no label
+        {"picks": [{"ticker": "A", "levels": [{"label": "stop", "price": "90"}]}]},
+        {"picks": [{"ticker": "A", "levels": [{"label": "stop", "price": True}]}]},
+        {"picks": [{"ticker": "A", "rank": "1"}]},
     ],
 )
 def test_load_ledger_rejects_malformed_files(tmp_path, doc):
     _write(tmp_path, **doc)
     with pytest.raises(ValueError):
         oc.load_ledger(tmp_path)
+
+
+def test_load_ledger_rejects_run_date_that_is_not_its_folder(tmp_path):
+    # a picks.json copied from last week's folder without updating run_date
+    _write(tmp_path, run_date="2026-10-05")
+    (tmp_path / "2026-10-05").rename(tmp_path / "2026-10-19")
+    with pytest.raises(ValueError, match="folder"):
+        oc.load_ledger(tmp_path)
+
+
+def test_load_ledger_names_the_file_on_bad_json(tmp_path):
+    (tmp_path / "2026-10-19").mkdir()
+    (tmp_path / "2026-10-19" / oc.PICKS_FILE).write_text('{"run_date": "2026-10-19",')
+    with pytest.raises(ValueError, match="2026-10-19"):
+        oc.load_ledger(tmp_path)
+
+
+def test_load_ledger_accepts_a_full_valid_entry(tmp_path):
+    pick = {
+        "ticker": "smh",
+        "rank": 1,
+        "base_close": 539.79,
+        "upside": [0.10, 0.25],
+        "horizon_months": [6, 12],
+        "levels": [{"label": "stop", "price": 470.55, "basis": "weekly_close"}],
+    }
+    _write(tmp_path, picks=[pick], considered=["SOXX"])
+    led = oc.load_ledger(tmp_path)
+    assert led[0]["upside_low"] == 0.10 and led[0]["horizon_months_min"] == 6
+    assert led[0]["levels"] == [{"label": "stop", "price": 470.55, "basis": "weekly_close"}]
 
 
 @pytest.mark.skipif(
@@ -51,6 +93,7 @@ def test_real_ledgers_load_and_every_pick_has_range_and_levels():
     assert picks
     for e in picks:
         assert e["upside_low"] is not None and e["levels"], (e["run_date"], e["ticker"])
+        assert e["base_close_recorded"] is not None, (e["run_date"], e["ticker"])
 
 
 def _prices():

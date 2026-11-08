@@ -9,6 +9,7 @@ pandera>=0.30
 pyyaml>=6.0
 pytest>=8.0
 ruff>=0.6
+pyright>=1.1.400
 duckdb>=1.0.0
 curl_cffi>=0.16.0
 streamlit>=1.64

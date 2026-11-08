@@ -12,6 +12,7 @@ data/*.meta.json
 data/*.duckdb*
 data/parquet/
 data/.cache/
+data/notebooks/
 *.duckdb*
 .planning/
 .DS_Store

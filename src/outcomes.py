@@ -71,26 +71,57 @@ OUTCOME_LEGEND: dict[str, str] = {
 }
 
 
+def _number(x: object, what: str) -> float:
+    """A JSON number (not a string, bool or NaN), else ValueError naming `what`."""
+    if isinstance(x, bool) or not isinstance(x, int | float) or x != x:
+        raise ValueError(f"{what}: expected a number, got {x!r}")
+    return float(x)
+
+
+def _low_high(value: object, what: str) -> list:
+    """An optional [low, high] pair of numbers with low <= high; [None, None] if absent."""
+    if not value:
+        return [None, None]
+    if not isinstance(value, list) or len(value) != 2:
+        raise ValueError(f"{what}: expected [low, high], got {value!r}")
+    low, high = (_number(x, what) for x in value)
+    if low > high:
+        raise ValueError(f"{what}: low {low} is above high {high}")
+    return list(value)
+
+
 def _entry(doc: dict, item: dict | str, role: str) -> dict:
     item = {"ticker": item} if isinstance(item, str) else dict(item)
     ticker = str(item.get("ticker", "")).strip().upper()
     if not ticker:
         raise ValueError(f"{doc['run_date']}: a {role} has no ticker")
-    upside = item.get("upside") or [None, None]
-    horizon = item.get("horizon_months") or [None, None]
+    where = f"{doc['run_date']} {ticker}"
+    rank = item.get("rank")
+    if rank is not None and (isinstance(rank, bool) or not isinstance(rank, int)):
+        raise ValueError(f"{where}: rank must be an integer, got {rank!r}")
+    base_close = item.get("base_close")
+    if base_close is not None and _number(base_close, f"{where} base_close") <= 0:
+        raise ValueError(f"{where}: base_close must be positive, got {base_close!r}")
+    upside = _low_high(item.get("upside"), f"{where} upside")
+    horizon = _low_high(item.get("horizon_months"), f"{where} horizon_months")
     levels = []
     for lv in item.get("levels") or []:
+        if "label" not in lv:
+            raise ValueError(f"{where}: a level has no label: {lv!r}")
         basis = lv.get("basis", "close")
         if basis not in LEVEL_BASES:
-            raise ValueError(f"{doc['run_date']} {ticker}: level basis {basis!r}")
-        levels.append({"label": str(lv["label"]), "price": float(lv["price"]), "basis": basis})
+            raise ValueError(f"{where}: level basis {basis!r}")
+        price = _number(lv.get("price"), f"{where} level {lv['label']!r} price")
+        if price <= 0:
+            raise ValueError(f"{where}: level {lv['label']!r} price must be positive")
+        levels.append({"label": str(lv["label"]), "price": price, "basis": basis})
     return {
         "run_date": doc["run_date"],
         "base_date": doc["base_date"],
         "role": role,
-        "rank": item.get("rank"),
+        "rank": rank,
         "ticker": ticker,
-        "base_close_recorded": item.get("base_close"),
+        "base_close_recorded": base_close,
         "upside_low": upside[0],
         "upside_high": upside[1],
         "horizon_months_min": horizon[0],
@@ -102,18 +133,34 @@ def _entry(doc: dict, item: dict | str, role: str) -> dict:
 def load_ledger(runs_dir: Path | str | None = None) -> list[dict]:
     """Every picks.json under `runs_dir`, flattened to one entry per ticker, by run date.
 
-    Raises ValueError on a malformed file (bad date, missing ticker, unknown level basis).
+    Raises ValueError on a malformed file: bad JSON or date, a run_date that is not
+    the folder it sits in, base_date after run_date, no picks, a ticker listed twice,
+    or a field of the wrong type (see the schema in the module docstring).
+    `python src/outcomes.py --check` runs only this validation, offline.
     """
     root = Path(runs_dir or RUNS_DIR)
     entries: list[dict] = []
     for path in sorted(root.glob(f"*/{PICKS_FILE}")):
-        doc = json.loads(path.read_text())
+        try:
+            doc = json.loads(path.read_text())
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{path}: invalid JSON: {exc}") from exc
         for key in ("run_date", "base_date"):
             doc[key] = ta.iso_date(str(doc.get(key, "")))
+        # adhoc folders are named <date>_<tickers>, dated ones <date>
+        if not path.parent.name.startswith(doc["run_date"]):
+            raise ValueError(f"{path}: run_date {doc['run_date']} is not the folder it sits in")
+        if doc["base_date"] > doc["run_date"]:
+            raise ValueError(f"{path}: base_date {doc['base_date']} is after run_date")
         if not doc.get("picks"):
             raise ValueError(f"{path}: no picks")
-        entries += [_entry(doc, p, "pick") for p in doc["picks"]]
-        entries += [_entry(doc, c, "considered") for c in doc.get("considered") or []]
+        found = [_entry(doc, p, "pick") for p in doc["picks"]]
+        found += [_entry(doc, c, "considered") for c in doc.get("considered") or []]
+        tickers = [e["ticker"] for e in found]
+        twice = sorted({t for t in tickers if tickers.count(t) > 1})
+        if twice:
+            raise ValueError(f"{path}: listed more than once: {twice}")
+        entries += found
     return entries
 
 
@@ -247,11 +294,21 @@ if __name__ == "__main__":
     p.add_argument("--ref", default="SPY", help="reference fund for excess returns")
     p.add_argument("--runs-dir", default=None, help="folder holding <date>/picks.json")
     p.add_argument("--stem", default=None, help="output path stem (default data/outcomes)")
+    p.add_argument(
+        "--check", action="store_true", help="only validate every picks.json (offline), then exit"
+    )
     args = p.parse_args()
 
-    ledger = load_ledger(args.runs_dir)
+    try:
+        ledger = load_ledger(args.runs_dir)
+    except ValueError as exc:
+        sys.exit(f"invalid ledger: {exc}")
     if not ledger:
         sys.exit(f"no {PICKS_FILE} under {args.runs_dir or RUNS_DIR}")
+    if args.check:
+        files = len({e["run_date"] for e in ledger})
+        print(f"ok: {len(ledger)} entries in {files} {PICKS_FILE} files")
+        sys.exit(0)
     meta_wl = universe_frame()
     bench = meta_wl["benchmark"].to_dict()
     tickers = sorted(

@@ -4,7 +4,8 @@ Market-data toolkit for sub-sector ETF analysis. Python + Jupyter.
 
 **Working with an AI agent here?** Read [docs/AI_PLAYBOOK.md](docs/AI_PLAYBOOK.md) —
 the operating manual: what to run, what the numbers mean, what is missing and how
-to fill it. [CLAUDE.md](CLAUDE.md) covers working on the *code*. The reusable
+to fill it. [AGENTS.md](AGENTS.md) covers working on the *code* (every AI tool reads it;
+`CLAUDE.md` imports it). The reusable
 analysis prompt is [prompts/cio-etf-brief.md](prompts/cio-etf-brief.md).
 
 **Priority of evidence:** business demand outranks price action. Lead with
@@ -60,11 +61,12 @@ job, done from the tables the code produces.
 | `docs/AI_PLAYBOOK.md` | **operating manual for AI** — commands, column meanings, gaps + workarounds |
 | `docs/DATA_SOURCES.md` | live/blocked status of every data source + MCP tool |
 | `docs/TECHNIQUES.md` | comparable projects + borrowed techniques |
-| `CLAUDE.md` | rules + commands + gotchas for AI agents |
+| `AGENTS.md` | rules + commands + gotchas for AI coding agents (one file for every tool) |
+| `CLAUDE.md` | imports `AGENTS.md`, adds Claude Code specifics; `.claude/settings.json` holds its deny rules + hooks |
 | `tests/` | pytest — analytics, fundamentals roll-up, schemas, config; offline |
 | `prompts/cio-etf-brief.md` | **reusable analysis prompt** — no dates or findings baked in |
 | `analysis/runs/<date>/` | dated evidence packs, never overwritten |
-| `Makefile` | `setup / test / lint / fmt / brief / macro / collect / fundamentals / profile / nb / query / sync-db` |
+| `Makefile` | `setup / check / test / lint / typecheck / fmt / brief / macro / collect / fundamentals / profile / nb / nb-clean / check-picks / query / sync-db` |
 | `data/` | generated output + cache. Git-ignored. |
 
 ## CIO sub-sector ETF workflow

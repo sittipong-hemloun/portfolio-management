@@ -43,7 +43,8 @@ options and let them choose.
    invalidation line or a watch condition; name any blind risk.
 9. **Write** `analysis/runs/<date>/REPORT.md` (Thai unless asked otherwise;
    disclaimer on top; limitations; asymmetric pick) and `picks.json`
-   (schema: `src/outcomes.py`). Run `make outcomes` to check it loads.
+   (schema: `src/outcomes.py`). Run `make check-picks` (offline) to validate it;
+   in Claude Code a hook runs that check whenever picks.json is written.
 10. **Offer, don't impose:** new watch conditions for the levels you named
     (owner edits `config/watch.yaml`), a what-if of any mix the owner drafts.
     Commit only when the owner says so; packs go in their own `chore:` commit.

@@ -7,6 +7,7 @@ A dated run folder is an immutable record. These tests pin down that nothing
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -163,3 +164,12 @@ def test_build_writes_the_correlation_matrix(tmp_path, monkeypatch):
     corr = pd.read_csv(out / "correlation_1y.csv", index_col="ticker")
     assert corr.loc["AAA", "BBB"] == pytest.approx(0.5)
     assert "correlation_1y.csv" in brief.GENERATED_FILES
+
+
+def test_search_ignore_covers_every_generated_file():
+    """`.ignore` hides generated pack files from ripgrep-based code search; a new
+    file in GENERATED_FILES must be listed there too or it floods search again."""
+    ignore = (Path(__file__).resolve().parent.parent / ".ignore").read_text()
+    lines = {ln.strip() for ln in ignore.splitlines()}
+    missing = [f for f in brief.GENERATED_FILES if f"analysis/runs/**/{f}" not in lines]
+    assert not missing, f"add to .ignore: {missing}"

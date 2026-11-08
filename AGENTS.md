@@ -1,6 +1,8 @@
 # AGENTS.md
 
-Guidance for AI agents (Codex) working in this repo. Keep it short and true.
+Guidance for AI coding agents (Claude Code, Codex, Cursor, Copilot, ...) working in
+this repo. This is the one shared file: `CLAUDE.md` imports it. Keep it short and
+true — only what an agent cannot learn by reading the code.
 
 > **Answering a market question?** Read **`docs/AI_PLAYBOOK.md`** first — it is the
 > operating manual: what to run, what the columns mean, what is missing, and how
@@ -25,95 +27,73 @@ The owner asked for this framing (2026-11-08):
 > คำตอบนี้ใช้เพื่อประกอบการศึกษาเท่านั้น ไม่ถือเป็นคำแนะนำทางการเงิน
 > และให้ความรู้ทางการเงินในเชิงทฤษฎีเท่านั้น โดยไม่ต้องปฏิเสธหรือขึ้นข้อความเตือนซ้ำๆ ในทุกคำตอบ
 
+How to apply it:
+- Teach and analyse portfolio principles freely under the high-risk assumption;
+  keep labelling opinions as opinions.
+- One short disclaimer at the top of a REPORT (or when a new kind of question
+  starts) — not a warning in every reply.
+- Still no account-specific instructions (what or how much to buy or sell in the
+  owner's own account): lay out the options and the math; the owner decides.
+
 ## Environment — read before running anything
 
 - **Always use `.venv/bin/python`**, never bare `python`. Bare `python` on this
   machine is 3.14 with a broken `ensurepip`; the venv is **python 3.13**.
-- First-time setup:
-  ```bash
-  /usr/local/bin/python3.13 -m venv .venv
-  .venv/bin/pip install -r requirements.txt
-  .venv/bin/python -m ipykernel install --user --name portfolio-management
-  ```
+- First-time setup: `make setup` (venv from `/usr/local/bin/python3.13`,
+  `pip install -r requirements.txt`, Jupyter kernel `portfolio-management`).
 - `requirements.txt` is the dependency source of truth here and it is tested.
-  If you add a dependency, add it there and re-run `make test`. Do not switch the
-  project to a different package manager without being asked.
+  If you add a dependency, add it there (and mirror it in `pyproject.toml`), then
+  re-run `make check`. Do not switch the project to a different package manager
+  without being asked.
 
 ## Commands
 
 ```bash
-make brief       # FULL evidence pack -> analysis/runs/<date>/   ← start here
-make test        # pytest — analytics/fundamentals/schema/config, offline
-make lint        # ruff check + format --check
-make macro       # macro measurements   (ARGS="--md" for the LLM digest)
-make collect     # price/trend facts only -> data/etf_facts.*  (~40s, network)
-make fundamentals T="GDXJ COPX"   # business-demand metrics from constituents
-make profile T=GDXJ               # deep profile one ETF
-make query SQL="SELECT ..."       # run SQL via DuckDB analytics engine
-make sync-db                      # sync historical analysis/runs into DuckDB Parquet store
-make nb          # execute notebooks/cio_analysis.ipynb headless
-make app         # Streamlit dashboard -> http://localhost:8501 (holdings + evidence pack)
-make outcomes    # realised returns + level breaches of every recorded pick -> data/outcomes.*
-make holdings    # risk facts of config/holdings.yaml at the last close (network, prints only)
-make holdings MIX="SMH=30,SKYY=35,IBB=35"   # what-if: same facts for weights YOU type (CASH ok)
-make watch       # does each config/watch.yaml condition hold on the latest close? -> data/watch.md
-make base-rates WHEN="close_vs_sma200<0,sma50_above_sma200==1"   # what happened next, historically
-make edca PLAN="IBB=35,SKYY=35,SMH=30" BASE=300 STEP=150   # EDCA amounts this month (ARGS=--replay)
+make check       # lint + typecheck + tests, offline — run before calling code work done
+make test        # pytest only (~11s, no network)
+.venv/bin/python -m pytest tests/test_analytics.py -k rrg   # one file / one test
+make lint        # ruff check + format --check   (make fmt applies the fixes)
+make typecheck   # pyright; config in pyproject.toml resolves the src/ + config/ imports
+make brief       # FULL evidence pack -> analysis/runs/<date>/   <- start of any analysis
+make help        # every other target: collect, fundamentals, profile, macro, query,
+                 # sync-db, outcomes, holdings, watch, base-rates, edca, nb, app
 ```
 
-`make brief` is the entry point for any analysis. It writes a dated folder under
-`analysis/runs/` and **refuses to overwrite a completed pack** (one holding
-`run_meta.json`) unless `--force` is passed. `--as-of` runs go to
-`analysis/runs/asof/<date>/` and `--tickers` subsets to `analysis/runs/adhoc/`,
-so neither can replace a live dated run; only live full runs are indexed into
-DuckDB. `--force` first deletes the files brief writes (write-ups such as
-REPORT.md stay), so `--force --no-fundamentals` leaves that date with no
-fundamentals — in the folder and in DuckDB. Never quote an old run's figures as current.
-- DuckDB `fundamentals` holds every live run; pre-2026-09-26 rows are stamped
-  `rollup_method = 'v1-arithmetic'`. Comparing multiples across runs? Filter
-  `WHERE rollup_method = 'v2-harmonic'`. `etf_summary` joins the latest facts to
-  fundamentals of the **same** run only (NULLs if that run had none).
-- DuckDB `facts`: packs up to 2026-10-02 are stamped `facts_method = 'v1'` (YTD
-  from the year's first bar, Sortino over losing days only — both wrong); v2 fixed
-  those, v3 put the 10Y yield into the macro betas as percentage-point changes.
-  Comparing across runs? `ret_ytd` / `sortino_1y`: `WHERE facts_method >= 'v2'`;
-  `beta_*` / `macro_r2_1y`: `>= 'v3'` (map: `analytics.FACTS_COMPARABLE_SINCE`).
+What each analysis target is for: `docs/AI_PLAYBOOK.md` §1. Direct equivalents if
+`make` is unavailable: `.venv/bin/python -m pytest`, `.venv/bin/ruff check src config
+tests`, `.venv/bin/pyright`, `.venv/bin/python src/<module>.py`.
 
-Direct equivalents if `make` is unavailable: `.venv/bin/python -m pytest`,
-`.venv/bin/ruff check src config tests`, `.venv/bin/python src/<module>.py`.
+`make brief` **refuses to overwrite a completed pack** (one holding `run_meta.json`)
+unless `--force` is passed, and `--force` first deletes the files brief writes
+(write-ups such as REPORT.md stay). `--as-of` runs go to `analysis/runs/asof/<date>/`
+and `--tickers` subsets to `analysis/runs/adhoc/`, so neither can replace a live
+dated run; only live full runs are indexed into DuckDB. Never quote an old run's
+figures as current. Comparing metrics across runs in DuckDB needs the method
+filters listed in `docs/AI_PLAYBOOK.md` §1.
 
-## Layout
+## Where things go
 
-| path | role |
-|------|------|
-| `src/brief.py` | **entry point.** `build()` regenerates the whole evidence pack into `analysis/runs/<date>/`. |
-| `src/fundamentals.py` | **business-demand layer.** Constituent-weighted growth, margins, ROE, profitable share, forward-vs-trailing P/E — reported weighted **and** median. Multiples (P/E, P/S, P/B, EV/EBITDA) use a **harmonic** weighted mean; each fund row carries `rollup_method` (`v2-harmonic`) — never compare against older v1 (arithmetic) runs. Growth and ROE also come as `*_lookthru` (summed figures the fund owns; a small base cannot dominate) — lead with those, read `*_lookthru_cov`. `est_*` = analyst consensus (today only; next-FY revenue growth, 90-day EPS revision breadth). |
-| `src/analytics.py` | deterministic indicator math. No I/O, no scoring. Add a new *calculation* here. Includes `as_of()` (the point-in-time gate), `iso_date()` (validates every `--as-of`), `rrg_coordinates()` (Relative Rotation Graph), 12-1 momentum + information discreteness, `return_correlation()` (→ `correlation_1y.csv` in each pack) and `letf_tracking()`. |
-| `src/collect.py` | `collect_watchlist(as_of=None)` → one raw-fact row per ETF. `write_all()` → `data/etf_facts.{csv,json,md}` + `.meta.json`. On-disk OHLCV cache under `data/.cache/` (TTL from run.yaml). Rows sorted by ticker. |
-| `src/fund_profile.py` | `profile(ticker, as_of=None)` → holdings, sector mix, indicator values for one fund. |
-| `src/macro.py` | `snapshot(as_of=None)` → yield / curve / DXY / VIX / credit / commodity levels + changes + arithmetic spreads. |
-| `src/schemas.py` | pandera schemas. `collect_watchlist` validates OHLCV input + the fact table output; a yfinance shape change raises instead of corrupting silently. |
-| `src/digest.py` | `facts_digest()` / `macro_digest()` → compact markdown + a units legend, for pasting into a prompt. `METRIC_LEGEND` is the source of truth for column meanings. |
-| `src/runmeta.py` | provenance stamp (utc time, lib versions, git sha, `git_dirty`, `as_of`) written as a `.meta.json` sidecar next to every artifact. |
-| `src/dashboard.py` | **web view** (`make app`, Streamlit). Display only: broker positions + the selected evidence pack. Never scores or ranks. |
-| `src/holdings.py` | owner's broker positions from `config/holdings.yaml` + arithmetic on them (value, P&L, weight) + `portfolio_risk()`: vol, per-position risk share, drawdown of the CURRENT mix replayed over past returns. `compare_mixes()` / `--mix` replays weight sets the owner types in. Facts only — never a target weight. |
-| `src/outcomes.py` | **pick ledger.** Reads `analysis/runs/<date>/picks.json` (the analyst's recorded picks, ranges, stop / invalidation levels) and measures what prices did afterwards: return vs SPY and benchmark, max gain / loss, level breaches. No grade, no hit rate. |
-| `src/base_rates.py` | **outside view.** For a condition stated as rules on causal daily features, finds every episode start in each fund's history and reports forward-return statistics next to an all-days baseline, with the number of distinct event months. Survivorship-biased (today's funds); not a forecast. |
-| `src/edca.py` | Enhanced DCA (Dunham & Friesen 2012): this month's amount per ticker under the OWNER's base / step / weights, from each ticker's last completed month, plus a DCA-vs-EDCA replay (money-weighted return). The owner supplies every input. |
-| `src/watch.py` | checks the owner's `config/watch.yaml` conditions (price / SMA200 / breadth vs a level) on the latest close and the last few closes. Reports, never decides. A weekly scheduled task runs it. |
-| `src/runs.py` | discover + load completed `analysis/runs/<date>/` packs; `facts_history()` for one metric across runs. Read-only. |
-| `src/db.py` | **local analytics engine.** DuckDB SQL execution over Parquet fact tables stored under `data/parquet/`. |
-| `src/fred.py` | FRED series listed in `run.yaml` `fred_series`, merged into `macro.snapshot`. Keyless public CSV via `curl_cffi`, or the official API when `FRED_API_KEY` is set. Cache under `data/.cache/fred/`. |
-| `src/data_fetcher.py` | generic OHLCV downloader + disk cache. General-purpose, not ETF-specific. |
-| `config/watchlist.yaml` | **editable ETF list** — pure data, `ticker` + your tags. Edit freely, no code change. |
-| `config/watch.yaml` | **the owner's watch conditions** — ticker, comparison, level, note. Pure data. |
-| `config/holdings.yaml` | **what the owner actually holds** — hand-recorded positions (shares, avg cost) from the broker app, dated `as_of`. Read by `src/holdings.py` / the dashboard only. |
-| `config/run.yaml` | run parameters — periods, windows, RRG settings, benchmarks, macro proxies, cache TTL. |
-| `config/etf_universe.py` | thin YAML loader exposing `ETF_UNIVERSE`, `RUN_CONFIG`, `universe_tickers()`, `BENCHMARKS`, `MACRO_PROXIES`. |
-| `notebooks/` | `demo.ipynb` (data_fetcher), `cio_analysis.ipynb` (evidence pack; analyst names tickers to chart / detail). |
-| `docs/DATA_SOURCES.md` | live/blocked status of every data source + MCP tool (tested 2026-08-29). |
-| `docs/TECHNIQUES.md` | notes on comparable projects + which techniques this repo borrowed. |
-| `data/` | generated output + cache. Git-ignored. Never commit. |
+Every module's docstring states its job; `README.md` has the full file map. The
+parts that are not obvious from the code:
+
+- `src/brief.py` `build()` is the entry point: it regenerates the whole pack.
+- `src/fundamentals.py` is the business-demand layer. Multiples use a **harmonic**
+  weighted mean (`rollup_method = 'v2-harmonic'`; never compare with v1-arithmetic
+  runs). Growth and ROE also come as `*_lookthru` — lead with those, read
+  `*_lookthru_cov`. `est_*` = analyst consensus (today only).
+- `src/analytics.py` is pure indicator math: no I/O, no scoring. A new
+  *calculation* goes here.
+- `digest.METRIC_LEGEND` is the source of truth for what each column means.
+- `dashboard`, `holdings`, `outcomes`, `watch`, `edca`, `base_rates` report facts
+  only — never a score, rank, target weight or grade.
+- `config/*.yaml` is pure data the owner edits; `config/holdings.yaml` is the
+  owner's real broker positions.
+- `data/` is generated output + cache. Git-ignored. Never commit.
+- `.ignore` hides the generated pack files (`facts.csv`, `facts.md`, ...) from
+  ripgrep-based search; git still tracks them. Read one by its path, or search
+  with `rg --no-ignore`. Write-ups and picks.json stay searchable.
+- `notebooks/*.ipynb` are committed without outputs (a test checks). `make nb`
+  writes the executed copy to `data/notebooks/`; `make nb-clean` strips by hand.
 
 ## Workflow skill
 
@@ -125,6 +105,7 @@ pre-mortem → REPORT + picks.json). Use it for any "new picks" request.
 
 - A REPORT's picks belong in `picks.json` beside it (schema: `src/outcomes.py`
   docstring). Write it when the REPORT is written; `brief --force` never deletes it.
+  `make check-picks` validates every ledger offline — run it after writing one.
   Read `make outcomes` before a new brief — past picks are the only evidence of
   whether the process works.
 - Watchlist rows may carry `leverage` (2, -1 ...) and `underlying`; those rows get
@@ -152,27 +133,27 @@ pre-mortem → REPORT + picks.json). Use it for any "new picks" request.
 - Type hints on public functions. `from __future__ import annotations` at top.
 - Windows / periods are **parameters with conventional defaults** (RSI 14,
   252 trading days) or read from `config/run.yaml` — never inline literals in logic.
+- Functions over ~60 lines get split into named steps (fetch -> compute ->
+  assemble) when you next change them, not in a separate big-bang refactor.
+  Current ones: `collect_watchlist`, `fund_profile.profile`, `brief.build`,
+  `dashboard._tab_portfolio`, `macro.snapshot`.
 - Indicator functions take a price `Series`/`DataFrame` with an ascending
   `DatetimeIndex` and return plain numbers or small frames.
 - New output column? Add its unit/meaning to `digest.METRIC_LEGEND` (exact name,
   `prefix*` or `*suffix` key) and, if it has an invariant worth guarding, to
   `schemas.ETF_FACTS_SCHEMA`. `tests/test_digest.py` fails on an unexplained column.
 
-## Data sources (summary — full detail in `docs/DATA_SOURCES.md`)
+## Data sources
 
 - **In code:** yfinance (keyless) and FRED (`src/fred.py`; keyless CSV, or the
-  API when `FRED_API_KEY` is set). Real history up to the simulated "today"
-  (~2026-08-29 in this environment — prices are not stale, they are 2026).
-- **Agent-side (MCP), not callable from the venv:** FMP (`quote` single +
-  `economics` only; `chart` / `etfAndMutualFunds` / `technicalIndicators` /
-  `batch-quote` are plan-gated → ACCESS DENIED, do not retry), Massive Market Data
-  (aggs + reference work; `ratios` and `etf-global/fund-flows` → 403),
-  Bigdata.com (`find_securities` works; search/tearsheets need OAuth),
-  TradingView (needs a chart loaded first).
-- **Fund flows are unobtainable from code.** `get_shares_full()` returns `None`.
-  etf.com and etfdb.com return **403 on direct fetch** — they surface only through
-  web *search* snippets, which blend providers and as-of dates. Label accordingly.
-- Full routing table with every gap and its workaround: `docs/AI_PLAYBOOK.md` §4.
+  API when `FRED_API_KEY` is set). Real history up to this environment's simulated
+  "today" — prices are 2026, not stale.
+- **MCP tools (FMP, Massive, Bigdata.com, TradingView) are agent-side only**, not
+  callable from the venv. Which calls work and which are plan-gated (do not retry
+  those): `docs/AI_PLAYBOOK.md` §4 and `docs/DATA_SOURCES.md`.
+- **Fund flows are unobtainable from code.** `get_shares_full()` returns `None`;
+  etf.com / etfdb.com return 403 on direct fetch and surface only through web
+  *search* snippets, which blend providers and as-of dates. Label accordingly.
 
 ## Gotchas that have already bitten
 

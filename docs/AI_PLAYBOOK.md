@@ -41,7 +41,7 @@ Then fill the gaps in §4 from the web and MCP tools, and only then form a view.
 | EDCA amounts under the owner's rule | `make edca PLAN="IBB=35,SKYY=35" BASE=300 STEP=150` (`ARGS=--replay` for DCA vs EDCA history) |
 | Owner's watch conditions | `make watch` → `data/watch.md` (edit `config/watch.yaml`) |
 | Risk of weights the owner proposes | `make holdings MIX="SMH=30,SKYY=35,IBB=35"`; compare several: `ARGS='--mix "A=1" --mix "B=1,CASH=1"'` |
-| Verify the toolkit | `make test && make lint` |
+| Verify the toolkit | `make check` (lint + typecheck + tests, offline) |
 
 **Always use `.venv/bin/python`.** Bare `python` is 3.14 here with a broken
 `ensurepip`; the venv is 3.13.
@@ -52,6 +52,20 @@ same day fails loudly instead of replacing the first). `--as-of` runs go to
 `analysis/runs/asof/<date>/`, `--tickers` subsets to
 `analysis/runs/adhoc/<date>_<tickers>/`; neither is indexed into DuckDB or used as
 a fundamentals snapshot. Put your own write-ups in the dated folder they cite.
+`--force` first deletes the files brief writes (write-ups such as REPORT.md stay),
+so `--force --no-fundamentals` leaves that date with no fundamentals — in the
+folder and in DuckDB.
+
+**Comparing across runs in DuckDB** (`make query`) — formulas changed, so filter:
+- `fundamentals` holds every live run; pre-2026-09-26 rows are stamped
+  `rollup_method = 'v1-arithmetic'`. Comparing multiples across runs? Filter
+  `WHERE rollup_method = 'v2-harmonic'`. `etf_summary` joins the latest facts to
+  fundamentals of the **same** run only (NULLs if that run had none).
+- `facts`: packs up to 2026-10-02 are stamped `facts_method = 'v1'` (YTD from the
+  year's first bar, Sortino over losing days only — both wrong); v2 fixed those,
+  v3 put the 10Y yield into the macro betas as percentage-point changes.
+  `ret_ytd` / `sortino_1y`: `WHERE facts_method >= 'v2'`; `beta_*` /
+  `macro_r2_1y`: `>= 'v3'` (map: `analytics.FACTS_COMPARABLE_SINCE`).
 
 ---
 
@@ -258,3 +272,4 @@ fetches the live 3M bill; set a decimal to pin it).
   overconfidence; Veinott, Klein & Wiggins 2010), and it costs one paragraph.
 - **Record your picks** in `picks.json` next to the REPORT, with price levels you
   would actually act on — the ledger is how the next brief learns anything.
+  `make check-picks` validates every ledger offline (types, ranges, dates, duplicates).
