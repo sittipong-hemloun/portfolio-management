@@ -595,3 +595,116 @@ def actions(
         }
     )
     return pd.DataFrame(recs).set_index("ticker")
+
+
+CHALLENGER_COLS = [
+    "group",
+    "metric",
+    "via",
+    "cov",
+    "fund_cov",
+    "low_fund_cov",
+    "breadth",
+    "trailing",
+    "close_vs_sma200",
+    "leverage",
+    "same_bet_as",
+    "corr_to_rule_mix",
+]
+
+
+def _pair_corr(corr: pd.DataFrame | None, a: str, b: str) -> float:
+    if corr is None or a not in corr.index or b not in corr.columns:
+        return np.nan
+    return float(corr.loc[a, b])
+
+
+def challengers(
+    facts: pd.DataFrame,
+    gates: Mapping[str, dict],
+    exclude: set[str],
+    corr_1y: pd.DataFrame | None,
+    mix_corr: pd.Series | None,
+    same_bet_rho: float = 0.9,
+) -> pd.DataFrame:
+    """Passing funds not in `exclude` (held or targeted), best business metric first (spec section 9).
+
+    `same_bet_as` lists the other passing, non-excluded funds whose 1y correlation with the
+    row is at least `same_bet_rho`; a pair missing from `corr_1y` counts as not the same bet.
+    Ties on the metric break by ticker, so the order is deterministic.
+    """
+    passing = [
+        t for t in facts.index if t in gates and gates[t]["verdict"] == "pass" and t not in exclude
+    ]
+    rows = []
+    for t in passing:
+        b, tr = gates[t]["business"], gates[t]["trend"]
+        peers = [
+            p
+            for p in sorted(passing)
+            if p != t and _pair_corr(corr_1y, t, p) >= same_bet_rho  # NaN compares False
+        ]
+        rows.append(
+            {
+                "ticker": t,
+                "group": facts.loc[t, "group"] if "group" in facts.columns else np.nan,
+                "metric": b["metric"] if b["metric"] is not None else np.nan,
+                "via": b["via"],
+                "cov": b["cov"],
+                "fund_cov": b["fund_cov"],
+                "low_fund_cov": b["low_fund_cov"],
+                "breadth": b["breadth"],
+                "trailing": b["trailing"],
+                "close_vs_sma200": tr["close_vs_sma200"],
+                "leverage": facts.loc[t, "letf_leverage"]
+                if "letf_leverage" in facts.columns
+                else np.nan,
+                "same_bet_as": ",".join(peers),
+                "corr_to_rule_mix": (
+                    float(mix_corr.get(t, np.nan)) if mix_corr is not None else np.nan
+                ),
+            }
+        )
+    if not rows:
+        return pd.DataFrame(columns=CHALLENGER_COLS, index=pd.Index([], name="ticker"))
+    out = pd.DataFrame(rows).set_index("ticker")
+    out["_k"] = out["metric"].fillna(-np.inf)
+    out = out.reset_index().sort_values(["_k", "ticker"], ascending=[False, True])
+    return out.drop(columns="_k").set_index("ticker")[CHALLENGER_COLS]
+
+
+def corr_to_mix(returns: pd.DataFrame, mix: Mapping[str, float]) -> pd.Series:
+    """Correlation of every column of `returns` with the non-CASH part of `mix`.
+
+    Weights are rescaled over the tickers that are both in `mix` and in `returns`.
+    All-NaN when that part is empty or the mix series is constant. Fact.
+    """
+    nan = pd.Series(np.nan, index=returns.columns, dtype=float)
+    w = {t: float(x) for t, x in mix.items() if t != holdings.CASH and t in returns.columns}
+    total = sum(w.values())
+    if not w or total <= 0:
+        return nan
+    port = sum(returns[t] * (x / total) for t, x in w.items())
+    if float(port.std()) == 0.0 or len(port) < 2:
+        return nan
+    out = {}
+    for t in returns.columns:
+        col = returns[t]
+        out[t] = np.nan if float(col.std()) == 0.0 else float(col.corr(port))
+    return pd.Series(out, dtype=float)
+
+
+def replacement_options(
+    ticker: str, facts: pd.DataFrame, ranked: pd.DataFrame, n: int = 3
+) -> list[str]:
+    """Top `n` of `ranked` in `ticker`'s group; if none there, the top `n` overall.
+
+    Never returns `ticker` itself. A NaN group matches nothing. Options, not choices.
+    """
+    pool = ranked.drop(index=ticker, errors="ignore")
+    grp = facts.loc[ticker, "group"] if ticker in facts.index and "group" in facts.columns else None
+    if isinstance(grp, str) and grp:
+        same = pool[pool["group"] == grp]
+        if len(same):
+            return list(same.index[:n])
+    return list(pool.index[:n])

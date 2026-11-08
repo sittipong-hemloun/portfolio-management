@@ -481,3 +481,119 @@ def test_actions_raise_on_non_finite_weight(col):
     eff.loc["X", col] = np.nan
     with pytest.raises(ValueError, match="X"):
         rv.actions(eff, {"X": 10.0}, 1000.0, 5.0)
+
+
+# ---- challengers / replacement options (Task 5) ----
+
+
+def _g(verdict, metric=None, vs=0.1):
+    return {
+        "business": {
+            "metric": metric,
+            "via": None,
+            "cov": 0.9,
+            "fund_cov": 0.8,
+            "low_fund_cov": False,
+            "breadth": 0.5,
+            "trailing": 0.1,
+        },
+        "trend": {"close_vs_sma200": vs},
+        "verdict": verdict,
+        "reasons": [],
+    }
+
+
+CH_FACTS = pd.DataFrame(
+    {
+        "group": {
+            "SKYY": "software",
+            "IGV": "software",
+            "CIBR": "software",
+            "XSW": "software",
+            "PHO": "water",
+            "URA": "energy_transition",
+            "URAA": "energy_transition",
+            "UUP": "macro",
+            "AIS": "ai_automation",
+        },
+        "letf_leverage": {"URAA": 2.0},
+    }
+).rename_axis("ticker")
+CH_GATES = {
+    "SKYY": _g("pass", 0.246),
+    "IGV": _g("pass", 0.211),
+    "CIBR": _g("pass", 0.19),
+    "PHO": _g("pass", 0.084),
+    "URA": _g("fail", -0.05),
+    "UUP": _g("unknown"),
+    "AIS": _g("pass", 0.3),
+}
+_T = list(CH_FACTS.index)
+CH_CORR = pd.DataFrame(0.3, index=_T, columns=_T)
+CH_CORR.loc["IGV", "CIBR"] = CH_CORR.loc["CIBR", "IGV"] = 0.95
+CH_CORR.loc["SKYY", "IGV"] = CH_CORR.loc["IGV", "SKYY"] = 0.91
+
+
+def _ranked():
+    return rv.challengers(CH_FACTS, CH_GATES, {"SKYY", "AIS"}, CH_CORR, None)
+
+
+def test_challengers_exclude_held_targeted_unknown_and_failing():
+    out = _ranked()
+    assert list(out.index) == ["IGV", "CIBR", "PHO"]
+    assert out.loc["IGV", "same_bet_as"] == "CIBR"  # SKYY excluded
+    assert out.loc["PHO", "same_bet_as"] == ""
+    assert out.loc["IGV", "group"] == "software" and out.loc["IGV", "metric"] == 0.211
+    assert out["corr_to_rule_mix"].isna().all()
+
+
+def test_challengers_no_corr_ties_and_mix_corr():
+    gates = {"B": _g("pass", 0.1), "A": _g("pass", 0.1)}
+    facts = pd.DataFrame({"group": ["x", "x"], "letf_leverage": [np.nan, 3.0]}, index=["B", "A"])
+    out = rv.challengers(facts, gates, set(), None, pd.Series({"A": 0.7}))
+    assert list(out.index) == ["A", "B"]
+    assert (out["same_bet_as"] == "").all()
+    assert out.loc["A", "corr_to_rule_mix"] == 0.7 and np.isnan(out.loc["B", "corr_to_rule_mix"])
+    assert out.loc["A", "leverage"] == 3.0
+
+
+def test_replacement_options_same_group_then_overall():
+    ranked = _ranked()
+    assert rv.replacement_options("XSW", CH_FACTS, ranked) == ["IGV", "CIBR"]
+    assert rv.replacement_options("URAA", CH_FACTS, ranked) == ["IGV", "CIBR", "PHO"]
+    assert rv.replacement_options("IGV", CH_FACTS, ranked) == ["CIBR"]
+    assert rv.replacement_options("XSW", CH_FACTS, ranked, n=1) == ["IGV"]
+
+
+def test_replacement_options_nan_group_falls_to_overall():
+    facts = CH_FACTS.copy()
+    facts["group"] = facts["group"].astype(object)
+    facts.loc["XSW", "group"] = np.nan
+    ranked = _ranked()
+    ranked.loc["CIBR", "group"] = np.nan
+    assert rv.replacement_options("XSW", facts, ranked) == ["IGV", "CIBR", "PHO"]
+
+
+_RETS = pd.DataFrame(
+    {"A": [0.01, -0.02, 0.03, 0.01], "B": [0.02, -0.04, 0.06, 0.02], "C": [0.01, 0.0, -0.01, 0.0]}
+)
+
+
+def test_corr_to_mix_empty_part_is_nan():
+    assert rv.corr_to_mix(_RETS, {"CASH": 1.0}).isna().all()
+    assert rv.corr_to_mix(_RETS, {}).isna().all()
+
+
+def test_corr_to_mix_values():
+    out = rv.corr_to_mix(_RETS, {"A": 30.0, "CASH": 70.0})
+    assert out["A"] == pytest.approx(1.0) and out["B"] == pytest.approx(1.0)
+    assert list(out.index) == ["A", "B", "C"]
+    # weights rescaled: A+B mix correlates fully with A as well
+    assert rv.corr_to_mix(_RETS, {"A": 1, "B": 1})["A"] == pytest.approx(1.0)
+
+
+def test_corr_to_mix_ignores_unknown_tickers_and_constant_mix():
+    assert rv.corr_to_mix(_RETS, {"ZZZ": 50.0}).isna().all()
+    flat = _RETS.assign(F=0.0)
+    out = rv.corr_to_mix(flat, {"F": 1.0})  # constant series: no warning, NaN
+    assert out.isna().all()
