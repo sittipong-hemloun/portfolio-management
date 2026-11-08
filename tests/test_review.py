@@ -773,3 +773,41 @@ def test_review_md_sell_without_options_and_risk_sections(sample_inputs):
     }
     md = rv.review_md(**sample_inputs)
     assert "options, not chosen: none passing" in md and "### now" in md
+
+
+def _cli_files(tmp_path, held_ticker="AAA"):
+    t = tmp_path / "t.yaml"
+    t.write_text("targets:\n- {ticker: AAA, weight: 60}\n")
+    h = tmp_path / "h.yaml"
+    h.write_text(
+        'as_of: "2026-10-02"\ncash_usd: 50\nholdings:\n'
+        f"- {{ticker: {held_ticker}, shares: 2, avg_cost_usd: 10}}\n"
+    )
+    return t, h
+
+
+def _fake_closes(tickers, period):
+    idx = pd.bdate_range("2025-01-01", periods=300)
+    return pd.DataFrame({t: np.linspace(10, 20, len(idx)) for t in tickers}, index=idx)
+
+
+def test_main_writes_review_md_and_sidecar(tmp_path, monkeypatch):
+    t, h = _cli_files(tmp_path)
+    monkeypatch.setattr(rv, "_download_closes", _fake_closes)
+    stem = tmp_path / "out" / "review"
+    rc = rv.main(["--target", str(t), "--holdings", str(h), "--stem", str(stem)])
+    assert rc == 0
+    md = (tmp_path / "out" / "review.md").read_text()
+    assert "## 4. การปรับตามกฎของคุณ" in md
+    assert (tmp_path / "out" / "review.md.meta.json").exists()
+
+
+def test_main_unpriced_held_ticker_returns_1_and_writes_nothing(tmp_path, monkeypatch):
+    t, h = _cli_files(tmp_path, held_ticker="ZZZ")
+    monkeypatch.setattr(
+        rv, "_download_closes", lambda tk, p: _fake_closes([x for x in tk if x != "ZZZ"], p)
+    )
+    stem = tmp_path / "out" / "review"
+    rc = rv.main(["--target", str(t), "--holdings", str(h), "--stem", str(stem)])
+    assert rc == 1
+    assert not (tmp_path / "out" / "review.md").exists()

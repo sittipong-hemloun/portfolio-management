@@ -3,7 +3,7 @@ PY := .venv/bin/python
 PIP := .venv/bin/pip
 T ?= URNM
 
-.PHONY: help setup check test lint typecheck fmt brief macro collect fundamentals profile nb nb-clean clean query sync-db app outcomes check-picks holdings watch base-rates edca
+.PHONY: help setup check test lint typecheck fmt brief macro collect fundamentals profile nb nb-clean clean query sync-db app outcomes check-picks holdings watch base-rates edca review
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -64,6 +64,9 @@ watch: ## check config/watch.yaml conditions against recent closes -> data/watch
 
 holdings: ## risk of config/holdings.yaml; what-if: make holdings MIX="SMH=30,SKYY=35,IBB=35"
 	$(PY) src/holdings.py $(if $(MIX),--mix "$(MIX)") $(ARGS)
+
+review: ## your rules applied to your holdings -> data/review.md  (MIX="IBB=50,CASH=50" ARGS="--top 15")
+	$(PY) src/review.py $(if $(MIX),--mix "$(MIX)") $(ARGS)
 
 nb: ## execute notebooks/cio_analysis.ipynb headless -> data/notebooks/ (committed copy stays output-free)
 	cd notebooks && ../$(PY) -m jupyter nbconvert --to notebook --execute \

@@ -868,3 +868,138 @@ def review_md(
         "",
     ]
     return "\n".join(L)
+
+
+def _download_closes(tickers: list[str], period: str) -> pd.DataFrame:
+    import yfinance as yf
+
+    raw = yf.download(tickers, period=period, interval="1d", auto_adjust=True, progress=False)
+    closes = raw["Close"]
+    return closes.to_frame(tickers[0]) if isinstance(closes, pd.Series) else closes
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    import etf_universe
+    import runmeta
+    import runs
+
+    p = argparse.ArgumentParser(description="Apply config/target.yaml rules to your holdings.")
+    p.add_argument(
+        "--mix", action="append", default=[], help="extra weight set, e.g. IBB=50,CASH=50"
+    )
+    p.add_argument("--top", type=int, default=10, help="challengers to show")
+    p.add_argument("--stem", default=None, help="output path stem (default data/review)")
+    p.add_argument("--target", default=None, help="target yaml (default config/target.yaml)")
+    p.add_argument("--holdings", default=None, help="holdings yaml (default config/holdings.yaml)")
+    args = p.parse_args(argv)
+
+    target = load_target(args.target)
+    rules = target.rules
+    doc = holdings.load_holdings(args.holdings, allow_empty=True)
+    positions = holdings.positions_frame(doc)
+    cash = holdings.cash_usd(doc)
+    held = [t for t in positions.index if float(positions.loc[t, "shares"]) > 0]
+    targeted = [r.ticker for r in target.rows]
+
+    pack_dates = runs.list_runs()
+    pack_date = pack_dates[-1] if pack_dates else None
+    run = runs.load_run(pack_date) if pack_date else None
+    facts = run.facts if run is not None else None
+    fundamentals = run.fundamentals if run is not None else None
+    corr = None
+    if pack_date:
+        cpath = runs.RUNS_DIR / pack_date / "correlation_1y.csv"
+        if cpath.exists():
+            corr = pd.read_csv(cpath, index_col="ticker")
+    breadth: dict = {}
+    if fundamentals is not None and "est_eps_up90_1y_share" in fundamentals:
+        breadth = fundamentals["est_eps_up90_1y_share"].to_dict()
+
+    pack_tickers = list(facts.index) if facts is not None else []
+    tickers = sorted(set(held) | set(targeted) | set(pack_tickers))
+    closes = _download_closes(tickers, "2y").dropna(how="all")
+    price_date = f"{closes.index[-1]:%Y-%m-%d}"
+    prices = {
+        t: float(closes[t].dropna().iloc[-1])
+        for t in closes.columns
+        if not closes[t].dropna().empty
+    }
+
+    try:
+        cur, total = current_weights(positions, prices, cash)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    gates = {t: gate(t, closes.get(t), fundamentals, facts, rules) for t in tickers}
+    conds = evaluate_conditions(target, closes, breadth, pack_date)
+    eff = effective_targets(cur, target, gates, conds)
+    act = actions(eff, prices, total, rules.band_pp)
+
+    section1 = held + [t for t in targeted if t not in held]
+    held_gates = gate_table(gates, section1)
+
+    exclude = set(held) | set(targeted)
+    rule_mix = {t: float(x) for t, x in act["effective_pct"].items()}
+    returns_1y = closes.pct_change(fill_method=None).tail(ta.TRADING_DAYS)
+    mix_corr = corr_to_mix(returns_1y, rule_mix)
+    facts_ = facts if facts is not None else pd.DataFrame(index=pd.Index([], name="ticker"))
+    ranked = challengers(facts_, gates, exclude, corr, mix_corr)
+    sells = [t for t in act.index if act.loc[t, "action"] == "SELL"]
+    options = {t: replacement_options(t, facts_, ranked) for t in sells}
+
+    mixes: dict[str, dict[str, float]] = {
+        "current": {t: float(x) for t, x in act["current_pct"].items()},
+        "rule-implied": rule_mix,
+    }
+    for text in args.mix:
+        mixes[text] = holdings.parse_mix(text)
+    mixes = {k: {t: w for t, w in m.items() if w} for k, m in mixes.items()}
+    risk_tickers = sorted({t for m in mixes.values() for t in m if t != holdings.CASH})
+    risk_summary = risk_per_mix = None
+    if risk_tickers:
+        rets = holdings.aligned_returns(closes[risk_tickers], ta.TRADING_DAYS)
+        risk_summary, risk_per_mix = holdings.compare_mixes(rets, mixes)
+
+    cond_errors = [t for t in act.index if "condition_error" in act.loc[t, "reasons"]]
+    shortfall = None
+    if "CASH" in act.index and "cash_shortfall" in act.loc["CASH", "reasons"]:
+        shortfall = -float(act.loc["CASH", "effective_pct"])
+    warnings = staleness_warnings(
+        price_date,
+        pack_date,
+        doc.get("as_of"),
+        rules,
+        holdings.missing_from_watchlist(held, etf_universe.universe_tickers()),
+        cash is not None,
+        cond_errors,
+        cash_shortfall_pp=shortfall,
+    )
+
+    md = review_md(
+        price_date=price_date,
+        pack_date=pack_date,
+        holdings_as_of=doc.get("as_of"),
+        warnings=warnings,
+        held_gates=held_gates,
+        challengers=ranked.head(args.top),
+        n_passing=len(ranked),
+        actions=act,
+        options=options,
+        risk_summary=risk_summary,
+        risk_per_mix=risk_per_mix,
+        conds=conds,
+    )
+    stem = Path(args.stem or _ROOT / "data" / "review")
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    out = stem.with_suffix(".md")
+    out.write_text(md)
+    runmeta.write_sidecar(out, runmeta.run_meta())
+    print(md)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
