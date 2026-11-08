@@ -39,7 +39,8 @@ options and let them choose.
    `n_event_months`; say when one period dominates.
 7. **Rank three** (opinion), with entry zone, stop (pivot − 2×ATR), upside range
    and named, dated catalysts. Vehicle choice vs siblings, correlation with the
-   owner's holdings, shared macro betas (read the t-stats).
+   owner's holdings, shared macro betas (read the t-stats). Show each pick's cluster
+   (ρ ≥ `cluster_rho`) and the ENB of the three picks; flag ENB < 2.
 8. **Pre-mortem** per pick: three concrete failure reasons, each mapped to an
    invalidation line or a watch condition; name any blind risk.
 9. **Write** `analysis/runs/<date>/REPORT.md` (Thai unless asked otherwise;

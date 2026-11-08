@@ -208,6 +208,10 @@ Then, for each of the three:
 say plainly whether this is a narrow niche or a broad industry benchmark, and
 which other vehicles (narrower or broader) were compared and rejected.
 
+**Cluster & ENB:** the pick's cluster (funds with 1y correlation >= `cluster_rho`
+in `config/target.yaml`) and the effective number of bets (ENB) of the three picks
+together (from `make review`, Section 5); flag ENB < 2 as one bet in three costumes.
+
 **Current Price:** latest price with the date and source of that quote.
 
 **Business Demand & Fundamental Drivers:** *(lead with this)* why demand is real

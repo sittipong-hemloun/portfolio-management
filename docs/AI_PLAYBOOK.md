@@ -211,6 +211,12 @@ The columns that carry the most information, and why:
   chosen. Say so when quoting. When you update `config/holdings.yaml` from a broker
   screenshot, record `cash_usd` (uninvested USD) as well — without it every weight
   is computed as if cash were 0.
+- **Concentration block** (`make review`, Section 5 `### การกระจุกตัว`): funds with
+  1y daily correlation >= `cluster_rho` are one theme; the block lists each theme's
+  share of the account and ENB (effective number of independent bets; 1.0 = one bet).
+  A theme over `max_cluster_pct` turns a new ADD into WAIT (`cluster_cap`) when
+  `on_cluster_cap: wait`; held positions are never trimmed by it, only warned. Quote
+  ENB and the cap rule beside any pick that shares a theme with a holding.
 
 - **`make base-rates`** — the outside view before an opinion. State the
   situation a candidate is in as rules (features: `close_vs_sma200`,
