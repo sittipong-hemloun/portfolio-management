@@ -708,3 +708,161 @@ def replacement_options(
         if len(same):
             return list(same.index[:n])
     return list(pool.index[:n])
+
+
+def _age_days(later: str, earlier: str) -> int:
+    return (pd.Timestamp(later) - pd.Timestamp(earlier)).days
+
+
+def staleness_warnings(
+    price_date: str,
+    pack_date: str | None,
+    holdings_as_of: str | None,
+    rules: Rules,
+    missing_from_watchlist: list[str],
+    cash_present: bool,
+    condition_errors: list[str],
+    *,
+    cash_shortfall_pp: float | None = None,
+) -> list[str]:
+    """Plain-text warnings, holdings age first.
+
+    Ages are calendar days against `price_date`. Order: holdings age, pack age / no
+    pack, tickers missing from the watchlist, cash_usd absent, cash shortfall, then
+    one warning per condition error. Empty list when nothing is stale.
+    """
+    out: list[str] = []
+    if holdings_as_of is None:
+        out.append("holdings.yaml ไม่มีวันที่ as_of: ไม่รู้ว่าข้อมูลพอร์ตเก่าแค่ไหน")
+    else:
+        age = _age_days(price_date, holdings_as_of)
+        if age > rules.max_holdings_age_days:
+            out.append(
+                f"holdings.yaml as_of {holdings_as_of} เก่า {age} วัน "
+                f"(เกิน {rules.max_holdings_age_days} วัน) เทียบราคา {price_date}: "
+                "อัปเดตจำนวนหุ้นและ cash_usd ก่อนใช้"
+            )
+    if pack_date is None:
+        out.append("ไม่มี evidence pack: ยังไม่มีข้อมูลพื้นฐาน gate ธุรกิจจะเป็น unknown (make brief)")
+    else:
+        age = _age_days(price_date, pack_date)
+        if age > rules.max_pack_age_days:
+            out.append(
+                f"evidence pack {pack_date} เก่า {age} วัน "
+                f"(เกิน {rules.max_pack_age_days} วัน): รัน make brief ใหม่"
+            )
+    if missing_from_watchlist:
+        out.append(
+            "ไม่อยู่ใน config/watchlist.yaml (ไม่มีข้อมูล gate): " + ", ".join(missing_from_watchlist)
+        )
+    if not cash_present:
+        out.append("holdings.yaml ไม่มี cash_usd: น้ำหนักคำนวณโดยถือว่าเงินสด = 0")
+    if cash_shortfall_pp is not None and cash_shortfall_pp > 0:
+        out.append(
+            f"เป้าหมายรวมตำแหน่งที่ freeze เกิน 100% อยู่ {cash_shortfall_pp:.1f} จุด: "
+            "ซื้อ ADD ทั้งหมดจากเงินสดไม่ได้ครบ (ไม่ได้ปรับน้ำหนักให้)"
+        )
+    out.extend(f"ประเมินเงื่อนไขไม่ได้: {e}" for e in condition_errors)
+    return out
+
+
+def _wait_text(row: pd.Series, conds: Mapping[tuple[str, str], dict] | None, ticker: str) -> str:
+    """Why a WAIT row waits: the condition with distance, else the primary reason."""
+    primary = str(row.get("primary_reason") or "")
+    if conds is None:
+        return primary
+    if primary == "waiting" and (ticker, "wait_for") in conds:
+        c = conds[(ticker, "wait_for")]
+        key = "wait_for"
+    elif primary == "in_stop_zone" and (ticker, "exit_if") in conds:
+        c = conds[(ticker, "exit_if")]
+        key = "exit_if"
+    else:
+        return primary
+    lvl = "?" if c["level"] is None else f"{c['level']:.2f}"
+    now = "" if c["distance"] is None else f" (now {c['distance'] * 100:+.1f}%)"
+    return (
+        f"{primary}: {c['when']} {lvl}{now}"
+        if key == "exit_if"
+        else (f"waiting: {c['when']} {lvl}{now}")
+    )
+
+
+def review_md(
+    *,
+    price_date: str,
+    pack_date: str | None,
+    holdings_as_of: str | None,
+    warnings: list[str],
+    held_gates: pd.DataFrame,
+    challengers: pd.DataFrame,
+    n_passing: int,
+    actions: pd.DataFrame,
+    options: Mapping[str, list[str]],
+    risk_summary: pd.DataFrame | None,
+    risk_per_mix: Mapping[str, pd.DataFrame] | None,
+    conds: Mapping[tuple[str, str], dict] | None = None,
+) -> str:
+    """The port-review page (spec section 10). Facts and rule results; no choices."""
+    from digest import frame_md
+
+    L: list[str] = ["# Port review", ""]
+    L += [
+        f"- ราคา (yfinance) ณ: {price_date}",
+        f"- evidence pack: {pack_date or 'ไม่มี'}",
+        f"- holdings.yaml as_of: {holdings_as_of or 'ไม่ระบุ'}",
+        "",
+        "ผลของกฎในไฟล์ของคุณ ไม่ใช่คำแนะนำ",
+        "",
+    ]
+    L += [f"- **{w}**" for w in warnings]
+    if warnings:
+        L.append("")
+
+    L += ["## 1. ตัวที่ถือ: ผ่าน gate ไหม", "", frame_md(held_gates, digits=3), ""]
+
+    L += ["## 2. ตัวท้าชิง", ""]
+    L += [frame_md(challengers, digits=3), ""]
+    L += [f"{n_passing} funds pass the gate; top {len(challengers)} shown.", ""]
+
+    L += ["## 3. Drift จากเป้า", ""]
+    drift = actions[["target_pct", "effective_pct", "current_pct", "gap_pp"]]
+    L += [frame_md(drift, digits=1), ""]
+
+    L += ["## 4. การปรับตามกฎของคุณ", ""]
+    view = actions[["action", "reasons"]].copy()
+    view["reasons"] = [
+        ", ".join(r) if isinstance(r, (list, tuple)) else ("" if r is None else str(r))
+        for r in view["reasons"]
+    ]
+    for t, row in actions.iterrows():
+        if row["action"] == "WAIT":
+            view.loc[t, "reasons"] = _wait_text(row, conds, str(t))
+    for col in ("from_pct", "to_pct", "trade_usd", "trade_shares"):
+        view[col] = actions[col]
+    L += [frame_md(view, digits=2), ""]
+    for t, row in actions.iterrows():
+        if row["action"] == "SELL":
+            opts = options.get(str(t)) or []
+            L.append(f"{t}: options, not chosen: {', '.join(opts) if opts else 'none passing'}")
+    L.append("")
+
+    L += ["## 5. Risk: พอร์ตตอนนี้ vs พอร์ตตามกฎ", ""]
+    if risk_summary is None:
+        L += ["ไม่ได้คำนวณ risk ในรอบนี้ (risk was not computed).", ""]
+    else:
+        L += [frame_md(risk_summary, digits=3), ""]
+        for name, frame in (risk_per_mix or {}).items():
+            L += [f"### {name}", "", frame_md(frame, digits=3), ""]
+
+    L += [
+        "## 6. ข้อจำกัด",
+        "",
+        "- แหล่งราคาเดียว: yfinance (ตรวจปิดล่าสุดกับแหล่งอื่นก่อนอ้างราคา)",
+        f"- pack coverage: ข้อมูลพื้นฐานมาจาก pack {pack_date or 'ไม่มี'}; "
+        "กองที่ไม่อยู่ใน pack จะเป็น gate unknown",
+        "- กอง leverage ใช้ผ่าน underlying (proxy) ไม่ใช่ตัวกองเอง",
+        "- replay ≠ forecast: ความเสี่ยงย้อนหลังไม่ใช่การพยากรณ์",
+        "",
+    ]
+    return "\n".join(L)

@@ -597,3 +597,148 @@ def test_corr_to_mix_ignores_unknown_tickers_and_constant_mix():
     flat = _RETS.assign(F=0.0)
     out = rv.corr_to_mix(flat, {"F": 1.0})  # constant series: no warning, NaN
     assert out.isna().all()
+
+
+def test_holdings_age_warning_comes_first():
+    w = rv.staleness_warnings(
+        "2026-11-06", "2026-11-08", "2026-10-02", rv.Rules(), ["XYZ"], False, []
+    )
+    assert "holdings.yaml" in w[0] and "2026-10-02" in w[0]
+    assert any("XYZ" in x for x in w) and any("cash_usd" in x for x in w)
+    assert (
+        rv.staleness_warnings("2026-11-06", "2026-11-08", "2026-11-05", rv.Rules(), [], True, [])
+        == []
+    )
+
+
+def test_pack_age_and_missing_pack():
+    r = rv.Rules()
+    old = rv.staleness_warnings("2026-12-01", "2026-11-08", "2026-12-01", r, [], True, [])
+    assert any("pack" in x for x in old)
+    none = rv.staleness_warnings("2026-12-01", None, "2026-12-01", r, [], True, [])
+    assert any("pack" in x for x in none)
+
+
+def test_cash_shortfall_and_condition_error_warnings():
+    r = rv.Rules()
+    w = rv.staleness_warnings(
+        "2026-11-06",
+        "2026-11-06",
+        "2026-11-06",
+        r,
+        [],
+        True,
+        ["IBB wait_for"],
+        cash_shortfall_pp=7.5,
+    )
+    assert any("7.5" in x and "100" in x for x in w)
+    assert any("IBB wait_for" in x for x in w)
+    quiet = rv.staleness_warnings(
+        "2026-11-06", "2026-11-06", "2026-11-06", r, [], True, [], cash_shortfall_pp=0.0
+    )
+    assert quiet == []
+
+
+def _sample_actions():
+    cols = [
+        "target_pct",
+        "effective_pct",
+        "current_pct",
+        "gap_pp",
+        "action",
+        "reasons",
+        "primary_reason",
+        "from_pct",
+        "to_pct",
+        "trade_usd",
+        "trade_shares",
+    ]
+    rows = {
+        "URAA": [
+            np.nan,
+            0.0,
+            20.0,
+            -20.0,
+            "SELL",
+            ["not_in_target", "gate_fail_trend"],
+            "not_in_target",
+            20.0,
+            0.0,
+            -200.0,
+            -4.0,
+        ],
+        "AIS": [10.0, 12.0, 12.0, 0.0, "FROZEN", ["frozen"], "frozen", 12.0, 12.0, 0.0, 0.0],
+        "IBB": [35.0, 0.0, 0.0, 0.0, "WAIT", ["waiting"], "waiting", 0.0, 0.0, 0.0, 0.0],
+        "CASH": [np.nan, 88.0, 68.0, 20.0, None, [], "", 68.0, 88.0, 0.0, 0.0],
+    }
+    return pd.DataFrame.from_dict(rows, orient="index", columns=cols).rename_axis("ticker")
+
+
+@pytest.fixture
+def sample_inputs():
+    gates = pd.DataFrame(
+        {"verdict": ["FAIL", "PASS"], "close_vs_sma200": [-0.1, 0.05]},
+        index=pd.Index(["URAA", "AIS"], name="ticker"),
+    )
+    chall = pd.DataFrame(
+        {"group": ["a", "b", "c"], "metric": [0.1, 0.2, 0.3]},
+        index=pd.Index(["IGV", "CIBR", "PHO"], name="ticker"),
+    )
+    return dict(
+        price_date="2026-11-06",
+        pack_date="2026-11-08",
+        holdings_as_of="2026-10-02",
+        warnings=["holdings.yaml as_of 2026-10-02 เก่า"],
+        held_gates=gates,
+        challengers=chall,
+        n_passing=12,
+        actions=_sample_actions(),
+        options={"URAA": ["IGV", "CIBR", "PHO"]},
+        risk_summary=None,
+        risk_per_mix=None,
+    )
+
+
+def test_review_md_layout(sample_inputs):
+    md = rv.review_md(**sample_inputs)
+    heads = [ln for ln in md.splitlines() if ln.startswith("#")]
+    assert heads[:7] == [
+        "# Port review",
+        "## 1. ตัวที่ถือ: ผ่าน gate ไหม",
+        "## 2. ตัวท้าชิง",
+        "## 3. Drift จากเป้า",
+        "## 4. การปรับตามกฎของคุณ",
+        "## 5. Risk: พอร์ตตอนนี้ vs พอร์ตตามกฎ",
+        "## 6. ข้อจำกัด",
+    ]
+    assert "ผลของกฎในไฟล์ของคุณ ไม่ใช่คำแนะนำ" in md
+    assert md.index("- **") < md.index("## 1.")
+    assert "options, not chosen: IGV, CIBR, PHO" in md
+    assert "12 funds pass the gate; top 3 shown." in md
+
+
+def test_review_md_wait_shows_condition_and_distance(sample_inputs):
+    conds = {
+        ("IBB", "wait_for"): {
+            "met": False,
+            "distance": 0.008,
+            "level": 212.0,
+            "error": None,
+            "when": "close_below",
+        }
+    }
+    md = rv.review_md(**sample_inputs, conds=conds)
+    assert "waiting: close_below 212.00 (now +0.8%)" in md
+    assert "waiting" in rv.review_md(**sample_inputs)
+
+
+def test_review_md_sell_without_options_and_risk_sections(sample_inputs):
+    sample_inputs["options"] = {}
+    sample_inputs["risk_summary"] = pd.DataFrame(
+        {"vol": [0.2]}, index=pd.Index(["now"], name="mix")
+    )
+    sample_inputs["risk_per_mix"] = {
+        "now": pd.DataFrame({"w": [1.0]}, index=pd.Index(["A"], name="t"))
+    }
+    md = rv.review_md(**sample_inputs)
+    assert "options, not chosen: none passing" in md and "### now" in md
