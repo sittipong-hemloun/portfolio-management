@@ -895,6 +895,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--holdings", default=None, help="holdings yaml (default config/holdings.yaml)")
     args = p.parse_args(argv)
 
+    try:
+        extra_mixes = {text: holdings.parse_mix(text) for text in args.mix}
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     target = load_target(args.target)
     rules = target.rules
     doc = holdings.load_holdings(args.holdings, allow_empty=True)
@@ -918,7 +923,8 @@ def main(argv: list[str] | None = None) -> int:
         breadth = fundamentals["est_eps_up90_1y_share"].to_dict()
 
     pack_tickers = list(facts.index) if facts is not None else []
-    tickers = sorted(set(held) | set(targeted) | set(pack_tickers))
+    mix_tickers = {t for m in extra_mixes.values() for t in m if t != holdings.CASH}
+    tickers = sorted(set(held) | set(targeted) | set(pack_tickers) | mix_tickers)
     closes = _download_closes(tickers, "2y").dropna(how="all")
     price_date = f"{closes.index[-1]:%Y-%m-%d}"
     prices = {
@@ -954,10 +960,13 @@ def main(argv: list[str] | None = None) -> int:
         "current": {t: float(x) for t, x in act["current_pct"].items()},
         "rule-implied": rule_mix,
     }
-    for text in args.mix:
-        mixes[text] = holdings.parse_mix(text)
+    mixes.update(extra_mixes)
     mixes = {k: {t: w for t, w in m.items() if w} for k, m in mixes.items()}
     risk_tickers = sorted({t for m in mixes.values() for t in m if t != holdings.CASH})
+    unpriced = [t for t in risk_tickers if t not in prices]
+    if unpriced:
+        print(f"no price history for {unpriced}", file=sys.stderr)
+        return 1
     risk_summary = risk_per_mix = None
     if risk_tickers:
         rets = holdings.aligned_returns(closes[risk_tickers], ta.TRADING_DAYS)

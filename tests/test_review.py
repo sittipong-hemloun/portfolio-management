@@ -811,3 +811,101 @@ def test_main_unpriced_held_ticker_returns_1_and_writes_nothing(tmp_path, monkey
     rc = rv.main(["--target", str(t), "--holdings", str(h), "--stem", str(stem)])
     assert rc == 1
     assert not (tmp_path / "out" / "review.md").exists()
+
+
+def _pack(root, date="2026-11-08"):
+    d = root / date
+    d.mkdir(parents=True)
+    (d / "run_meta.json").write_text("{}")
+    pd.DataFrame(
+        {
+            "ticker": ["HELD", "CHAL"],
+            "group": ["g", "g"],
+            "letf_leverage": [np.nan, np.nan],
+            "letf_underlying": [None, None],
+        }
+    ).to_csv(d / "facts.csv", index=False)
+    pd.DataFrame(
+        {
+            "etf": ["HELD", "CHAL"],
+            "est_rev_growth_1y_lookthru": [0.2, 0.2],
+            "est_rev_growth_1y_lookthru_cov": [0.9, 0.9],
+            "weight_covered": [0.9, 0.9],
+        }
+    ).to_csv(d / "fundamentals.csv", index=False)
+    pd.DataFrame({"ticker": ["HELD", "CHAL"], "HELD": [1.0, 0.1], "CHAL": [0.1, 1.0]}).to_csv(
+        d / "correlation_1y.csv", index=False
+    )
+
+
+@pytest.fixture
+def cli_env(tmp_path, monkeypatch):
+    import etf_universe
+    import runs
+
+    root = tmp_path / "runs"
+    root.mkdir()
+    monkeypatch.setattr(runs, "RUNS_DIR", root)
+    monkeypatch.setattr(etf_universe, "universe_tickers", lambda: ["HELD", "CHAL", "AAA"])
+    monkeypatch.setattr(rv, "_download_closes", _fake_closes)
+    return tmp_path, root
+
+
+def _run(tmp_path, t, h, *extra):
+    stem = tmp_path / "out" / "review"
+    rc = rv.main(["--target", str(t), "--holdings", str(h), "--stem", str(stem), *extra])
+    return rc, stem.with_suffix(".md")
+
+
+def test_main_sell_path_lists_options(cli_env):
+    tmp_path, root = cli_env
+    _pack(root)
+    t, h = _cli_files(tmp_path, held_ticker="HELD")
+    t.write_text("targets: []\n")
+    rc, md = _run(tmp_path, t, h)
+    assert rc == 0
+    text = md.read_text()
+    assert "SELL" in text and "options, not chosen: CHAL" in text
+
+
+def test_main_mix_only_ticker_is_downloaded(cli_env):
+    tmp_path, root = cli_env
+    t, h = _cli_files(tmp_path)
+    rc, md = _run(tmp_path, t, h, "--mix", "MIXONLY=50,CASH=50")
+    assert rc == 0
+    assert "### MIXONLY=50,CASH=50" in md.read_text()
+
+
+def test_main_mix_ticker_without_prices_returns_1(cli_env, monkeypatch):
+    tmp_path, root = cli_env
+    t, h = _cli_files(tmp_path)
+    monkeypatch.setattr(
+        rv, "_download_closes", lambda tk, p: _fake_closes([x for x in tk if x != "NOPE"], p)
+    )
+    rc, md = _run(tmp_path, t, h, "--mix", "NOPE=50,CASH=50")
+    assert rc == 1 and not md.exists()
+
+
+def test_main_bad_mix_returns_1_before_download(cli_env, monkeypatch):
+    tmp_path, root = cli_env
+    t, h = _cli_files(tmp_path)
+    calls = []
+    monkeypatch.setattr(rv, "_download_closes", lambda tk, p: calls.append(tk))
+    rc, md = _run(tmp_path, t, h, "--mix", "garbage")
+    assert rc == 1 and not calls and not md.exists()
+
+
+def test_main_no_pack_warns(cli_env):
+    tmp_path, root = cli_env
+    t, h = _cli_files(tmp_path)
+    rc, md = _run(tmp_path, t, h)
+    assert rc == 0
+    assert "ไม่มี evidence pack" in md.read_text()
+
+
+def test_main_all_cash_account(cli_env):
+    tmp_path, root = cli_env
+    t, h = _cli_files(tmp_path)
+    h.write_text('as_of: "2026-10-02"\ncash_usd: 500\nholdings: []\n')
+    rc, md = _run(tmp_path, t, h)
+    assert rc == 0 and "## 4. การปรับตามกฎของคุณ" in md.read_text()
