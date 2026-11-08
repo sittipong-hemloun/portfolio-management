@@ -1941,8 +1941,17 @@ def test_over_cap_note_says_whether_adds_are_in_the_excess():
     conc = rv.concentration({"A": 40.0, "B": 20.0}, cof)
     (n2,) = [n for n in rv.concentration_notes(warn, conc, mixed, mixed, cof) if "เกินเพดาน" in n]
     assert "ถืออยู่แล้ว" not in n2 and "ADD B" in n2 and "on_cluster_cap: warn" in n2
+    # wait mode: the cap passed B on post-trade weights (A stays at 31), the targets read 54
+    wait = rv.Rules()
+    below = _acts(A=(True, 31.0, 35.0, "HOLD", 31.0), B=(False, 0.0, 19.0, "ADD", 19.0))
+    capped = rv.apply_cluster_cap(below, cof, wait, 1000.0, {})
+    assert capped.loc["B", "action"] == "ADD"
+    conc3 = rv.concentration({"A": 35.0, "B": 19.0}, cof)
+    (n3,) = [n for n in rv.concentration_notes(wait, conc3, below, capped, cof) if "เกินเพดาน" in n]
+    assert "ADD B" in n3 and "หลังเทรด" in n3 and "on_cluster_cap: warn" not in n3
     print(n1)
     print(n2)
+    print(n3)
 
 
 def test_main_mix_ticker_does_not_bridge_clusters_for_the_cap(cli_env):
