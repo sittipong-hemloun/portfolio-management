@@ -30,6 +30,8 @@ def test_real_target_file_loads():
         "targets:\n- {ticker: A, weight: 10, freeze: true}\n",
         "targets:\n- {ticker: A, weight: 10}\n- {ticker: a, weight: 10}\n",
         "targets:\n- {ticker: A, weight: 0}\n",
+        "targets:\n- {ticker: A, weight: .nan}\n",
+        "targets:\n- {ticker: A, weight: .inf}\n",
         "targets:\n- {ticker: A}\n",
         "targets:\n- {ticker: CASH, weight: 10}\n",
         "targets:\n- {ticker: A, weight: 10, wait_for: {when: close_above}}\n",
@@ -429,3 +431,53 @@ def test_all_cash_account_flows_through_without_warnings():
     assert out.loc["IBB", "action"] == "ADD" and out.loc["IBB", "trade_usd"] == 350.0
     assert out.loc["IBB", "trade_shares"] == pytest.approx(1.75)
     assert out.loc["CASH", "current_pct"] == pytest.approx(100.0)
+
+
+@pytest.mark.parametrize("bad", [None, "abc", -1, float("inf")])
+def test_current_weights_rejects_bad_shares(bad):
+    pos, px = _cur({"A": (1, 1.0), "B": (1, 1.0)})
+    pos["shares"] = pos["shares"].astype(object)
+    pos.loc["B", "shares"] = bad
+    with pytest.raises(ValueError, match="B") as e:
+        rv.current_weights(pos, px, None)
+    assert "A" not in str(e.value).split("[")[1]
+
+
+def test_current_weights_zero_shares_is_allowed_not_held():
+    pos, px = _cur({"A": (0, np.nan), "B": (2, 5.0)})
+    cur, total = rv.current_weights(pos, px, None)
+    assert total == 10.0 and cur.loc["A", "current_pct"] == 0
+
+
+def test_cash_shortfall_flagged_not_rescaled():
+    cur = pd.DataFrame(
+        {"shares": [1.0], "current_pct": [6.0]}, index=pd.Index(["TTXU"], name="ticker")
+    )
+    rows = [rv.TargetRow("TTXU", None, True)] + [
+        rv.TargetRow(t, w) for t, w in (("IBB", 35.0), ("SKYY", 35.0), ("SMH", 30.0))
+    ]
+    target = rv.Target(None, rv.Rules(), rows)
+    gates = {t: _gate("pass") for t in ("TTXU", "IBB", "SKYY", "SMH")}
+    out = rv.actions(rv.effective_targets(cur, target, gates, {}), {}, 1000.0, 5.0)
+    assert out.loc["CASH", "effective_pct"] == pytest.approx(-6.0)
+    assert out.loc["CASH", "reasons"] == ["cash_shortfall"]
+    assert out.loc["CASH", "primary_reason"] == "cash_shortfall"
+    assert out.loc["IBB", "effective_pct"] == 35.0  # weights untouched
+
+
+def test_normal_case_has_no_cash_shortfall():
+    eff = rv.effective_targets(
+        _held_cur(35), rv.Target(None, rv.Rules(), [_row()]), {"X": _gate("pass")}, {}
+    )
+    out = rv.actions(eff, {"X": 10.0}, 1000.0, 5.0)
+    assert out.loc["CASH", "reasons"] == [] and out.loc["CASH", "primary_reason"] is None
+
+
+@pytest.mark.parametrize("col", ["current_pct", "effective_pct"])
+def test_actions_raise_on_non_finite_weight(col):
+    eff = rv.effective_targets(
+        _held_cur(35), rv.Target(None, rv.Rules(), [_row()]), {"X": _gate("pass")}, {}
+    )
+    eff.loc["X", col] = np.nan
+    with pytest.raises(ValueError, match="X"):
+        rv.actions(eff, {"X": 10.0}, 1000.0, 5.0)

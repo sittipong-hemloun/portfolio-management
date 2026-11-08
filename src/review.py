@@ -125,8 +125,8 @@ def _row(i: int, raw: object) -> TargetRow:
         if weight is None:
             raise ValueError(f"{ticker}: needs a `weight` (or `freeze: true`)")
         weight = float(weight)
-        if weight <= 0:
-            raise ValueError(f"{ticker}: weight must be > 0, got {weight}")
+        if not np.isfinite(weight) or weight <= 0:
+            raise ValueError(f"{ticker}: weight must be a finite number > 0, got {weight}")
     policies = {}
     for name in ("on_gate_fail", "on_unknown"):
         v = raw.get(name)
@@ -369,7 +369,11 @@ def current_weights(
         empty = pd.DataFrame({c: pd.Series(dtype=float) for c in _CUR_COLS})
         return empty.rename_axis("ticker"), cash_v
     pos = positions.copy()
-    pos["shares"] = pd.to_numeric(pos["shares"], errors="coerce").fillna(0.0).astype(float)
+    shares = pd.to_numeric(pos["shares"], errors="coerce").astype(float)
+    bad = [str(t) for t in pos.index[~np.isfinite(shares) | (shares < 0)]]
+    if bad:
+        raise ValueError(f"shares must be a finite number >= 0 for: {bad}")
+    pos["shares"] = shares
     pos["cost_usd"] = pd.to_numeric(pos["cost_usd"], errors="coerce").astype(float)
     marked = holdings.mark_to_prices(pos, prices)
     held = pos["shares"] > 0
@@ -525,8 +529,19 @@ def actions(
     the band, so a target smaller than the band is still bought.
     The appended CASH row has current_pct = 100 - sum of the ticker rows' current_pct,
     effective_pct = 100 - sum of their effective_pct, gap_pp, no action (None) and
-    trade_usd / trade_shares 0.0; held False, target_pct NaN, no reasons.
+    trade_usd / trade_shares 0.0; held False, target_pct NaN. Reasons are empty unless
+    the CASH effective weight is negative (the owner's weights plus frozen holdings
+    exceed 100): then reasons == ["cash_shortfall"] and primary_reason the same. The
+    weights are never rescaled. A non-finite current / effective weight on a ticker row
+    raises ValueError naming it.
     """
+    nonfinite = [
+        str(t)
+        for t, r in eff.iterrows()
+        if not (np.isfinite(r["current_pct"]) and np.isfinite(r["effective_pct"]))
+    ]
+    if nonfinite:
+        raise ValueError(f"non-finite current / effective weight for: {nonfinite}")
     recs = []
     for t, r in eff.iterrows():
         cur, e = float(r["current_pct"]), float(r["effective_pct"])
@@ -561,6 +576,7 @@ def actions(
         )
     cash_cur = 100.0 - float(eff["current_pct"].sum())
     cash_eff = 100.0 - float(eff["effective_pct"].sum())
+    short = cash_eff < -1e-9
     recs.append(
         {
             "ticker": "CASH",
@@ -568,8 +584,8 @@ def actions(
             "current_pct": cash_cur,
             "target_pct": np.nan,
             "effective_pct": cash_eff,
-            "reasons": [],
-            "primary_reason": None,
+            "reasons": ["cash_shortfall"] if short else [],
+            "primary_reason": "cash_shortfall" if short else None,
             "gap_pp": cash_eff - cash_cur,
             "action": None,
             "from_pct": cash_cur,
