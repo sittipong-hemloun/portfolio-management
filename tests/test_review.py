@@ -1808,3 +1808,65 @@ def test_review_md_section5_concentration(sample_inputs):
     assert sec.index("### การกระจุกตัว") < sec.index("ไม่ได้คำนวณ risk")
     assert "IBB, SKYY" in sec and "- ENB: 1.56" in sec and "- max cluster: 65.0%" in sec
     print(sec)
+
+
+def _cap_cli(tmp_path, root, rule_lines=""):
+    names = ["AAA", "BBB", "CCC"]
+    d = root / "2026-11-08"
+    d.mkdir(parents=True)
+    (d / "run_meta.json").write_text("{}")
+    pd.DataFrame(
+        {"ticker": names, "group": "g", "letf_leverage": np.nan, "letf_underlying": None}
+    ).to_csv(d / "facts.csv", index=False)
+    pd.DataFrame(
+        {
+            "etf": names,
+            "est_rev_growth_1y_lookthru": 0.2,
+            "est_rev_growth_1y_lookthru_cov": 0.9,
+            "weight_covered": 0.9,
+        }
+    ).to_csv(d / "fundamentals.csv", index=False)
+    m = np.array([[1, 0.85, 0.2], [0.85, 1, 0.2], [0.2, 0.2, 1]])
+    pd.DataFrame(m, index=pd.Index(names, name="ticker"), columns=names).to_csv(
+        d / "correlation_1y.csv"
+    )
+    t = tmp_path / "t.yaml"
+    t.write_text(
+        f"rules:\n  max_pack_age_days: 100000\n{rule_lines}"
+        "targets:\n- {ticker: AAA, weight: 35}\n- {ticker: BBB, weight: 30}\n"
+        "- {ticker: CCC, weight: 20}\n"
+    )
+    h = tmp_path / "h.yaml"
+    h.write_text('as_of: "2026-02-24"\ncash_usd: 1000\nholdings: []\n')
+    return t, h
+
+
+def test_main_theme_cap_end_to_end(cli_env):
+    tmp_path, root = cli_env
+    t, h = _cap_cli(tmp_path, root)
+    rc, md = _run(tmp_path, t, h)
+    assert rc == 0
+    text = md.read_text()
+    sec4 = "\n".join(_section(text, 4))
+    assert "| AAA | ADD" in sec4 and "| CCC | ADD" in sec4
+    assert "| BBB | WAIT | cluster_cap" in sec4
+    drift = next(ln for ln in "\n".join(_section(text, 3)).splitlines() if ln.startswith("| CASH"))
+    assert float(drift.split("|")[3]) == pytest.approx(45.0)  # 100 - (35 + 20)
+    sec5 = "\n".join(_section(text, 5))
+    assert "### การกระจุกตัว" in sec5
+    rule_part = sec5.split("**rule-implied**")[1]
+    assert "| AAA | 35.0 |" in rule_part and "| CCC | 20.0 |" in rule_part
+    assert "BBB" not in rule_part  # waits: weight 0, not in the implied mix
+    assert any(ln.startswith("- **BBB:") and "50%" in ln for ln in text.splitlines())
+
+
+def test_main_theme_cap_warn_mode_keeps_add_and_notes(cli_env):
+    tmp_path, root = cli_env
+    t, h = _cap_cli(tmp_path, root, "  on_cluster_cap: warn\n")
+    rc, md = _run(tmp_path, t, h)
+    assert rc == 0
+    text = md.read_text()
+    assert "| BBB | ADD" in text and "cluster_cap" not in text
+    assert any("AAA, BBB" in ln and "65.0%" in ln and "50%" in ln for ln in text.splitlines())
+    sec5 = "\n".join(_section(text, 5))
+    assert "| 0 | AAA, BBB | 65.0 |" in sec5.split("**rule-implied**")[1]
