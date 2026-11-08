@@ -143,7 +143,14 @@ volume confirmation, and fund flows. Distinguish a counter-trend bounce from a
 trend. Heavy inflows after a large price gain are a crowding warning, not
 confirmation.
 
-### 6. Risk
+### 6. Outside view (base rates)
+Before judging a candidate's situation, state it as rules and run
+`make base-rates WHEN="..."` (e.g. `close_vs_sma200<-0.1,sma50_above_sma200==1,ret_21d<-0.2`).
+Quote the forward-return median, quartiles and `share_positive` next to the
+all-days baseline, and `n_event_months` as the sample size. Say when one period
+(e.g. 2020) dominates the events. A base rate informs the view; it is not the view.
+
+### 7. Risk
 Macro, valuation, political, regulatory, concentration, liquidity, and vehicle
 risk. For each candidate give a **specific invalidation trigger** — a price level
 or a named macro print.
@@ -214,6 +221,24 @@ the fundamental case.
 
 **Risk Factors:** the main risks and the **exact conditions that invalidate the
 thesis** — a price level or a named macro print.
+
+# Pre-mortem — before you finalise the ranking
+
+For each of the three picks, assume it is six months later and the pick has
+clearly failed (stopped out, or trailing its benchmark by 15%+). Write the three
+most likely reasons, as specific as a named print, a date or a price. Then check
+each reason against the pick's invalidation list and `config/watch.yaml`: every
+reason should map to an observable that would warn you. Add the missing ones as
+invalidation lines (and offer them to the owner as watch conditions). Put the
+pre-mortem in the REPORT under each pick, labelled opinion. If a reason has no
+observable warning at all, say so — that is a risk the pick carries blind.
+
+# Gate table
+
+Before the ranking table, show which candidates pass the gates (demand growing;
+not vetoed technically) and, for each one that fails, the exact observable that
+would make it pass (e.g. "close above SMA200 at $521.76"). The owner reads this
+more easily than a ranking alone.
 
 # Final requirements
 

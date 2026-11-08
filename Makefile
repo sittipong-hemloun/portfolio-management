@@ -3,7 +3,7 @@ PY := .venv/bin/python
 PIP := .venv/bin/pip
 T ?= URNM
 
-.PHONY: help setup test lint fmt brief macro collect fundamentals profile nb clean query sync-db app outcomes holdings watch base-rates
+.PHONY: help setup test lint fmt brief macro collect fundamentals profile nb clean query sync-db app outcomes holdings watch base-rates edca
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -44,6 +44,9 @@ profile: ## deep profile one ETF:  make profile T=XBI  (ARGS="--as-of 2026-06-30
 
 outcomes: ## realised returns + level breaches of every analysis/runs/*/picks.json -> data/outcomes.*
 	$(PY) src/outcomes.py $(ARGS)
+
+edca: ## your EDCA amounts this month: make edca PLAN="IBB=35,SKYY=35" BASE=300 STEP=150 (ARGS=--replay)
+	$(PY) src/edca.py --plan "$(PLAN)" --base $(BASE) --step $(STEP) $(ARGS)
 
 base-rates: ## outside view: make base-rates WHEN="close_vs_sma200<0,sma50_above_sma200==1"
 	$(PY) src/base_rates.py --when "$(WHEN)" $(ARGS)

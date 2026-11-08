@@ -38,6 +38,7 @@ Then fill the gaps in §4 from the web and MCP tools, and only then form a view.
 | What past picks did since | `make outcomes` (`ARGS="--as-of 2026-10-30"` to cut the window) |
 | Risk of the owner's current mix | `make holdings` (prints; network) |
 | Base rate for a situation | `make base-rates WHEN="close_vs_sma200<0,sma50_above_sma200==1"` (`ARGS="--tickers SMH SOXX --period max"`) |
+| EDCA amounts under the owner's rule | `make edca PLAN="IBB=35,SKYY=35" BASE=300 STEP=150` (`ARGS=--replay` for DCA vs EDCA history) |
 | Owner's watch conditions | `make watch` → `data/watch.md` (edit `config/watch.yaml`) |
 | Risk of weights the owner proposes | `make holdings MIX="SMH=30,SKYY=35,IBB=35"`; compare several: `ARGS='--mix "A=1" --mix "B=1,CASH=1"'` |
 | Verify the toolkit | `make test && make lint` |
@@ -251,5 +252,9 @@ fetches the live 3M bill; set a decimal to pin it).
   invented figure. Every gap in §4 belongs in a limitations section.
 - **Cross-check the latest close** against Massive before quoting a price.
 - **Prefer the median** when weighted and median diverge, and show both.
+- **Run a pre-mortem** before the ranking is final (prompt: "Pre-mortem"): three
+  concrete failure reasons per pick, each mapped to an invalidation line or a
+  watch condition. Evidence for it is modest (it surfaces more reasons and cuts
+  overconfidence; Veinott, Klein & Wiggins 2010), and it costs one paragraph.
 - **Record your picks** in `picks.json` next to the REPORT, with price levels you
   would actually act on — the ledger is how the next brief learns anything.

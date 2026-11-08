@@ -50,6 +50,7 @@ make holdings    # risk facts of config/holdings.yaml at the last close (network
 make holdings MIX="SMH=30,SKYY=35,IBB=35"   # what-if: same facts for weights YOU type (CASH ok)
 make watch       # does each config/watch.yaml condition hold on the latest close? -> data/watch.md
 make base-rates WHEN="close_vs_sma200<0,sma50_above_sma200==1"   # what happened next, historically
+make edca PLAN="IBB=35,SKYY=35,SMH=30" BASE=300 STEP=150   # EDCA amounts this month (ARGS=--replay)
 ```
 
 `make brief` is the entry point for any analysis. It writes a dated folder under
@@ -90,6 +91,7 @@ Direct equivalents if `make` is unavailable: `.venv/bin/python -m pytest`,
 | `src/holdings.py` | owner's broker positions from `config/holdings.yaml` + arithmetic on them (value, P&L, weight) + `portfolio_risk()`: vol, per-position risk share, drawdown of the CURRENT mix replayed over past returns. `compare_mixes()` / `--mix` replays weight sets the owner types in. Facts only — never a target weight. |
 | `src/outcomes.py` | **pick ledger.** Reads `analysis/runs/<date>/picks.json` (the analyst's recorded picks, ranges, stop / invalidation levels) and measures what prices did afterwards: return vs SPY and benchmark, max gain / loss, level breaches. No grade, no hit rate. |
 | `src/base_rates.py` | **outside view.** For a condition stated as rules on causal daily features, finds every episode start in each fund's history and reports forward-return statistics next to an all-days baseline, with the number of distinct event months. Survivorship-biased (today's funds); not a forecast. |
+| `src/edca.py` | Enhanced DCA (Dunham & Friesen 2012): this month's amount per ticker under the OWNER's base / step / weights, from each ticker's last completed month, plus a DCA-vs-EDCA replay (money-weighted return). The owner supplies every input. |
 | `src/watch.py` | checks the owner's `config/watch.yaml` conditions (price / SMA200 / breadth vs a level) on the latest close and the last few closes. Reports, never decides. A weekly scheduled task runs it. |
 | `src/runs.py` | discover + load completed `analysis/runs/<date>/` packs; `facts_history()` for one metric across runs. Read-only. |
 | `src/db.py` | **local analytics engine.** DuckDB SQL execution over Parquet fact tables stored under `data/parquet/`. |
@@ -104,6 +106,12 @@ Direct equivalents if `make` is unavailable: `.venv/bin/python -m pytest`,
 | `docs/DATA_SOURCES.md` | live/blocked status of every data source + MCP tool (tested 2026-08-29). |
 | `docs/TECHNIQUES.md` | notes on comparable projects + which techniques this repo borrowed. |
 | `data/` | generated output + cache. Git-ignored. Never commit. |
+
+## Workflow skill
+
+`.claude/skills/cio-brief/SKILL.md` is the order of work for a brief (fresh pack →
+outcomes / watch / holdings → evidence → news → gate table → base rates → rank →
+pre-mortem → REPORT + picks.json). Use it for any "new picks" request.
 
 ## Pick ledger and leveraged funds
 
@@ -136,7 +144,6 @@ Direct equivalents if `make` is unavailable: `.venv/bin/python -m pytest`,
 - Type hints on public functions. `from __future__ import annotations` at top.
 - Windows / periods are **parameters with conventional defaults** (RSI 14,
   252 trading days) or read from `config/run.yaml` — never inline literals in logic.
-- Each function's docstring states plainly whether its output is a fact.
 - Indicator functions take a price `Series`/`DataFrame` with an ascending
   `DatetimeIndex` and return plain numbers or small frames.
 - New output column? Add its unit/meaning to `digest.METRIC_LEGEND` (exact name,

@@ -83,6 +83,7 @@ make holdings                                     # risk of the current holdings
 make holdings MIX="SMH=30,SKYY=35,IBB=35"         # what-if: the same facts for weights you choose (CASH allowed)
 make watch                                        # which config/watch.yaml conditions hold on the latest close
 make base-rates WHEN="drawdown_252d<-0.3"         # what happened next, historically, after that condition began
+make edca PLAN="IBB=35,SKYY=35" BASE=300 STEP=150 # your EDCA amounts this month (ARGS=--replay for DCA vs EDCA)
 ```
 
 Past runs live in `analysis/runs/<date>/` and are never overwritten — don't quote
