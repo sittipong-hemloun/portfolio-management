@@ -210,7 +210,10 @@ which other vehicles (narrower or broader) were compared and rejected.
 
 **Cluster & ENB:** the pick's cluster (funds with 1y correlation >= `cluster_rho`
 in `config/target.yaml`) and the effective number of bets (ENB) of the three picks
-together (from `make review`, Section 5); flag ENB < 2 as one bet in three costumes.
+together, from `make review MIX="A=..,B=..,C=.."` (Section 5, that mix's block);
+flag ENB < 2 as one bet in three costumes. Clusters for picks are computed among
+the picks and the holdings (plus the target.yaml rows), not across the whole
+universe (single linkage at 0.80 chains 35 of 74 funds into one cluster).
 
 **Current Price:** latest price with the date and source of that quote.
 

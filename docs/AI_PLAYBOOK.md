@@ -215,8 +215,11 @@ The columns that carry the most information, and why:
   1y daily correlation >= `cluster_rho` are one theme; the block lists each theme's
   share of the account and ENB (effective number of independent bets; 1.0 = one bet).
   A theme over `max_cluster_pct` turns a new ADD into WAIT (`cluster_cap`) when
-  `on_cluster_cap: wait`; held positions are never trimmed by it, only warned. Quote
-  ENB and the cap rule beside any pick that shares a theme with a holding.
+  `on_cluster_cap: wait`; held positions are never trimmed by it, only warned. The
+  cap clusters held + targeted funds only; each `MIX=` block is clustered on its own
+  (with the holdings), so a what-if ticker never changes Section 4. Quote ENB (shown
+  with the invested %) and the cap rule beside any pick that shares a theme with a
+  holding.
 
 - **`make base-rates`** — the outside view before an opinion. State the
   situation a candidate is in as rules (features: `close_vs_sma200`,
@@ -244,7 +247,7 @@ This is the important section. Do not silently omit these — state them.
 |---|---|---|
 | **Fund flows** | No source reachable from code. `yfinance.get_shares_full()` returns `None`; Massive `etf-global/fund-flows` returns **403**; FMP `etfAndMutualFunds` is **plan-gated**. | WebSearch for `"<TICKER> ETF net flows"` (etf.com, VettaFi, etfdb). **Direct WebFetch of etf.com and etfdb.com returns HTTP 403** — the numbers surface only through search snippets, which blend providers and as-of dates. Say that when you quote them. |
 | **Vendor ETF multiples** | Not obtainable. | Use `fundamentals.csv` (constituent roll-up) and label it as your own construction. The issuer's own fund page (e.g. globalxetfs.com) often publishes a headline P/E — and it can differ a lot from the constituent roll-up, because methodologies differ on loss-makers. Quote the range, not one number. |
-| **Analyst estimate revisions** | Partly in code since 2026-10-05: `est_*` columns in `fundamentals.csv` (yfinance earningsTrend — consensus today and 90 days ago, 30-day revision counts). Today-only; a `--as-of` pack has them only from a snapshot that collected them. No price targets, ratings or longer history. | FMP `analyst` per constituent, or WebSearch, for anything beyond that. |
+| **Analyst estimate revisions** | Partly in code since 2026-10-05: `est_*` columns in `fundamentals.csv` (yfinance earningsTrend — consensus today and 90 days ago, 30-day revision counts). Today-only per fetch; a `--as-of` pack has them only from a snapshot that collected them. History is being built: `make snapshot` (weekly) records them, with ETF assets, under `analysis/snapshots/<date>/` — usable as a revision series after ~8–12 weekly snapshots; fewer than that, say so. No price targets or ratings. | `analysis/snapshots/` for the weekly history; FMP `analyst` per constituent, or WebSearch, for anything beyond that. |
 | **Inflation Breakevens / Fed Funds / M2 / Credit Spread** | Resolved via FRED (`src/fred.py`). | Official FRED series are included directly in `make macro` and `macro.csv` (DFF, M2SL, T10YIE, T5YIE, STLFSI4, BAMLH0A0HYM2). **In `--as-of` packs:** observations are held back until their release lag has passed (`fred_release_lag_bdays`), but values are the latest revision, not the vintage known on that date. For headline CPI/PCE point prints and FOMC calendar, use WebSearch or FMP `economics`. |
 | **Real-time / latest quote** | yfinance daily bars can lag a session. | **Massive** `/v2/aggs/ticker/{T}/range/1/day/{from}/{to}` is authoritative and has been a full day ahead of yfinance. Always cross-check the last close before quoting a price. |
 | **Dated catalysts** | None. | WebSearch. Demand a *date* — "strong secular demand" is not a catalyst. |

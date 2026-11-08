@@ -52,6 +52,7 @@ job, done from the tables the code produces.
 | `src/review.py` | `make review`: applies the owner's `config/target.yaml` rules to `config/holdings.yaml` → `data/review.md` (gate, challengers, drift, rule-implied actions, risk). Never invents a weight. |
 | `src/outcomes.py` | realised returns and stop / invalidation breaches of the picks recorded in `analysis/runs/<date>/picks.json` |
 | `src/runs.py` | discover + load completed `analysis/runs/<date>/` packs; `facts_history()` for one metric across runs. Read-only. |
+| `src/snapshots.py` | `make snapshot` (weekly): today's analyst estimates (`est_*`) and ETF assets → `analysis/snapshots/<New York date>/`. Refuses a week with no estimates (exit 2); flags one without assets (exit 3). |
 | `src/db.py` | DuckDB SQL over the Parquet copy of every live run (`make query`, `make sync-db`) |
 | `src/data_fetcher.py` | generic OHLCV downloader + disk cache; general-purpose |
 | `config/watchlist.yaml` | **editable ETF list** — pure data, `ticker` + your tags. Edit freely. |
@@ -68,6 +69,7 @@ job, done from the tables the code produces.
 | `tests/` | pytest — analytics, fundamentals roll-up, schemas, config; offline |
 | `prompts/cio-etf-brief.md` | **reusable analysis prompt** — no dates or findings baked in |
 | `analysis/runs/<date>/` | dated evidence packs, never overwritten |
+| `analysis/snapshots/<date>/` | weekly estimate + ETF-asset history (`fundamentals.csv`, `constituents.csv`, `etf_assets.csv`). Irreplaceable: tracked in git, never overwritten. |
 | `Makefile` | `setup / check / test / lint / typecheck / fmt / brief / macro / collect / fundamentals / profile / nb / nb-clean / check-picks / query / sync-db` |
 | `data/` | generated output + cache. Git-ignored. |
 

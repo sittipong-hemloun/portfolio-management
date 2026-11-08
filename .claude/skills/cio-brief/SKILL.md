@@ -33,7 +33,9 @@ options and let them choose.
    for each candidate, fund flows if any surface. Cite; mark single-source items.
 5. **Gate table.** Who passes (demand growing AND not vetoed: above SMA200, no
    fresh death cross), who fails and the exact observable that would make it pass.
-   Count independent bets with the correlation file (ρ ≥ ~0.9 = one bet).
+   Count independent bets with the correlation file: ρ ≥ 0.9 marks the "same bet"
+   (near-duplicates); theme clusters use `cluster_rho` (0.80, `config/target.yaml`)
+   — see step 7.
 6. **Outside view.** For each pick's situation, `make base-rates WHEN="..."`;
    quote median / quartiles / share_positive vs the baseline and
    `n_event_months`; say when one period dominates.

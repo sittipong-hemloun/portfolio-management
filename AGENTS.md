@@ -56,7 +56,8 @@ make lint        # ruff check + format --check   (make fmt applies the fixes)
 make typecheck   # pyright; config in pyproject.toml resolves the src/ + config/ imports
 make brief       # FULL evidence pack -> analysis/runs/<date>/   <- start of any analysis
 make help        # every other target: collect, fundamentals, profile, macro, query,
-                 # sync-db, outcomes, holdings, watch, base-rates, edca, review, nb, app
+                 # sync-db, outcomes, holdings, watch, base-rates, edca, review, snapshot,
+                 # nb, app
 ```
 
 What each analysis target is for: `docs/AI_PLAYBOOK.md` §1. Direct equivalents if
@@ -90,6 +91,9 @@ parts that are not obvious from the code:
 - `config/*.yaml` is pure data the owner edits; `config/holdings.yaml` is the
   owner's real broker positions.
 - `data/` is generated output + cache. Git-ignored. Never commit.
+- `analysis/snapshots/<date>/` (`make snapshot`, weekly) records analyst estimates
+  and ETF assets that no source keeps a history of: irreplaceable, tracked in git,
+  never overwritten (a done date refuses without `--force`; do not force it).
 - `.ignore` hides the generated pack files (`facts.csv`, `facts.md`, ...) from
   ripgrep-based search; git still tracks them. Read one by its path, or search
   with `rg --no-ignore`. Write-ups and picks.json stay searchable.
