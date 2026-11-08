@@ -153,6 +153,9 @@ def test_trend_gate_on_closes_skips_trailing_nan_and_short_history():
     down = pd.Series(np.linspace(160, 100, 260), index=idx)
     g = rv.trend_gate(down, R)
     assert g["status"] == "fail" and g["flip"].startswith("close > ")
+    # flip % is the rise needed to reach the SMA200: positive, = sma200 / last_close - 1
+    pct = float(g["flip"].split("SMA200, ")[1].rstrip("%)")) / 100
+    assert pct > 0 and pct == pytest.approx(g["sma200"] / g["last_close"] - 1, abs=0.001)
 
 
 def test_gate_verdict_combines():
@@ -184,3 +187,14 @@ def test_gate_without_closes_and_gate_table():
     assert t.loc["A", "verdict"] == "unknown"
     for col in ("flip", "trailing", "profitable", "slow"):
         assert col in t.columns
+
+
+def test_business_gate_is_strict_at_min_growth():
+    f = _fund(
+        Z={
+            "est_rev_growth_1y_lookthru": 0.0,
+            "est_rev_growth_1y_lookthru_cov": 0.9,
+            "weight_covered": 1.0,
+        }
+    )
+    assert rv.business_gate("Z", f, None, R)["status"] == "fail"

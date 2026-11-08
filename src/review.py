@@ -213,7 +213,7 @@ def business_gate(
     fund_cov = _num(fundamentals, row, "weight_covered") * cov
     if np.isnan(metric) or np.isnan(cov) or cov < rules.min_coverage:
         status = "unknown"
-    elif metric >= rules.min_growth:
+    elif metric > rules.min_growth:
         status = "pass"
     else:
         status = "fail"
