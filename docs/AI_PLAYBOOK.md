@@ -37,6 +37,7 @@ Then fill the gaps in §4 from the web and MCP tools, and only then form a view.
 | One fund in depth | `make profile T=GDXJ` |
 | What past picks did since | `make outcomes` (`ARGS="--as-of 2026-10-30"` to cut the window) |
 | Risk of the owner's current mix | `make holdings` (prints; network) |
+| The owner's rules applied to holdings | `make review` → `data/review.md` (`MIX="IBB=50,CASH=50" ARGS="--top 15"`) |
 | Base rate for a situation | `make base-rates WHEN="close_vs_sma200<0,sma50_above_sma200==1"` (`ARGS="--tickers SMH SOXX --period max"`) |
 | EDCA amounts under the owner's rule | `make edca PLAN="IBB=35,SKYY=35" BASE=300 STEP=150` (`ARGS=--replay` for DCA vs EDCA history) |
 | Owner's watch conditions | `make watch` → `data/watch.md` (edit `config/watch.yaml`) |
@@ -201,6 +202,12 @@ The columns that carry the most information, and why:
   one or several (`--mix` repeats) — next to the current holdings, all on the same
   window. `CASH` is a zero-return slice. `%` or plain numbers; only proportions
   matter. If they ask for your opinion on weights, label it as opinion.
+- **`make review`** → `data/review.md` applies the owner's `config/target.yaml`
+  rules to `config/holdings.yaml`. Read warnings at the top first, especially a
+  stale holdings.yaml. Section 4 lists each position's rule-implied action
+  (HOLD / ADD / TRIM / SELL / WAIT, with USD and shares): it is the result of the
+  owner's own rules, not advice. WAIT shows the condition it waits for. Options
+  under SELL are listed, not chosen. Say so when quoting.
 
 - **`make base-rates`** — the outside view before an opinion. State the
   situation a candidate is in as rules (features: `close_vs_sma200`,

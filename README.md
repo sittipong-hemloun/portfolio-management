@@ -49,12 +49,14 @@ job, done from the tables the code produces.
 | `src/fred.py` | FRED macro series (list in `config/run.yaml` `fred_series`) merged into `macro.snapshot` |
 | `src/dashboard.py` | **web view** (`make app`, Streamlit). Display only: broker positions + the selected evidence pack. Never scores or ranks. |
 | `src/holdings.py` | owner's broker positions from `config/holdings.yaml` + arithmetic on them (value, P&L, weight, risk share, drawdown of the mix). Facts only. |
+| `src/review.py` | `make review`: applies the owner's `config/target.yaml` rules to `config/holdings.yaml` → `data/review.md` (gate, challengers, drift, rule-implied actions, risk). Never invents a weight. |
 | `src/outcomes.py` | realised returns and stop / invalidation breaches of the picks recorded in `analysis/runs/<date>/picks.json` |
 | `src/runs.py` | discover + load completed `analysis/runs/<date>/` packs; `facts_history()` for one metric across runs. Read-only. |
 | `src/db.py` | DuckDB SQL over the Parquet copy of every live run (`make query`, `make sync-db`) |
 | `src/data_fetcher.py` | generic OHLCV downloader + disk cache; general-purpose |
 | `config/watchlist.yaml` | **editable ETF list** — pure data, `ticker` + your tags. Edit freely. |
 | `config/holdings.yaml` | **what the owner actually holds** — hand-recorded broker positions, dated `as_of`. Read by `src/holdings.py` / the dashboard only. |
+| `config/target.yaml` | **the owner's target rules** — target weights and gate / drift / band rules. Read by `src/review.py` only. |
 | `config/run.yaml` | run params — periods, windows, RRG, benchmarks, macro proxies, cache TTL |
 | `config/etf_universe.py` | thin YAML loader (`ETF_UNIVERSE`, `RUN_CONFIG`, `universe_tickers()`, …) |
 | `notebooks/` | `demo.ipynb` (data_fetcher), `cio_analysis.ipynb` (evidence pack) |

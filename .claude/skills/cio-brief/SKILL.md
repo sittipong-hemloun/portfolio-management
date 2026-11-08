@@ -23,6 +23,7 @@ options and let them choose.
      veto levels, which have a horizon that has elapsed. Say it in two lines.
    - `make watch` → `data/watch.md`: which owner conditions fired.
    - `make holdings` (and `MIX="..."` for the owner's plan) for risk facts.
+   - `make review` → `data/review.md`: the owner's target rules applied to their holdings (gate, drift, rule-implied actions).
    - Check memory for the owner's current plan before suggesting anything.
 3. **Evidence, in this order:** `macro.md` → `fundamentals.csv` (lookthru growth,
    consensus, revision breadth, profitable share, fwd/trail) → `facts.csv`
