@@ -146,9 +146,12 @@ def load_target(path: Path | str | None = None) -> Target:
     unknown = set(doc) - _TOP_KEYS
     if unknown:
         raise ValueError(f"unknown top-level key(s): {sorted(unknown)}")
-    rows = [_row(i, r) for i, r in enumerate(doc.get("targets") or [])]
-    if not rows:
-        raise ValueError("target file has no targets")
+    if "targets" not in doc:
+        raise ValueError("target file has no `targets` key (use `targets: []` for all cash)")
+    raw_rows = doc["targets"] or []
+    if not isinstance(raw_rows, list):
+        raise ValueError("`targets` must be a list")
+    rows = [_row(i, r) for i, r in enumerate(raw_rows)]
     tickers = [r.ticker for r in rows]
     if len(set(tickers)) != len(tickers):
         raise ValueError(f"duplicate tickers in targets: {tickers}")

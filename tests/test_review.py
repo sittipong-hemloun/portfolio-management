@@ -37,7 +37,8 @@ def test_real_target_file_loads():
         "rules: {min_coverage: 1.5}\ntargets:\n- {ticker: A, weight: 10}\n",
         "rules: {band_pp_typo: 3}\ntargets:\n- {ticker: A, weight: 10}\n",
         "targets:\n- {ticker: A, weight: 10, wieght: 5}\n",
-        "targets: []\n",
+        "rules: {}\n",
+        "",
     ],
 )
 def test_load_target_rejects(tmp_path, body):
@@ -51,3 +52,9 @@ def test_frozen_weight_does_not_count_toward_100(tmp_path):
     p = tmp_path / "t.yaml"
     p.write_text("targets:\n- {ticker: A, weight: 100}\n- {ticker: B, freeze: true}\n")
     assert rv.load_target(p).rows[1].freeze
+
+
+def test_empty_targets_list_means_all_cash(tmp_path):
+    p = tmp_path / "t.yaml"
+    p.write_text("targets: []\n")
+    assert rv.load_target(p).rows == []
