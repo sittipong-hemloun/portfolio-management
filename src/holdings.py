@@ -14,6 +14,7 @@ code never proposes one.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
@@ -42,19 +43,40 @@ POSITION_COLS = [
 ]
 
 
-def load_holdings(path: Path | str | None = None) -> dict:
-    """Parse holdings.yaml. Raises ValueError on an empty or duplicate-ticker file."""
+def load_holdings(path: Path | str | None = None, allow_empty: bool = False) -> dict:
+    """Parse holdings.yaml. Raises ValueError on an empty or duplicate-ticker file.
+
+    `allow_empty` accepts a missing or empty `holdings:` list (an all-cash account), which
+    is returned as `[]`. Duplicates are still an error.
+    """
     with open(path or HOLDINGS_PATH) as f:
         doc = yaml.safe_load(f) or {}
     rows = doc.get("holdings") or []
-    if not rows:
+    if not rows and not allow_empty:
         raise ValueError("holdings.yaml has no 'holdings' entries")
+    doc["holdings"] = rows
     tickers = [str(r["ticker"]).upper() for r in rows]
     if len(tickers) != len(set(tickers)):
         raise ValueError(f"duplicate tickers in holdings.yaml: {tickers}")
     for r, tk in zip(rows, tickers, strict=True):
         r["ticker"] = tk
     return doc
+
+
+def cash_usd(doc: Mapping) -> float | None:
+    """Uninvested cash declared at the top of holdings.yaml, or None when it is absent.
+
+    Raises ValueError when the value is not a finite number or is negative.
+    """
+    raw = doc.get("cash_usd")
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        raise ValueError(f"cash_usd must be a number, got {raw!r}")
+    value = float(raw)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"cash_usd must be a finite non-negative number, got {raw!r}")
+    return value
 
 
 def positions_frame(doc: Mapping) -> pd.DataFrame:

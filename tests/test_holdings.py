@@ -43,6 +43,30 @@ def test_load_rejects_empty_and_duplicate(tmp_path):
         h.load_holdings(dup)
 
 
+def test_cash_usd_reads_value_and_absence(tmp_path):
+    p = tmp_path / "h.yaml"
+    p.write_text("cash_usd: 1234.5\nholdings:\n- {ticker: ais, shares: 1, cost_usd: 1}\n")
+    assert h.cash_usd(h.load_holdings(p)) == 1234.5
+    p.write_text("holdings:\n- {ticker: ais, shares: 1, cost_usd: 1}\n")
+    assert h.cash_usd(h.load_holdings(p)) is None
+
+
+def test_cash_usd_rejects_negative(tmp_path):
+    p = tmp_path / "h.yaml"
+    p.write_text("cash_usd: -1\nholdings:\n- {ticker: ais, shares: 1, cost_usd: 1}\n")
+    with pytest.raises(ValueError):
+        h.cash_usd(h.load_holdings(p))
+
+
+def test_allow_empty_accepts_all_cash_account(tmp_path):
+    p = tmp_path / "h.yaml"
+    p.write_text("cash_usd: 2500\nholdings: []\n")
+    with pytest.raises(ValueError):
+        h.load_holdings(p)
+    doc = h.load_holdings(p, allow_empty=True)
+    assert doc["holdings"] == [] and h.cash_usd(doc) == 2500.0
+
+
 def test_tickers_are_uppercased(tmp_path):
     p = tmp_path / "h.yaml"
     p.write_text("holdings:\n- {ticker: ais, shares: 1, cost_usd: 1}\n")
