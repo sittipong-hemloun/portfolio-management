@@ -1,0 +1,91 @@
+{
+  "run_date": "2026-11-08",
+  "base_date": "2026-11-06",
+  "source": "REPORT.md",
+  "recorded": "2026-11-08, written with REPORT.md",
+  "picks": [
+    {
+      "ticker": "SKYY",
+      "rank": 1,
+      "base_close": 146.45,
+      "upside": [
+        0.12,
+        0.2
+      ],
+      "horizon_months": [
+        6,
+        12
+      ],
+      "levels": [
+        {
+          "label": "stop",
+          "price": 135.23,
+          "basis": "close"
+        }
+      ],
+      "note": "Entry only on a close above 155.76 (broken pivot); until then watch. Returns here are measured from the 11-06 close, before any trigger."
+    },
+    {
+      "ticker": "IBB",
+      "rank": 2,
+      "base_close": 213.63,
+      "upside": [
+        0.06,
+        0.12
+      ],
+      "horizon_months": [
+        6,
+        12
+      ],
+      "levels": [
+        {
+          "label": "stop",
+          "price": 196.04,
+          "basis": "close"
+        }
+      ],
+      "note": "Entry zone 206-212. Also invalidated by the 10Y closing above 5.10%."
+    },
+    {
+      "ticker": "PHO",
+      "rank": 3,
+      "base_close": 75.01,
+      "upside": [
+        0.05,
+        0.1
+      ],
+      "horizon_months": [
+        6,
+        12
+      ],
+      "levels": [
+        {
+          "label": "stop",
+          "price": 69.16,
+          "basis": "close"
+        }
+      ],
+      "note": "Entry zone 71.5-75. Modest growth; cash is the stated alternative for this slot."
+    }
+  ],
+  "considered": [
+    "SMH",
+    "SOXQ",
+    "SOXX",
+    "XSD",
+    "AIS",
+    "IGPT",
+    "IGV",
+    "CIBR",
+    "BUG",
+    "WCLD",
+    "XBI",
+    "URA",
+    "URNM",
+    "GRID",
+    "DTCR",
+    "OIH",
+    "KRE",
+    "IHF"
+  ]
+}
