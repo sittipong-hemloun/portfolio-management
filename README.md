@@ -77,6 +77,7 @@ the analyst's / Claude's job, done from the tables the code produces.
 | `config/etf_universe.py` | thin YAML loader (`ETF_UNIVERSE`, `RUN_CONFIG`, `universe_tickers()`, …) |
 | `notebooks/` | `demo.ipynb` (data_fetcher), `cio_analysis.ipynb` (evidence pack) |
 | `docs/AI_PLAYBOOK.md` | **operating manual for AI** — commands, column meanings, gaps + workarounds |
+| `docs/TOOLS.md` | **tool index for AI** — which command / SQL view / API / MCP tool answers which stock or ETF question |
 | `docs/DATA_SOURCES.md` | live/blocked status of every data source + MCP tool |
 | `docs/TECHNIQUES.md` | comparable projects + borrowed techniques |
 | `AGENTS.md` | rules + commands + gotchas for AI coding agents (one file for every tool) |

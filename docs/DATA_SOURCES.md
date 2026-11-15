@@ -5,12 +5,16 @@
 >
 > Last verified **2026-08-30**. Re-verify whenever a call fails — plan tiers change.
 
-The Python toolkit runs on **yfinance only** (keyless, in the venv) and only
-**fetches + computes facts**; the analysis happens in the conversation.
+The Python toolkit's price engine is **yfinance** (keyless, in the venv), with the
+free APIs below for holdings, filings, calendars and macro; it only **fetches +
+computes facts**, the analysis happens in the conversation. Which tool answers which
+question: [TOOLS.md](TOOLS.md). The status tables below were verified on the dates
+shown (mostly 2026-08-29/30 for MCP tools, 2026-11-13/14 for the free APIs).
 
 The MCP tools below live in the Claude agent session, not the venv — the analyst
-calls them directly and merges results. Simulated "today" in this environment is
-~2026-08-29; yfinance history is real up to that point.
+calls them directly and merges results, and which of them are loaded varies by
+session. Simulated "today" in this environment is the date in the session prompt
+(2026-11-15 at the time of writing); yfinance history is real up to that point.
 
 ## Toolkit engine
 

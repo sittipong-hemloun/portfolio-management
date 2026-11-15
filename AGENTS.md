@@ -8,6 +8,11 @@ true — only what an agent cannot learn by reading the code.
 > operating manual: what to run, what the columns mean, what is missing, and how
 > to fill each gap. The reusable analysis prompt lives in
 > **`prompts/cio-etf-brief.md`**. This file is about working on the *code*.
+>
+> **Looking up a stock or ETF (price, holdings, valuation, flows, macro)?** Read
+> **`docs/TOOLS.md`**: one table from question to the cheapest tool — files already
+> on disk, DuckDB (`make query`), a CLI for any ticker, then MCP / web. Claude Code
+> loads it through the `market-lookup` skill.
 
 ## What this project is
 
