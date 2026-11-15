@@ -18,17 +18,27 @@ a `growth` table (the basket); no R6 rows are emitted otherwise.
 `summarize` reduces the five weekday schedules (Mon..Fri) to a median and a minimum; the
 daily schedule is reported but never scored. `verdict` applies spec section 7. Nothing here
 is tuned, optimised or fetched; the CLI is a separate module.
+
+The rest of the file is the CLI side: `today_snapshot` (each rule's state on the last bar),
+`report_md` (the five-section report) and the `__main__` steps (fetch, build pairs, run the
+grid, assemble). Every close comes through `collect.completed_closes`; with `--as-of` a
+growth row counts only from its filing date.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+import analytics as ta
 import leverage_rules as lr
 import leverage_sim as ls
+from digest import frame_md
+
+_ROOT = Path(__file__).resolve().parent.parent
 
 OFFSETS = (0, 1, 2, 3, 4)
 DAILY = None
@@ -419,3 +429,388 @@ def verdict(summary: pd.DataFrame, cycle_tab: pd.DataFrame) -> pd.DataFrame:
             {"rule": rule, "size": size, "status": status, "failed": ",".join(map(str, names))}
         )
     return pd.DataFrame(rows).set_index(["rule", "size"])
+
+
+# ---------------------------------------------------------------- today and report
+
+
+def _pct(x: float) -> str:
+    return "n/a" if pd.isna(x) else f"{x:+.1%}"
+
+
+def _state(v) -> str:
+    return "n/a" if pd.isna(v) else ("ON" if bool(v) else "OFF")
+
+
+def _growth_text(growth: pd.DataFrame | None) -> str:
+    if growth is None or growth.empty:
+        return "no growth data"
+    last = growth.sort_values("end").tail(2)
+    return ", ".join(f"{pd.Timestamp(r.end):%Y-%m-%d} {r.growth:+.1%}" for r in last.itertuples())
+
+
+def _r2_text(s: pd.Series, dff: pd.Series, exposure: float, carry: float, p: lr.RuleParams) -> str:
+    r = s.pct_change()
+    mu = r.expanding(min_periods=p.mu_min_bars).mean().iloc[-1] * lr.TRADING_DAYS
+    sigma = r.rolling(p.vol_window).std().iloc[-1] * np.sqrt(lr.TRADING_DAYS)
+    rate = dff.dropna().reindex(s.index, method="ffill").iloc[-1] / 100
+    if pd.isna(mu) or pd.isna(sigma) or pd.isna(rate):
+        return f"needs {p.mu_min_bars} returns for mu"
+    c = rate + carry
+    hurdle = np.sqrt(2 * (mu - c) / (exposure + 1)) if mu > c else float("nan")
+    limit = "mu below carry" if np.isnan(hurdle) else f"hurdle {hurdle:.1%}"
+    return f"sigma {sigma:.1%} vs {limit} (mu {mu:+.1%}, carry {c:.1%})"
+
+
+def today_snapshot(
+    signal: pd.Series,
+    dff: pd.Series,
+    growth: pd.DataFrame | None,
+    sizes: list[float],
+    leverage: float,
+    carry: float,
+    p: lr.RuleParams,
+    dram: pd.Series | None = None,
+) -> pd.DataFrame:
+    """Each rule's state on the last bar of `signal`, with the numbers it reads.
+
+    Rows R1, R2@size, R3@size, R4, R5, R6, then `R1 (DRAM)` from the live core's own close
+    when it has 200 bars, else an "n/a" row saying how many bars it has. A fact, not an order.
+    """
+    last = signal.index[-1]
+    sma = ta.sma(signal, p.sma_window).iloc[-1]
+    dd = signal.iloc[-1] / signal.rolling(p.dip_high_window).max().iloc[-1] - 1
+    mom = (signal.shift(p.mom_skip) / signal.shift(p.mom_lookback) - 1).iloc[-1]
+    base = lr.rule_states(signal, dff, 1.0, carry, growth, p).iloc[-1]
+    rows: dict[str, tuple[str, str]] = {
+        "R1": (_state(base["R1"]), f"close {_pct(signal.iloc[-1] / sma - 1)} vs SMA{p.sma_window}")
+    }
+    for rule in ("R2", "R3"):
+        for size in sizes:
+            exposure = 1 + size * (leverage - 1)
+            st = lr.rule_states(signal, dff, exposure, carry, growth, p).iloc[-1]
+            rows[f"{rule}@{size:g}"] = (_state(st[rule]), _r2_text(signal, dff, exposure, carry, p))
+    rows["R4"] = (_state(base["R4"]), f"drawdown {_pct(dd)} from the {p.dip_high_window}-bar high")
+    rows["R5"] = (_state(base["R5"]), f"12-1 return {_pct(mom)}")
+    rows["R6"] = (_state(base["R6"]), "last two quarters: " + _growth_text(growth))
+    if dram is not None:
+        n = len(dram.dropna())
+        if n >= p.sma_window:
+            gap = dram.iloc[-1] / ta.sma(dram, p.sma_window).iloc[-1] - 1
+            rows["R1 (DRAM)"] = (
+                _state(lr.trend(dram, p.sma_window).iloc[-1]),
+                f"close {_pct(gap)} vs SMA{p.sma_window}",
+            )
+        else:
+            rows["R1 (DRAM)"] = ("n/a", f"no SMA{p.sma_window} yet ({n} bars)")
+    out = pd.DataFrame(rows, index=["state", "inputs"]).T
+    out.index.name = f"rule on {last:%Y-%m-%d}"
+    return out
+
+
+def _cost_line(meta: dict) -> str:
+    m = meta.get("measured")
+    frozen = f"observed_extra_cost {meta['frozen_cost']:.2f} (frozen)"
+    if not m:
+        return f"{frozen}; latest measured n/a (under 60 days of RAM and DRAM together)"
+    return (
+        f"{frozen}; latest measured {-m['total']:.2f} a year, SE {m['se']:.2f}, "
+        f"{m['weeks']} weeks, {m['start']}..{m['end']}"
+    )
+
+
+def _anomaly_lines(anomalies: dict[str, pd.Series]) -> list[str]:
+    out = []
+    for name, a in anomalies.items():
+        days = ", ".join(f"{pd.Timestamp(d):%Y-%m-%d} {v:+.1%}" for d, v in a.items())
+        out.append(f"- Days with |return| > 25%, {name} (shown, never dropped): {days or 'none'}")
+    return out
+
+
+def _cycle_section(cycle_tab: pd.DataFrame) -> str:
+    if cycle_tab.empty:
+        return "No completed memory cycle inside any rule's window."
+    keys = ["rule", "size", "cycle_start", "cycle_end"]
+    g = cycle_tab.groupby(keys, sort=True).agg(
+        ret_rule=("ret_rule", "median"),
+        ret_hold=("ret_hold", "median"),
+        ret_const=("ret_const", "median"),
+        wins=("win", lambda w: f"{int(w.sum())}/{len(w)}"),
+    )
+    g = g.reset_index()
+    for c in ("cycle_start", "cycle_end"):
+        g[c] = g[c].dt.strftime("%Y-%m-%d")
+    return (
+        "BASKET nominal/as-is. Median over the five weekday schedules; `wins` counts "
+        "schedules where the rule beat holding.\n\n" + frame_md(g.set_index("rule"))
+    )
+
+
+def _caveats(n_rules: int, n_sizes: int, skipped: list[str]) -> list[str]:
+    n = n_rules * n_sizes
+    out = [
+        f"- Multiple testing: {n_rules} rules × {n_sizes} sizes = {n} candidates were tested "
+        "on one history; some pass by luck. A PASS is a reason to look closer, not a result.",
+        "- survivorship: the basket uses the three makers that survived to today.",
+        "- R4 values are the spec author's (-40% / -10%, SMA50), not fitted to this data.",
+        "- R6 is scored on the basket only, with few cycles: low power, so UNPROVEN at best.",
+        "- observed_extra_cost is frozen at the spec's figure; the measured one is for reading.",
+        "- Stressed scenarios widen the legs' daily swings only; the rules read the real signal.",
+        "- Past under locked rules; no fee, tax or borrow limit beyond the stated costs.",
+    ]
+    return out + [f"- Skipped: {s}" for s in skipped]
+
+
+def report_md(
+    meta: dict,
+    today: pd.DataFrame,
+    verdict: pd.DataFrame,
+    summary: pd.DataFrame,
+    cycle_tab: pd.DataFrame,
+    anomalies: dict[str, pd.Series],
+) -> str:
+    """The report: header, then Today, Verdict, Full table, By memory cycle, Read before quoting."""
+    n_rules = int(summary["rule"].nunique()) if len(summary) else 0
+    n_sizes = int(summary["size"].nunique()) if len(summary) else 0
+    k = meta.get("k")
+    head = [
+        "# Leverage test: a rule-timed 2x sleeve beside a held core",
+        "",
+        "อดีตภายใต้กฎที่ล็อก ไม่ใช่คำพยากรณ์ (past under locked rules, not a forecast).",
+        "",
+        f"- Data through {meta['data_date']}",
+        f"- {_cost_line(meta)}",
+        f"- Stress k: {'skipped (too few common days)' if k is None else f'{k:.2f}'}",
+        *_anomaly_lines(anomalies),
+        "",
+    ]
+    full = summary.drop(columns=["status"], errors="ignore").set_index("pair")
+    return "\n".join(
+        [
+            *head,
+            "## Today",
+            "",
+            frame_md(today),
+            "",
+            "## Verdict",
+            "",
+            frame_md(verdict.reset_index().set_index("rule")),
+            "",
+            "## Full table",
+            "",
+            frame_md(full),
+            "",
+            "## By memory cycle",
+            "",
+            _cycle_section(cycle_tab),
+            "",
+            "## Read before quoting",
+            "",
+            *_caveats(n_rules, n_sizes, meta.get("skipped", [])),
+            "",
+        ]
+    )
+
+
+# ---------------------------------------------------------------- CLI steps
+
+
+def _tickers(cfg: dict) -> list[str]:
+    b, pairs = cfg["basket"], cfg["pairs"]
+    out = {*b["members"], b["fx"], cfg["live"]["core"], cfg["live"]["lev"]}
+    for spec in pairs.values():
+        if spec["signal"] != "basket":
+            out.add(spec["signal"])
+        if "lev" in spec:
+            out.add(spec["lev"])
+    return sorted(out)
+
+
+def _carry(spec: dict) -> float:
+    return spec["fee_core"] + spec["fee_lev"] / (spec["leverage"] - 1)
+
+
+def _growth(cfg: dict, as_of: str | None, skipped: list[str]) -> pd.DataFrame | None:
+    """Micron's year-on-year revenue growth by filing date; None (and a note) if unreachable."""
+    import xbrl
+
+    doc = xbrl.load_company_facts(int(cfg["rules"]["r6_cik"]))
+    if doc is None:
+        skipped.append("R6: skipped, no SEC_EDGAR_CONTACT")
+        return None
+    g = xbrl.company_revenue_growth(xbrl.company_quarterly_revenue(doc))
+    if as_of is not None:
+        g = g[g["available"] <= pd.Timestamp(as_of)]
+    return g
+
+
+def _legs_for(spec: dict, r: pd.Series, dff: pd.Series, extra: float, k: float | None) -> dict:
+    """Core / leveraged legs per scenario of a modelled pair (stressed ones need `k`)."""
+    legs = {}
+    for sc in spec["scenarios"]:
+        cost, mode = sc.split("/")
+        if mode == "stressed" and k is None:
+            continue
+        legs[sc] = ls.leg_returns(
+            r,
+            dff,
+            spec["leverage"],
+            spec["fee_core"],
+            spec["fee_lev"],
+            extra=extra if cost == "observed" else 0.0,
+            k=k if mode == "stressed" and k is not None else 1.0,
+        )
+    return legs
+
+
+def _basket_pair(cfg, closes, dff, growth, skipped) -> tuple[Pair, float | None] | None:
+    b, spec = cfg["basket"], cfg["pairs"]["BASKET"]
+    parts = {t: closes[t] for t in b["members"] if t in closes}
+    if len(parts) < len(b["members"]) or b["fx"] not in closes:
+        skipped.append("BASKET: skipped, a member or the FX series has no history")
+        return None
+    level = ls.memory_basket(parts, closes[b["fx"]], tuple(b["krw"]), b["start"])
+    r = level.pct_change().dropna()
+    core = cfg["live"]["core"]
+    k = ls.stress_k(closes[core].pct_change().dropna(), r) if core in closes else None
+    if k is None:
+        skipped.append("BASKET stressed scenarios: skipped, no k (DRAM and basket share < 60 days)")
+    legs = _legs_for(spec, r, dff, float(cfg["observed_extra_cost"]), k)
+    return Pair("BASKET", level, legs, spec["leverage"], _carry(spec), growth), k
+
+
+def _holdout_pair(name, spec, cfg, closes, dff, skipped) -> Pair | None:
+    sig = closes.get(spec["signal"])
+    if sig is None or ("lev" in spec and spec["lev"] not in closes):
+        skipped.append(f"{name}: skipped, no history for {spec['signal']}")
+        return None
+    if "end" in spec:
+        sig = sig[sig.index <= pd.Timestamp(spec["end"])]
+    if "lev" in spec:
+        legs = {"real": ls.real_legs(sig, closes[spec["lev"]])}
+    else:
+        legs = _legs_for(
+            spec, sig.pct_change().dropna(), dff, float(cfg["observed_extra_cost"]), None
+        )
+    return Pair(name, sig, legs, spec["leverage"], _carry(spec))
+
+
+def _build_pairs(cfg, closes, dff, growth, skipped) -> tuple[list[Pair], float | None]:
+    pairs: list[Pair] = []
+    k = None
+    built = _basket_pair(cfg, closes, dff, growth, skipped)
+    if built is not None:
+        pairs.append(built[0])
+        k = built[1]
+    for name, spec in cfg["pairs"].items():
+        if name != "BASKET":
+            h = _holdout_pair(name, spec, cfg, closes, dff, skipped)
+            if h is not None:
+                pairs.append(h)
+    return pairs, k
+
+
+def _measured_cost(cfg, closes, dff) -> dict | None:
+    """Latest RAM-vs-DRAM cost on the data in hand; None under 60 common days."""
+    core, lev = cfg["live"]["core"], cfg["live"]["lev"]
+    if core not in closes or lev not in closes:
+        return None
+    if len(ls.real_legs(closes[core], closes[lev])) < 60:
+        return None
+    spec = cfg["pairs"]["BASKET"]
+    m = ls.observed_cost(closes[lev], closes[core], dff, float(spec["fee_lev"]), spec["leverage"])
+    return {**m, "start": f"{m['start']:%Y-%m-%d}", "end": f"{m['end']:%Y-%m-%d}"}
+
+
+def _run_grid(cfg, pairs, dff, p) -> tuple[pd.DataFrame, pd.DataFrame]:
+    sizes = [float(x) for x in cfg["sizes"]]
+    cost, delay = float(cfg["cost_per_side"]), int(cfg["delay"])
+    table = pd.concat([run_pair(pr, sizes, cost, delay, p, dff) for pr in pairs], ignore_index=True)
+    basket = next((pr for pr in pairs if pr.name == "BASKET"), None)
+    if basket is None or "nominal/as-is" not in basket.legs:
+        return table, pd.DataFrame()
+    drop = float(cfg["cycle_drop"])
+    return table, cycle_table(basket, "nominal/as-is", sizes, cost, delay, p, dff, drop)
+
+
+def _anomalies(cfg, pairs) -> dict[str, pd.Series]:
+    thr = float(cfg["anomaly_abs_return"])
+    out = {}
+    for pr in pairs:
+        out[pr.name] = ls.anomalies(pr.signal.pct_change().dropna(), thr)
+        if "real" in pr.legs:
+            out[f"{pr.name} leveraged fund"] = ls.anomalies(pr.legs["real"]["lev"], thr)
+    return out
+
+
+def _assemble(cfg, args, closes, dff, pairs, k, skipped, growth, p) -> tuple[pd.DataFrame, str]:
+    table, cyc = _run_grid(cfg, pairs, dff, p)
+    summ = summarize(table)
+    spec = cfg["pairs"]["BASKET"]
+    basket = next((pr for pr in pairs if pr.name == "BASKET"), None)
+    if basket is not None:
+        today = today_snapshot(
+            basket.signal,
+            dff,
+            growth,
+            [float(s) for s in cfg["sizes"]],
+            spec["leverage"],
+            _carry(spec),
+            p,
+            dram=closes.get(cfg["live"]["core"]),
+        )
+    else:
+        today = pd.DataFrame({"state": ["n/a"], "inputs": ["basket not built"]}, index=["R1"])
+    bad = table[table["status"] != "ok"][["pair", "scenario"]].drop_duplicates()
+    skipped += [
+        f"{r.pair} {r.scenario}: insufficient history for some rules" for r in bad.itertuples()
+    ]
+    last = max(c.index[-1] for c in closes.values())
+    meta = {
+        "data_date": f"{last:%Y-%m-%d}",
+        "frozen_cost": float(cfg["observed_extra_cost"]),
+        "measured": _measured_cost(cfg, closes, dff),
+        "k": k,
+        "skipped": skipped,
+    }
+    return table, report_md(meta, today, verdict(summ, cyc), summ, cyc, _anomalies(cfg, pairs))
+
+
+def _main() -> None:
+    import argparse
+
+    import collect
+    import fred
+    import runmeta
+    from etf_universe import RUN_CONFIG
+
+    cfg = RUN_CONFIG["leverage_test"]
+    ap = argparse.ArgumentParser(description="Test the RAM-style leveraged sleeve rules.")
+    ap.add_argument("--as-of", type=ta.iso_date, default=None, help="YYYY-MM-DD: ignore later data")
+    ap.add_argument("--refresh", action="store_true", help="skip the price cache")
+    ap.add_argument("--stem", default=None, help="output path stem (default data/leverage_test)")
+    args = ap.parse_args()
+
+    p = lr.RuleParams(**{k: v for k, v in cfg["rules"].items() if k != "r6_cik"})
+    px = collect._download(_tickers(cfg), "max", use_cache=not args.refresh)
+    closes = collect.completed_closes(px, args.as_of)
+    dff = fred.fetch_fred_series("DFF", as_of=args.as_of)
+    skipped: list[str] = []
+    growth = _growth(cfg, args.as_of, skipped)
+    pairs, k = _build_pairs(cfg, closes, dff, growth, skipped)
+    table, md = _assemble(cfg, args, closes, dff, pairs, k, skipped, growth, p)
+    name = "leverage_test" if args.as_of is None else f"leverage_test_asof_{args.as_of}"
+    stem = Path(args.stem or _ROOT / "data" / name)
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    table.to_csv(stem.with_suffix(".csv"), index=False)
+    stem.with_suffix(".md").write_text(md)
+    meta = runmeta.run_meta(as_of=args.as_of, k=k, skipped=skipped)
+    runmeta.write_sidecar(stem.with_suffix(".csv"), meta)
+    print(md)
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.path.insert(0, str(_ROOT / "config"))
+    _main()

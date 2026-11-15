@@ -188,3 +188,109 @@ def test_missing_criterion_is_incomplete_and_fail_outranks_it():
     summary.loc[summary.scenario == "nominal/stressed", "d_hold_med"] = -1.0
     v = lt.verdict(summary, cyc.iloc[0:0]).loc[("R1", 0.5)]
     assert (v.status, v.failed) == ("FAIL", "1")
+
+
+# ---- report, today line, run.yaml ----
+
+from etf_universe import RUN_CONFIG  # noqa: E402
+
+_RULES = list(lr.RULES)
+_SIZES = [0.25, 0.5, 1.0]
+SIG = _walk(7, 1500, "2015-01-01")
+META = {
+    "data_date": "2026-11-13",
+    "frozen_cost": 0.17,
+    "measured": {
+        "total": -0.19,
+        "se": 0.04,
+        "weeks": 20,
+        "start": "2026-06-24",
+        "end": "2026-11-13",
+    },
+    "k": 1.4,
+    "skipped": ["R6: skipped, no SEC_EDGAR_CONTACT"],
+}
+TODAY = pd.DataFrame(
+    {"state": ["ON", "OFF"], "inputs": ["+3.0% over SMA200", "-"]}, index=["R1", "R2@0.5"]
+)
+VERDICT = pd.DataFrame(
+    [{"rule": r, "size": s, "status": "FAIL", "failed": "1"} for r in _RULES for s in _SIZES]
+).set_index(["rule", "size"])
+SUMMARY = pd.DataFrame(
+    [
+        {"pair": "BASKET", "scenario": "nominal/as-is", "rule": r, "size": s, "d_hold_med": 0.01}
+        for r in _RULES
+        for s in _SIZES
+    ]
+)
+CYCLES = pd.DataFrame(
+    [
+        {
+            "rule": "R1",
+            "size": 0.5,
+            "schedule": sch,
+            "cycle_start": pd.Timestamp("2007-01-01"),
+            "cycle_end": pd.Timestamp("2009-03-01"),
+            "ret_rule": 0.1,
+            "ret_hold": 0.05,
+            "ret_const": 0.07,
+            "win": True,
+        }
+        for sch in lt.WEEKDAY_SCHEDULES
+    ]
+)
+ANOM = pd.Series([-0.3], index=[pd.Timestamp("2020-03-16")])
+
+
+def test_report_has_every_section_in_spec_order():
+    md = lt.report_md(META, TODAY, VERDICT, SUMMARY, CYCLES, {"BASKET": ANOM})
+    heads = [ln for ln in md.splitlines() if ln.startswith("## ")]
+    assert heads == [
+        "## Today",
+        "## Verdict",
+        "## Full table",
+        "## By memory cycle",
+        "## Read before quoting",
+    ]
+    assert "อดีตภายใต้กฎที่ล็อก ไม่ใช่คำพยากรณ์" in md
+    assert "observed_extra_cost 0.17 (frozen)" in md and "latest measured" in md
+    assert "6 rules × 3 sizes = 18" in md
+    for caveat in ("survivorship", "R4 values are the spec author's", "R6", "few cycles"):
+        assert caveat in md
+    assert "no SEC_EDGAR_CONTACT" in md
+
+
+def test_report_lists_anomalous_days_instead_of_dropping_them():
+    anom = pd.Series([0.31], index=[pd.Timestamp("2008-10-30")])
+    md = lt.report_md(META, TODAY, VERDICT, SUMMARY, CYCLES, {"BASKET": anom})
+    assert "2008-10-30" in md
+
+
+def test_report_says_na_without_a_measured_cost():
+    md = lt.report_md({**META, "measured": None}, TODAY, VERDICT, SUMMARY, CYCLES, {})
+    assert "latest measured n/a" in md
+
+
+def test_today_has_a_row_per_rule_and_size():
+    snap = lt.today_snapshot(SIG, DFF, None, [0.25, 0.5], 2, 0.019, lr.RuleParams())
+    assert list(snap.index) == ["R1", "R2@0.25", "R2@0.5", "R3@0.25", "R3@0.5", "R4", "R5", "R6"]
+    assert snap.loc["R1", "state"] in ("ON", "OFF")
+    assert snap.loc["R6", "state"] == "n/a"
+    assert "SMA200" in snap.loc["R1", "inputs"]
+
+
+def test_today_marks_dram_sma200_missing_until_200_bars():
+    snap = lt.today_snapshot(SIG, DFF, None, [0.5], 2, 0.019, lr.RuleParams(), dram=SIG.iloc[-157:])
+    assert snap.loc["R1 (DRAM)", "state"] == "n/a" and "157" in snap.loc["R1 (DRAM)", "inputs"]
+
+
+def test_today_adds_a_dram_r1_row_with_200_bars():
+    snap = lt.today_snapshot(SIG, DFF, None, [0.5], 2, 0.019, lr.RuleParams(), dram=SIG.iloc[-300:])
+    assert snap.loc["R1 (DRAM)", "state"] in ("ON", "OFF")
+
+
+def test_run_yaml_block_holds_the_locked_values():
+    cfg = RUN_CONFIG["leverage_test"]
+    assert cfg["sizes"] == [0.25, 0.5, 1.0] and cfg["observed_extra_cost"] == 0.17
+    assert cfg["rules"]["dip_enter"] == -0.40 and cfg["cost_per_side"] == 0.0015
+    assert cfg["pairs"]["H3"]["leverage"] == 3 and cfg["live"] == {"core": "DRAM", "lev": "RAM"}

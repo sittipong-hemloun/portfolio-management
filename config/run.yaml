@@ -128,3 +128,26 @@ fred_release_lag_bdays:
   BAMLH0A0HYM2: 2  # ICE BofA: same pattern as DFF
   STLFSI4: 5       # week ending Friday, released the following Thursday (4) + 1
   M2SL: 42         # dated the 1st; H.6 is out the 4th Tuesday of next month: 34-41 bdays, +1
+
+# make leverage-test: RAM-style leveraged sleeve beside a held core. Values LOCKED by the owner's
+# approval of docs/superpowers/specs/2026-11-15-ram-timing-test-design.md - never tune them to a result.
+# H2/H3 fees: yfinance .info["netExpenseRatio"] (percent -> decimal), looked up once on 2026-11-15:
+# SOXX 0.33, USD 0.94, EWY 0.59, KORU 1.32.
+leverage_test:
+  sizes: [0.25, 0.5, 1.0]
+  cost_per_side: 0.0015
+  delay: 1
+  observed_extra_cost: 0.17      # frozen 2026-11-15: RAM vs 2x DRAM, weekly log, 2026-06-24..11-13, t -4.3
+  cycle_drop: 0.40
+  anomaly_abs_return: 0.25
+  basket: {members: [MU, 000660.KS, 005930.KS], krw: [000660.KS, 005930.KS], fx: KRW=X, start: "2003-12-01"}
+  rules: {sma_window: 200, vol_window: 21, mu_min_bars: 756, dip_enter: -0.40, dip_exit: -0.10,
+          dip_high_window: 252, dip_sma: 50, mom_lookback: 252, mom_skip: 21, r6_cik: 723125}
+  pairs:
+    BASKET: {signal: basket, leverage: 2, fee_core: 0.0065, fee_lev: 0.0125,
+             scenarios: [nominal/as-is, observed/as-is, nominal/stressed, observed/stressed]}
+    H1:     {signal: MU, end: "2003-11-30", leverage: 2, fee_core: 0.0065, fee_lev: 0.0125,
+             scenarios: [nominal/as-is, observed/as-is]}
+    H2:     {signal: SOXX, lev: USD, leverage: 2, fee_core: 0.0033, fee_lev: 0.0094, scenarios: [real]}
+    H3:     {signal: EWY, lev: KORU, leverage: 3, fee_core: 0.0059, fee_lev: 0.0132, scenarios: [real]}
+  live: {core: DRAM, lev: RAM}

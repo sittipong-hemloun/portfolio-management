@@ -64,6 +64,7 @@ make typecheck   # pyright; config in pyproject.toml resolves the src/ + config/
 make brief       # FULL evidence pack -> analysis/runs/<date>/   <- start of any analysis
 make signal-test # which pack facts ranked forward returns here -> data/signal_test.md
 make rule-replay # what review's trend gate did on each fund's history vs holding it
+make leverage-test # RAM-style leveraged sleeve: locked rules vs holding the core -> data/leverage_test.md
 make business-test # point-in-time test of the business layer on SEC data (trailing growth)
 make edca        # this month's EDCA under config/edca.yaml (runs review first)
 make help        # every other target: collect, fundamentals, profile, macro, query,
@@ -112,6 +113,13 @@ parts that are not obvious from the code:
   truth for a broker balance lies between, so quote both. A test pins
   its verdict to `review.trend_gate` on truncated data, so change the two together.
   It is evidence about the owner's rule, not a new rule: do not tune parameters to it.
+- `src/leverage_test.py` (with `leverage_rules.py`, `leverage_sim.py`) tests the owner's
+  RAM-style idea: hold a core fund and add a 2x leveraged sleeve only while a locked rule
+  (R1-R6) says on, against holding the core and against a fixed leveraged weight equal to the
+  rule's own average. Values are locked in `leverage_test:` of run.yaml by the owner's approval
+  of the spec: never tune them to a result. `observed_extra_cost` is frozen at 0.17; the report
+  prints the latest measured one beside it. It reports facts and a PASS / FAIL / UNPROVEN
+  verdict per spec section 7, never a target weight; read its "Read before quoting" first.
 - `etf_universe.ranking_universe()` (watchlist minus `leverage` rows and
   `ranking_exclude_groups`) is the comparison set for outcomes' universe rank,
   signal-test and the prior. It removes nothing from the pack.
