@@ -202,6 +202,7 @@ META = {
     "frozen_cost": 0.17,
     "measured": {
         "total": -0.19,
+        "excess": 0.13,
         "se": 0.04,
         "weeks": 20,
         "start": "2026-06-24",
@@ -294,3 +295,94 @@ def test_run_yaml_block_holds_the_locked_values():
     assert cfg["sizes"] == [0.25, 0.5, 1.0] and cfg["observed_extra_cost"] == 0.17
     assert cfg["rules"]["dip_enter"] == -0.40 and cfg["cost_per_side"] == 0.0015
     assert cfg["pairs"]["H3"]["leverage"] == 3 and cfg["live"] == {"core": "DRAM", "lev": "RAM"}
+
+
+def test_cost_line_compares_the_measured_excess_with_the_frozen_one():
+    md = lt.report_md(META, TODAY, VERDICT, SUMMARY, CYCLES, {})
+    line = next(ln for ln in md.splitlines() if "latest measured" in ln)
+    assert "latest measured 0.13 a year" in line and "0.19" in line  # excess first, total labelled
+
+
+def test_report_states_the_open_cycle():
+    md = lt.report_md({**META, "open_cycle": "2026-06-25"}, TODAY, VERDICT, SUMMARY, CYCLES, {})
+    assert "Open cycle from 2026-06-25 (not scored)" in md
+
+
+def test_open_cycle_is_the_last_unfinished_span():
+    level = pd.Series([1, 2, 1, 2, 3, 1.5, 3.5, 1.8], index=pd.bdate_range("2020-01-01", periods=8))
+    pair = lt.Pair("BASKET", level, {}, 2.0, 0.02)
+    assert lt._open_cycle({"cycle_drop": 0.40}, [pair]) == "2020-01-09"
+
+
+def test_skipped_basket_gives_empty_cycles_and_incomplete_criterion_2():
+    h1 = lt.Pair("H1", PAIR.signal, PAIR.legs, 2.0, 0.02)
+    cfg = {"sizes": [0.5], "cost_per_side": 0.0, "delay": 1, "cycle_drop": 0.4}
+    table, cyc = lt._run_grid(cfg, [h1], DFF, lr.RuleParams())
+    assert list(cyc.columns) == lt.CYCLE_COLUMNS and cyc.empty
+    v = lt.verdict(lt.summarize(table), cyc)
+    assert v["failed"].str.contains("2").all() or (v["status"] == "FAIL").any()
+    assert lt._c2(cyc, "R1", 0.5) is None
+
+
+def test_every_pair_skipped_does_not_raise():
+    cfg = {"sizes": [0.5], "cost_per_side": 0.0, "delay": 1, "cycle_drop": 0.4}
+    table, cyc = lt._run_grid(cfg, [], DFF, lr.RuleParams())
+    summ = lt.summarize(table)
+    verd = lt.verdict(summ, cyc)
+    assert table.empty and cyc.empty and verd.empty
+    assert "## Verdict" in lt.report_md(META, TODAY, verd, summ, cyc, {})
+
+
+_CFG = RUN_CONFIG["leverage_test"]
+
+
+def _closes(dram_bars: int = 400) -> dict[str, pd.Series]:
+    days = pd.bdate_range("2000-01-03", "2026-01-30")
+    names = ["MU", "000660.KS", "005930.KS", "SOXX", "USD", "EWY", "KORU"]
+    out = {t: _walk(i, len(days), "2000-01-03") for i, t in enumerate(names)}
+    out["KRW=X"] = pd.Series(1100.0, index=days)
+    out["DRAM"] = out["MU"].iloc[-dram_bars:]
+    return out
+
+
+def test_h1_is_cut_at_its_end_and_carry_follows_the_fees():
+    closes = _closes()
+    pairs, _ = lt._build_pairs(_CFG, closes, DFF, None, [])
+    by = {p.name: p for p in pairs}
+    end = pd.Timestamp("2003-11-30")
+    assert by["H1"].signal.index[-1] <= end
+    assert all(leg.index[-1] <= end for leg in by["H1"].legs.values())
+    assert lt._carry(_CFG["pairs"]["BASKET"]) == pytest.approx(0.0065 + 0.0125)
+    assert lt._carry(_CFG["pairs"]["H3"]) == pytest.approx(0.0059 + 0.0132 / 2)
+    assert by["H3"].carry == pytest.approx(0.0059 + 0.0132 / 2)
+    expected = ls.real_legs(closes["SOXX"], closes["USD"])
+    pd.testing.assert_frame_equal(by["H2"].legs["real"], expected)
+    assert set(by["BASKET"].legs) == set(_CFG["pairs"]["BASKET"]["scenarios"])
+
+
+def test_basket_without_k_drops_both_stressed_scenarios_and_says_so():
+    skipped: list[str] = []
+    pairs, k = lt._build_pairs(_CFG, _closes(dram_bars=30), DFF, None, skipped)
+    basket = next(p for p in pairs if p.name == "BASKET")
+    assert k is None and set(basket.legs) == {"nominal/as-is", "observed/as-is"}
+    assert any("no k" in s for s in skipped)
+
+
+def test_growth_drops_rows_filed_after_the_cut(monkeypatch):
+    import xbrl
+
+    rows = pd.DataFrame(
+        {
+            "end": pd.to_datetime(["2020-03-31", "2020-06-30"]),
+            "growth": [0.1, 0.2],
+            "available": pd.to_datetime(["2020-04-30", "2020-07-30"]),
+        }
+    )
+    monkeypatch.setattr(xbrl, "load_company_facts", lambda cik, **k: {"x": 1})
+    monkeypatch.setattr(xbrl, "company_quarterly_revenue", lambda doc: doc)
+    monkeypatch.setattr(xbrl, "company_revenue_growth", lambda q: rows)
+    skipped: list[str] = []
+    assert len(lt._growth(_CFG, "2020-05-31", skipped)) == 1
+    assert len(lt._growth(_CFG, None, skipped)) == 2
+    monkeypatch.setattr(xbrl, "load_company_facts", lambda cik, **k: None)
+    assert lt._growth(_CFG, None, skipped) is None and "no SEC_EDGAR_CONTACT" in skipped[-1]

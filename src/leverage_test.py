@@ -75,6 +75,17 @@ COLUMNS = [
     "avg_w_lev",
     "status",
 ]
+CYCLE_COLUMNS = [
+    "rule",
+    "size",
+    "schedule",
+    "cycle_start",
+    "cycle_end",
+    "ret_rule",
+    "ret_hold",
+    "ret_const",
+    "win",
+]
 _METRIC_COLS = ["max_dd", "worst_12m", "time_on", "switches_py", "avg_w_lev"]
 
 
@@ -260,8 +271,7 @@ def cycle_table(
     Returns are cut from each schedule's one continuous run, for the rule, hold and const.
     `win` is ret_rule > ret_hold, strictly.
     """
-    cols = ["rule", "size", "schedule", "cycle_start", "cycle_end"]
-    cols += ["ret_rule", "ret_hold", "ret_const", "win"]
+    cols = CYCLE_COLUMNS
     done = [(a, b) for a, b in ls.cycles(pair.signal, drop) if b is not None]
     runs = _Runs(cost_side, delay)
     rows: list[dict] = []
@@ -411,6 +421,10 @@ def verdict(summary: pd.DataFrame, cycle_tab: pd.DataFrame) -> pd.DataFrame:
     present data) outranks INCOMPLETE (a criterion missing); `failed` names the numbers.
     """
     pairs = summary[["rule", "size"]].drop_duplicates()
+    if pairs.empty:
+        return pd.DataFrame(columns=["rule", "size", "status", "failed"]).set_index(
+            ["rule", "size"]
+        )
     rows = []
     for rule, size in zip(pairs["rule"], pairs["size"], strict=True):
         crit = {1: _c1(summary, rule, size), 2: _c2(cycle_tab, rule, size)}
@@ -514,8 +528,9 @@ def _cost_line(meta: dict) -> str:
     if not m:
         return f"{frozen}; latest measured n/a (under 60 days of RAM and DRAM together)"
     return (
-        f"{frozen}; latest measured {-m['total']:.2f} a year, SE {m['se']:.2f}, "
-        f"{m['weeks']} weeks, {m['start']}..{m['end']}"
+        f"{frozen}; latest measured {m['excess']:.2f} a year, same method "
+        f"(RAM's total shortfall to 2x DRAM {-m['total']:.2f}, SE {m['se']:.2f}, "
+        f"{m['weeks']} weeks, {m['start']}..{m['end']})"
     )
 
 
@@ -527,7 +542,12 @@ def _anomaly_lines(anomalies: dict[str, pd.Series]) -> list[str]:
     return out
 
 
-def _cycle_section(cycle_tab: pd.DataFrame) -> str:
+def _cycle_section(cycle_tab: pd.DataFrame, open_cycle: str | None = None) -> str:
+    tail = f"\n\nOpen cycle from {open_cycle} (not scored)." if open_cycle else ""
+    return _cycle_body(cycle_tab) + tail
+
+
+def _cycle_body(cycle_tab: pd.DataFrame) -> str:
     if cycle_tab.empty:
         return "No completed memory cycle inside any rule's window."
     keys = ["rule", "size", "cycle_start", "cycle_end"]
@@ -602,7 +622,7 @@ def report_md(
             "",
             "## By memory cycle",
             "",
-            _cycle_section(cycle_tab),
+            _cycle_section(cycle_tab, meta.get("open_cycle")),
             "",
             "## Read before quoting",
             "",
@@ -672,7 +692,11 @@ def _basket_pair(cfg, closes, dff, growth, skipped) -> tuple[Pair, float | None]
     level = ls.memory_basket(parts, closes[b["fx"]], tuple(b["krw"]), b["start"])
     r = level.pct_change().dropna()
     core = cfg["live"]["core"]
-    k = ls.stress_k(closes[core].pct_change().dropna(), r) if core in closes else None
+    k = None
+    if core in closes:
+        r_dram = closes[core].pct_change().dropna()
+        common = r_dram.index.intersection(r.index)  # same index: no concat re-sorting warning
+        k = ls.stress_k(r_dram.loc[common], r.loc[common])
     if k is None:
         skipped.append("BASKET stressed scenarios: skipped, no k (DRAM and basket share < 60 days)")
     legs = _legs_for(spec, r, dff, float(cfg["observed_extra_cost"]), k)
@@ -725,10 +749,11 @@ def _measured_cost(cfg, closes, dff) -> dict | None:
 def _run_grid(cfg, pairs, dff, p) -> tuple[pd.DataFrame, pd.DataFrame]:
     sizes = [float(x) for x in cfg["sizes"]]
     cost, delay = float(cfg["cost_per_side"]), int(cfg["delay"])
-    table = pd.concat([run_pair(pr, sizes, cost, delay, p, dff) for pr in pairs], ignore_index=True)
+    tables = [run_pair(pr, sizes, cost, delay, p, dff) for pr in pairs]
+    table = pd.concat(tables, ignore_index=True) if tables else pd.DataFrame(columns=COLUMNS)
     basket = next((pr for pr in pairs if pr.name == "BASKET"), None)
     if basket is None or "nominal/as-is" not in basket.legs:
-        return table, pd.DataFrame()
+        return table, pd.DataFrame(columns=CYCLE_COLUMNS)
     drop = float(cfg["cycle_drop"])
     return table, cycle_table(basket, "nominal/as-is", sizes, cost, delay, p, dff, drop)
 
@@ -741,6 +766,15 @@ def _anomalies(cfg, pairs) -> dict[str, pd.Series]:
         if "real" in pr.legs:
             out[f"{pr.name} leveraged fund"] = ls.anomalies(pr.legs["real"]["lev"], thr)
     return out
+
+
+def _open_cycle(cfg, pairs) -> str | None:
+    """Start of the basket's unfinished last cycle (not scored), or None."""
+    basket = next((pr for pr in pairs if pr.name == "BASKET"), None)
+    if basket is None:
+        return None
+    found = ls.cycles(basket.signal, float(cfg["cycle_drop"]))
+    return f"{found[-1][0]:%Y-%m-%d}" if found and found[-1][1] is None else None
 
 
 def _assemble(cfg, args, closes, dff, pairs, k, skipped, growth, p) -> tuple[pd.DataFrame, str]:
@@ -772,6 +806,7 @@ def _assemble(cfg, args, closes, dff, pairs, k, skipped, growth, p) -> tuple[pd.
         "measured": _measured_cost(cfg, closes, dff),
         "k": k,
         "skipped": skipped,
+        "open_cycle": _open_cycle(cfg, pairs),
     }
     return table, report_md(meta, today, verdict(summ, cyc), summ, cyc, _anomalies(cfg, pairs))
 
