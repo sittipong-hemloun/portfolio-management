@@ -90,8 +90,35 @@ def test_cycle_table_returns_come_from_the_continuous_run():
     pair = lt.Pair("BASKET", sig, legs, 2.0, 0.02)
     c = lt.cycle_table(pair, "nominal/as-is", [0.5], 0.0, 1, lr.RuleParams(), DFF, drop=0.4)
     assert len(c) > 0 and set(c.schedule) <= set(lt.WEEKDAY_SCHEDULES)
-    assert (c.win == (c.ret_rule > c.ret_hold)).all()
     assert (c.cycle_end > c.cycle_start).all()
+    states = lt._states(pair, 0.5, lr.RuleParams(), DFF)
+    win = lt._window(legs["nominal/as-is"], states, lt.scoring_start(states))
+    assert win is not None
+    assert (c.cycle_start >= win[0]).all() and (c.cycle_end <= win[-1]).all()
+    row = c[(c.rule == "R1") & (c.schedule == "fri")].iloc[0]
+    wl = legs["nominal/as-is"].loc[win]
+    run = ls.run_rule(wl, states["R1"].reindex(win), ls.check_days(win, 4), 0.5, 0.0, 1)
+    i, j = win.get_loc(row.cycle_start), win.get_loc(row.cycle_end)
+    assert row.ret_rule == pytest.approx(run["value"].iloc[j] / run["value"].iloc[i] - 1)
+    core = (1 + wl["core"]).iloc[i + 1 : j + 1].prod() - 1
+    assert row.ret_hold == pytest.approx(core)
+
+
+def test_cycle_where_the_rule_sat_in_core_is_not_a_win(monkeypatch):
+    seg = [(300, 1.001), (150, 0.995), (250, 1.004), (150, 0.995), (200, 1.006)]
+    r = np.concatenate([np.full(n, g - 1) for n, g in seg])
+    r = r + np.random.default_rng(4).normal(0, 0.004, len(r))
+    sig = pd.Series(100 * np.cumprod(1 + r), index=pd.bdate_range("2015-01-01", periods=len(r)))
+    dff = pd.Series(3.0, index=sig.index)
+    legs = {"nominal/as-is": ls.leg_returns(sig.pct_change().dropna(), dff, 2, 0.0065, 0.0125)}
+    pair = lt.Pair("BASKET", sig, legs, 2.0, 0.02)
+    # ON for the first 250 bars (before the cycles), OFF afterwards, for every rule
+    on = pd.Series(np.arange(len(sig)) < 250, index=sig.index).astype("boolean")
+    states = pd.DataFrame({k: on for k in lr.RULES})
+    monkeypatch.setattr(lr, "rule_states", lambda *a, **k: states)
+    c = lt.cycle_table(pair, "nominal/as-is", [0.5], 0.0, 1, lr.RuleParams(), DFF, drop=0.4)
+    late = c[c.cycle_start > sig.index[260]]
+    assert len(late) > 0 and not late.win.any()
 
 
 def test_summarize_scores_weekdays_only():

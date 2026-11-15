@@ -215,11 +215,24 @@ def run_pair(
     return pd.DataFrame(rows, columns=COLUMNS)
 
 
-def _cycle_returns(value: pd.Series, a: pd.Timestamp, b: pd.Timestamp) -> float | None:
-    i, j = value.index.searchsorted(a, "left"), value.index.searchsorted(b, "right") - 1
-    if i >= j or j >= len(value):
-        return None
+def _cycle_span(
+    index: pd.DatetimeIndex, a: pd.Timestamp, b: pd.Timestamp
+) -> tuple[int, int] | None:
+    """Positions of the first window day >= a and the last window day <= b."""
+    i, j = index.searchsorted(a, "left"), index.searchsorted(b, "right") - 1
+    return (int(i), int(j)) if i < j < len(index) else None
+
+
+def _cycle_returns(value: pd.Series, i: int, j: int) -> float:
     return float(value.iloc[j] / value.iloc[i] - 1)
+
+
+def _is_win(rule_run: pd.DataFrame, i: int, j: int, ret_rule: float, ret_hold: float) -> bool:
+    """A win needs the rule to have held the leveraged leg on some day of the cycle and to
+    beat hold by more than float noise: a rule that sat in core the whole cycle ties hold."""
+    if not (rule_run["w_lev"].iloc[i:j] > 0).any():
+        return False
+    return bool(ret_rule > ret_hold and not np.isclose(ret_rule, ret_hold, rtol=0, atol=1e-12))
 
 
 def cycle_table(
@@ -258,11 +271,13 @@ def cycle_table(
                 checks = ls.check_days(idx, SCHEDULES[sched])
                 r = _one_schedule(wl, on, size, checks, runs, key)
                 for a, b in inside:
-                    rets = {
-                        k: _cycle_returns(r[k][0]["value"], a, b) for k in ("rule", "hold", "const")
-                    }
-                    if any(v is None for v in rets.values()):
+                    span = _cycle_span(idx, a, b)
+                    if span is None:
                         continue
+                    rets = {
+                        k: _cycle_returns(r[k][0]["value"], *span)
+                        for k in ("rule", "hold", "const")
+                    }
                     rows.append(
                         {
                             "rule": rule,
@@ -273,7 +288,7 @@ def cycle_table(
                             "ret_rule": rets["rule"],
                             "ret_hold": rets["hold"],
                             "ret_const": rets["const"],
-                            "win": rets["rule"] > rets["hold"],
+                            "win": _is_win(r["rule"][0], *span, rets["rule"], rets["hold"]),
                         }
                     )
     return pd.DataFrame(rows, columns=cols)
@@ -382,7 +397,7 @@ def verdict(summary: pd.DataFrame, cycle_tab: pd.DataFrame) -> pd.DataFrame:
     1 BASKET all four scenarios: d_hold_med > 0 and d_const_med > 0. 2 BASKET nominal/as-is:
     median over the weekday schedules of the cycle win share >= 2/3. 3 H1 observed/as-is
     passes both and H2 or H3 real passes both. 4 BASKET nominal/as-is d_hold_min > 0.
-    R6 has no criterion 3 and, when 1, 2, 4 hold, is UNPROVEN. FAIL (any criterion false on
+    `cycle_tab` must be the BASKET nominal/as-is cycle table only. R6 has no criterion 3 and, when 1, 2, 4 hold, is UNPROVEN. FAIL (any criterion false on
     present data) outranks INCOMPLETE (a criterion missing); `failed` names the numbers.
     """
     pairs = summary[["rule", "size"]].drop_duplicates()
