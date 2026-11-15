@@ -70,7 +70,7 @@ def vol_hurdle(
     r = s.pct_change()
     mu = r.expanding(min_periods=min_bars).mean() * TRADING_DAYS
     sigma = r.rolling(vol_window).std() * np.sqrt(TRADING_DAYS)
-    c = dff.reindex(s.index, method="ffill") / 100 + carry
+    c = dff.dropna().reindex(s.index, method="ffill") / 100 + carry
     return _as_boolean(
         mu > c + (exposure + 1) * sigma**2 / 2, mu.notna() & sigma.notna() & c.notna()
     )

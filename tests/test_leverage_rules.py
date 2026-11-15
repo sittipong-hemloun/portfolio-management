@@ -131,3 +131,78 @@ def test_r3_is_na_when_either_part_is_and_r6_na_without_growth():
     assert out["R3"].isna()[out["R1"].isna() | out["R2"].isna()].all()
     both = out["R1"].notna() & out["R2"].notna()
     assert (out["R3"][both] == (out["R1"][both] & out["R2"][both])).all()
+
+
+def _assert_past_day_unchanged(s, dff, growth, day):
+    full = lr.rule_states(s, dff, 1.5, 0.019, growth)
+    cut = lr.rule_states(
+        ta.as_of(s, day),
+        ta.as_of(dff, day),
+        1.5,
+        0.019,
+        None if growth is None else growth[growth["available"] <= day],
+    )
+    pd.testing.assert_series_equal(full.loc[day], cut.iloc[-1], check_names=False)
+    return full.loc[day]
+
+
+def test_past_day_check_sees_both_states_of_r1_r2_r3_r5_r6():
+    """Mixed-drift walks, many cut days: every rule is True and False somewhere, so a leak shows."""
+    seen: dict[str, set] = {rule: set() for rule in lr.RULES}
+    for s in (_walk(2, drift=0.0012), _walk(5, drift=0.0003)):
+        dff = pd.Series(2.0, index=s.index[:-3])
+        for cut in range(300, 1200, 25):
+            row = _assert_past_day_unchanged(s, dff, _growth(), s.index[cut])
+            for rule in lr.RULES:
+                if not pd.isna(row[rule]):
+                    seen[rule].add(bool(row[rule]))
+    for rule in ("R1", "R2", "R3", "R5", "R6"):
+        assert seen[rule] == {True, False}, rule
+
+
+def test_dip_then_calm_state_on_a_past_day_is_unchanged_by_later_bars():
+    """R4 carries state: cut inside the ON stretch, at the bar it turns on, and at its exit."""
+    s = _path(
+        [100] * 260
+        + list(np.linspace(100, 50, 60))
+        + list(np.linspace(50, 70, 60))
+        + list(np.linspace(70, 95, 80))
+    )
+    dff = pd.Series(2.0, index=s.index)
+    r4 = lr.dip_then_calm(s)
+    on = r4.fillna(False).astype(bool)
+    first_on = int(np.argmax(on.to_numpy()))
+    exit_bar = first_on + int(np.argmax(~on.to_numpy()[first_on:]))
+    assert on.iloc[first_on] and not on.iloc[exit_bar]
+    states = set()
+    for i in (
+        first_on - 1,
+        first_on,
+        (first_on + exit_bar) // 2,
+        exit_bar - 1,
+        exit_bar,
+        len(s) - 1,
+    ):
+        row = _assert_past_day_unchanged(s, dff, None, s.index[i])
+        states.add(bool(row["R4"]))
+    assert states == {True, False}
+
+
+def test_vol_hurdle_separates_the_two_exposures():
+    # alternating +-a returns: sigma is 35% a year, mu 18%; hurdles are 15.7% (E=1.25) and 20.3% (E=2)
+    n, a = 1200, 0.35 / np.sqrt(252)
+    r = 0.18 / 252 + a * np.where(np.arange(n) % 2 == 0, 1.0, -1.0)
+    s = pd.Series(100 * np.cumprod(1 + r), index=pd.bdate_range("2015-01-01", periods=n))
+    dff = pd.Series(0.0, index=s.index)
+    lo = lr.vol_hurdle(s, dff, exposure=1.25, carry=0.019).iloc[800:]
+    hi = lr.vol_hurdle(s, dff, exposure=2.0, carry=0.019).iloc[800:]
+    assert lo.astype(bool).all() and not hi.astype(bool).any()
+
+
+def test_vol_hurdle_forward_fills_across_a_nan_in_dff():
+    s = _walk(1)
+    dff = pd.Series(4.0, index=s.index)
+    dff.iloc[900:950] = np.nan
+    out = lr.vol_hurdle(s, dff, 1.5, 0.019)
+    assert out.iloc[756:].notna().all()
+    pd.testing.assert_series_equal(out, lr.vol_hurdle(s, pd.Series(4.0, index=s.index), 1.5, 0.019))
