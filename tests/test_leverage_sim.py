@@ -187,9 +187,13 @@ def test_cycles_run_peak_to_peak_after_40pct_falls():
     assert ls.cycles(lvl) == [(lvl.index[0], lvl.index[2]), (lvl.index[2], None)]
 
 
-def test_cycles_without_a_fall_is_one_open_cycle():
-    lvl = _path([100, 110, 120])
-    assert ls.cycles(lvl) == [(lvl.index[0], None)]
+def test_cycles_without_a_40pct_fall_is_empty():
+    assert ls.cycles(_path([100, 110, 120])) == []
+
+
+def test_cycles_start_at_the_first_peak_not_at_the_series_start():
+    lvl = _path([50, 100, 50, 120, 60, 130])
+    assert ls.cycles(lvl) == [(lvl.index[1], lvl.index[3]), (lvl.index[3], None)]
 
 
 def test_observed_cost_recovers_a_known_drag():

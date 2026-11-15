@@ -270,10 +270,12 @@ def metrics(run: pd.DataFrame) -> dict[str, float]:
 
 
 def cycles(level: pd.Series, drop: float = 0.40) -> list[tuple[pd.Timestamp, pd.Timestamp | None]]:
-    """Peak-to-peak spans: each ends at a peak that was followed by a fall of `drop` or more.
+    """Peak-to-peak spans between all-time-high peaks that were each followed by a fall of
+    `drop` or more.
 
-    The first span starts at the first date, the last stays open (None) when no such fall
-    follows its start. A new high resets the peak; a fall is counted once per peak.
+    The first span starts at the first such peak (the series start is not a peak, so a rise
+    from below it is no cycle); the last stays open (None). No qualifying peak gives [].
+    A new high resets the peak; a fall is counted once per peak.
     """
     vals, idx = level.to_numpy(float), level.index
     peaks: list[pd.Timestamp] = []
@@ -284,8 +286,7 @@ def cycles(level: pd.Series, drop: float = 0.40) -> list[tuple[pd.Timestamp, pd.
         elif not counted and vals[i] <= peak * (1 - drop):
             peaks.append(idx[peak_i])
             counted = True
-    bounds = peaks if peaks and peaks[0] == idx[0] else [idx[0], *peaks]
-    return [(a, b) for a, b in zip(bounds, [*bounds[1:], None], strict=True)]
+    return [(a, b) for a, b in zip(peaks, [*peaks[1:], None], strict=False)]
 
 
 def anomalies(r: pd.Series, threshold: float = 0.25) -> pd.Series:
