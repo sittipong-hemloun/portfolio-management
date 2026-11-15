@@ -138,6 +138,7 @@ leverage_test:
   cost_per_side: 0.0015
   delay: 1
   observed_extra_cost: 0.17      # frozen 2026-11-15: RAM vs 2x DRAM, weekly log, 2026-06-24..11-13, t -4.3
+  observed_extra_cost_window: ["2026-06-24", "2026-11-13"]  # metadata: when 0.17 was measured; an --as-of cut before its end leaves criterion 1 INCOMPLETE
   cycle_drop: 0.40
   anomaly_abs_return: 0.25
   basket: {members: [MU, 000660.KS, 005930.KS], krw: [000660.KS, 005930.KS], fx: KRW=X, start: "2003-12-01"}

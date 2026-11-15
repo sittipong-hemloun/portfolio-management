@@ -233,20 +233,68 @@ def test_anomalies_lists_big_days_without_dropping_them():
 
 
 def test_metrics_on_a_known_value_path():
-    n = 504
-    v = np.full(n, 1.0)
-    v[251:] = 2.0
-    v[300:] = 1.0
+    # calendar days 2020-01-01..2021-12-31: 731 rows, 730 days, so years = 730 / 365.25
+    idx = pd.date_range("2020-01-01", "2021-12-31", freq="D")
+    v = np.full(len(idx), 1.0)
+    v[100:200] = 2.0
+    v[600:] = 4.0
+    n_on = 365
     run = pd.DataFrame(
-        {"value": v, "w_lev": [0.5] * 252 + [0.0] * 252, "traded": [False] * (n - 2) + [True] * 2},
-        index=pd.bdate_range("2020-01-01", periods=n),
+        {
+            "value": v,
+            "w_lev": [0.5] * n_on + [0.0] * (len(idx) - n_on),
+            "traded": [False] * (len(idx) - 2) + [True] * 2,
+        },
+        index=idx,
     )
     m = ls.metrics(run)
-    assert m["cagr"] == pytest.approx(0.0, abs=1e-12)
+    years = 730 / 365.25
+    assert m["cagr"] == pytest.approx(4.0 ** (1 / years) - 1)
     assert m["max_dd"] == pytest.approx(-0.5)
-    assert m["time_on"] == pytest.approx(0.5) and m["avg_w_lev"] == pytest.approx(0.25)
-    assert m["switches_py"] == pytest.approx(1.0)
-    assert m["worst_12m"] == pytest.approx(-0.5)
+    assert m["worst_12m"] == pytest.approx(-0.5)  # day 465..564 (1.0) vs a year earlier (2.0)
+    assert m["time_on"] == pytest.approx(n_on / len(idx))
+    assert m["avg_w_lev"] == pytest.approx(0.5 * n_on / len(idx))
+    assert m["switches_py"] == pytest.approx(2 / years)
+
+
+def test_cagr_is_on_calendar_time_not_252_rows_a_year():
+    idx = pd.bdate_range("2010-01-01", "2019-12-31")  # weekdays: about 261 rows a year
+    v = 2.0 ** (np.arange(1, len(idx) + 1) / len(idx))
+    run = pd.DataFrame({"value": v, "w_lev": 0.0, "traded": False}, index=idx)
+    m = ls.metrics(run)
+    days = (idx[-1] - idx[0]).days
+    assert m["cagr"] == pytest.approx(2.0 ** (365.25 / days) - 1)
+    assert m["cagr"] - (2.0 ** (252 / len(idx)) - 1) > 0.002  # the rows / 252 reading is lower
+
+
+def test_worst_12m_looks_back_365_calendar_days_not_252_rows():
+    idx = pd.bdate_range("2020-01-01", periods=600)  # 2020 has 262 weekdays
+    v = np.full(len(idx), 1.0)
+    v[:10], v[255:] = 2.0, 2.0
+    run = pd.DataFrame({"value": v, "w_lev": 0.0, "traded": False}, index=idx)
+    assert float(np.min(v[252:] / v[:-252] - 1)) == pytest.approx(-0.5)  # the row-count reading
+    assert ls.metrics(run)["worst_12m"] == pytest.approx(0.0)
+
+
+def test_metrics_short_run_has_no_worst_12m():
+    idx = pd.bdate_range("2020-01-01", periods=200)
+    run = pd.DataFrame({"value": 1.0, "w_lev": 0.0, "traded": False}, index=idx)
+    assert np.isnan(ls.metrics(run)["worst_12m"])
+
+
+def test_lev_leg_charges_annual_costs_at_the_series_rows_per_year():
+    r = pd.Series(0.0, index=pd.bdate_range("2020-01-01", periods=261))
+    legs = ls.leg_returns(
+        r, pd.Series(4.0, index=r.index), 2, 0.0065, 0.0125, extra=0.17, periods_per_year=261
+    )
+    assert legs["lev"].iloc[0] * 261 == pytest.approx(-(2 * 0.0065 + 0.04 + 0.0125 + 0.17))
+    assert legs["core"].iloc[0] * 261 == pytest.approx(-0.0065)
+
+
+def test_rows_per_year_measures_weekday_and_trading_day_series():
+    weekdays = pd.bdate_range("2010-01-01", "2019-12-31")
+    assert ls.rows_per_year(weekdays) == pytest.approx(261, abs=0.5)
+    assert ls.rows_per_year(weekdays[:1]) == 252
 
 
 def test_engine_is_fast_enough_for_the_grid():

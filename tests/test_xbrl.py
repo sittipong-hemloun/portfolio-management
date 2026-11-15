@@ -193,14 +193,41 @@ def test_company_growth_is_known_on_its_filing_date():
     r = g[g["end"] == "2018-03-01"].iloc[0]
     assert r["growth"] == pytest.approx(_REV_2018Q2 / 4_648e6 - 1)
     assert r["available"] == pd.Timestamp("2018-03-28")
-    assert list(g.columns) == ["end", "growth", "available"]
+    assert list(g.columns) == ["end", "growth", "available", "days", "prior_days"]
+    assert (r["days"], r["prior_days"]) == (
+        91,
+        91,
+    )  # 2017-12-01..2018-03-01 vs 2016-12-02..2017-03-02
 
 
 def test_company_functions_accept_an_empty_doc():
     q = xbrl.company_quarterly_revenue({})
-    assert q.empty and list(q.columns) == ["end", "revenue", "filed", "derived"]
+    assert q.empty and list(q.columns) == ["end", "revenue", "filed", "derived", "days"]
     g = xbrl.company_revenue_growth(q)
-    assert g.empty and list(g.columns) == ["end", "growth", "available"]
+    assert g.empty and list(g.columns) == ["end", "growth", "available", "days", "prior_days"]
+
+
+def _fiscal_year(start, ends, year_val, q_vals, filed_year):
+    """Three reported quarters and the fiscal year that holds them (Q4 is derived)."""
+    starts = [start, *(str(pd.Timestamp(e) + pd.Timedelta(days=1))[:10] for e in ends[:2])]
+    rows = [_fact(s, e, v, e) for s, e, v in zip(starts, ends[:3], q_vals, strict=True)]
+    return [*rows, _fact(start, ends[3], year_val, filed_year, "10-K")]
+
+
+def test_a_53_week_year_gives_a_longer_derived_q4_and_says_so():
+    # FY A: 364 days, four 91-day quarters; FY B: 371 days, Q4 98 days (a 53-week year)
+    a = _fiscal_year("2024-08-30", ["2024-11-28", "2025-02-27", "2025-05-29", "2025-08-28"],
+                     400.0, [100.0, 100.0, 100.0], "2025-10-03")  # fmt: skip
+    b = _fiscal_year("2025-08-29", ["2025-11-27", "2026-02-26", "2026-05-28", "2026-09-03"],
+                     498.0, [100.0, 100.0, 100.0], "2026-10-09")  # fmt: skip
+    doc = {"facts": {"us-gaap": {"Revenues": {"units": {"USD": a + b}}}}}
+    q = xbrl.company_quarterly_revenue(doc)
+    q4 = q[q["end"] == "2026-09-03"].iloc[0]
+    assert bool(q4["derived"]) and q4["days"] == 98 and q4["revenue"] == pytest.approx(198.0)
+    assert list(q[~q["derived"]]["days"]) == [91] * 6
+    g = xbrl.company_revenue_growth(q).set_index("end")
+    assert (g.loc["2026-09-03", "days"], g.loc["2026-09-03", "prior_days"]) == (98, 91)
+    assert g.loc["2026-05-28", "days"] == g.loc["2026-05-28", "prior_days"] == 91
 
 
 def test_load_company_facts_needs_a_contact_and_caches(tmp_path):

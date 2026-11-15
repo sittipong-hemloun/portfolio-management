@@ -223,6 +223,12 @@ def yoy_growth(quarters: pd.DataFrame) -> pd.DataFrame:
     cols = ["cik", "end", "growth", "available"]
     if quarters is None or quarters.empty:
         return pd.DataFrame(columns=cols)
+    return _yoy_pairs(quarters)[cols].reset_index(drop=True)
+
+
+def _yoy_pairs(quarters: pd.DataFrame) -> pd.DataFrame:
+    """Each quarter matched with the one ending a year earlier: the rows behind `yoy_growth`,
+    with `prior_end` kept."""
     q = quarters.copy()
     q["want"] = q["end"] - pd.Timedelta(days=365)
     prior = q[["cik", "end", "revenue"]].rename(columns={"end": "prior_end", "revenue": "prior"})
@@ -239,7 +245,7 @@ def yoy_growth(quarters: pd.DataFrame) -> pd.DataFrame:
     m["growth"] = m["revenue"] / m["prior"] - 1
     lag = m["derived"].map({True: ANNUAL_LAG_DAYS, False: QUARTER_LAG_DAYS}).astype(int)
     m["available"] = m["end"] + pd.to_timedelta(lag, unit="D")
-    return m.sort_values(["cik", "end"], kind="stable")[cols].reset_index(drop=True)
+    return m.sort_values(["cik", "end"], kind="stable")
 
 
 def load_company_facts(
@@ -317,13 +323,16 @@ def _company_facts_frame(doc: dict, concepts: tuple[str, ...]) -> pd.DataFrame:
 def company_quarterly_revenue(
     doc: dict, concepts: tuple[str, ...] = COMPANY_REVENUE_CONCEPTS
 ) -> pd.DataFrame:
-    """One company's revenue by fiscal quarter: end, revenue, filed, derived.
+    """One company's revenue by fiscal quarter: end, revenue, filed, derived, days.
 
     Concepts are merged (see `_company_facts_frame`) and the quarters read by
     `quarterly_revenue`. `filed` is the day the figure was first public: a reported
     quarter's own filing, a derived fourth quarter's fiscal-year filing (the 10-K).
+    `days` is the quarter's length, first and last day counted: a reported quarter's own
+    dates; a derived fourth quarter's fiscal year minus its three quarters (a 53-week year
+    gives a 98-day fourth quarter beside 91-day ones, so its growth is not like-for-like).
     """
-    cols = ["end", "revenue", "filed", "derived"]
+    cols = ["end", "revenue", "filed", "derived", "days"]
     f = _company_facts_frame(doc, concepts)
     q = quarterly_revenue(f)
     if q.empty:
@@ -335,17 +344,48 @@ def company_quarterly_revenue(
         (year_filed if derived else quarter_filed).get(end)
         for end, derived in zip(q["end"], q["derived"], strict=True)
     ]
+    q["days"] = _quarter_days(f, q)
     return q[cols].reset_index(drop=True)
 
 
-def company_revenue_growth(quarters: pd.DataFrame) -> pd.DataFrame:
-    """Year-on-year growth of `company_quarterly_revenue` rows: end, growth, available.
+def _quarter_days(f: pd.DataFrame, q: pd.DataFrame) -> list[int]:
+    """Length in days of each `q` row, from the facts `f` that `quarterly_revenue` read.
 
-    `available` is the quarter's filing date, the first day the figure was public.
+    The facts are picked as `quarterly_revenue` picks them (first per end, the same
+    `EDGE_DAYS` overhang), so a derived quarter's days match the revenue it was given.
     """
-    cols = ["end", "growth", "available"]
+    span = (f["end"] - f["start"]).dt.days + 1
+    quarters = f[span.between(*QUARTER_DAYS)].drop_duplicates("end")
+    years = f[span.between(*YEAR_DAYS)].drop_duplicates("end").set_index("end")
+    q_days = ((quarters["end"] - quarters["start"]).dt.days + 1).set_axis(quarters["end"])
+    edge = pd.Timedelta(days=EDGE_DAYS)
+    out = []
+    for end, derived in zip(q["end"], q["derived"], strict=True):
+        if not derived:
+            out.append(int(q_days[end]))
+            continue
+        start = years.loc[end, "start"]
+        inside = quarters[(quarters["start"] >= start - edge) & (quarters["end"] <= end + edge)]
+        out.append(int((end - start).days + 1 - q_days[inside["end"]].sum()))
+    return out
+
+
+def company_revenue_growth(quarters: pd.DataFrame) -> pd.DataFrame:
+    """Year-on-year growth of `company_quarterly_revenue` rows: end, growth, available,
+    days, prior_days.
+
+    `available` is the quarter's filing date, the first day the figure was public. `days`
+    and `prior_days` are the lengths of the quarter and of the one a year earlier that it
+    is compared with (NaN when `quarters` carries no `days`): unequal lengths mean the
+    growth figure is not like-for-like.
+    """
+    cols = ["end", "growth", "available", "days", "prior_days"]
     if quarters is None or quarters.empty:
         return pd.DataFrame(columns=cols)
-    g = yoy_growth(quarters.assign(cik=0))
-    g["available"] = g["end"].map(quarters.set_index("end")["filed"])
+    g = _yoy_pairs(quarters.assign(cik=0))
+    by_end = quarters.set_index("end")
+    g["available"] = g["end"].map(by_end["filed"])
+    length = by_end["days"] if "days" in by_end else pd.Series(dtype=float)
+    g["days"] = g["end"].map(length)
+    g["prior_days"] = g["prior_end"].map(length)
     return g[cols].reset_index(drop=True)

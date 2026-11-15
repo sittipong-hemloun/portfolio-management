@@ -40,7 +40,7 @@ Then fill the gaps in §4 from the web and MCP tools, and only then form a view.
 | What past picks did since | `make outcomes` (`ARGS="--as-of 2026-10-30"` to cut the window) |
 | Which pack facts ranked forward returns here | `make signal-test` → `data/signal_test.md` (`ARGS="--as-of 2026-06-30"`) |
 | What the owner's sell-on-trend rule did historically | `make rule-replay` → `data/rule_replay.md` (`ARGS="--schedule daily --cost-bps 10"`) |
-| Whether a rule-timed 2x sleeve beside a held core beat holding it (RAM-style, locked rules R1-R6) | `make leverage-test` → `data/leverage_test.md` (`ARGS="--as-of 2026-06-30"`) |
+| Whether a rule-timed leveraged sleeve (2x, H3 3x) beside a held core beat holding it (RAM-style, locked rules R1-R6) | `make leverage-test` → `data/leverage_test.md` (`ARGS="--as-of 2026-06-30"` → `data/leverage_test_asof_<date>.md`) |
 | Whether the business layer ranked fund returns (trailing growth, SEC data) | `make business-test` → `data/business_test.md` |
 | Risk of the owner's current mix | `make holdings` (prints; network) |
 | The owner's rules applied to holdings | `make review` → `data/review.md` (`MIX="IBB=50,CASH=50" ARGS="--top 15"`) |

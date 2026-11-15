@@ -178,7 +178,8 @@ def test_verdict_names_the_failed_criterion(broken, expected):
 
 def test_r6_without_holdouts_is_unproven_when_basket_passes():
     summary, cyc = _synthetic_results("none", rule="R6", holdouts=False)
-    assert lt.verdict(summary, cyc).loc[("R6", 0.5)].status == "UNPROVEN"
+    v = lt.verdict(summary, cyc).loc[("R6", 0.5)]
+    assert (v.status, v.failed) == ("UNPROVEN", "3 (no holdout)")
 
 
 def test_missing_criterion_is_incomplete_and_fail_outranks_it():
@@ -209,7 +210,7 @@ META = {
         "end": "2026-11-13",
     },
     "k": 1.4,
-    "skipped": ["R6: skipped, no SEC_EDGAR_CONTACT"],
+    "skipped": ["R6: skipped, no SEC data (contact missing or no answer)"],
 }
 TODAY = pd.DataFrame(
     {"state": ["ON", "OFF"], "inputs": ["+3.0% over SMA200", "-"]}, index=["R1", "R2@0.5"]
@@ -258,7 +259,7 @@ def test_report_has_every_section_in_spec_order():
     assert "6 rules × 3 sizes = 18" in md
     for caveat in ("survivorship", "R4 values are the spec author's", "R6", "few cycles"):
         assert caveat in md
-    assert "no SEC_EDGAR_CONTACT" in md
+    assert "R6: skipped, no SEC data (contact missing or no answer)" in md
 
 
 def test_report_lists_anomalous_days_instead_of_dropping_them():
@@ -295,6 +296,7 @@ def test_run_yaml_block_holds_the_locked_values():
     assert cfg["sizes"] == [0.25, 0.5, 1.0] and cfg["observed_extra_cost"] == 0.17
     assert cfg["rules"]["dip_enter"] == -0.40 and cfg["cost_per_side"] == 0.0015
     assert cfg["pairs"]["H3"]["leverage"] == 3 and cfg["live"] == {"core": "DRAM", "lev": "RAM"}
+    assert cfg["observed_extra_cost_window"] == ["2026-06-24", "2026-11-13"]
 
 
 def test_cost_line_compares_the_measured_excess_with_the_frozen_one():
@@ -385,4 +387,194 @@ def test_growth_drops_rows_filed_after_the_cut(monkeypatch):
     assert len(lt._growth(_CFG, "2020-05-31", skipped)) == 1
     assert len(lt._growth(_CFG, None, skipped)) == 2
     monkeypatch.setattr(xbrl, "load_company_facts", lambda cik, **k: None)
-    assert lt._growth(_CFG, None, skipped) is None and "no SEC_EDGAR_CONTACT" in skipped[-1]
+    assert lt._growth(_CFG, None, skipped) is None
+    assert skipped[-1] == "R6: skipped, no SEC data (contact missing or no answer)"
+
+
+# ---- final-review fixes: windows, calendar costs, as-of cost, cycles, today, holdouts ----
+
+
+def test_summarize_carries_window_range_and_daily_without_scoring_it():
+    t = lt.run_pair(PAIR, [0.5], 0.0, 1, lr.RuleParams(), DFF)
+    sel = (t.rule == "R1") & (t.scenario == "nominal/as-is")
+    wk, dl = t[sel & (t.schedule != "daily")], t[sel & (t.schedule == "daily")].iloc[0]
+
+    def r1(summary):
+        return summary[(summary.rule == "R1") & (summary.scenario == "nominal/as-is")].iloc[0]
+
+    r = r1(lt.summarize(t))
+    assert r.start == wk.start.min() and r.end == wk.end.max()
+    assert r.d_hold_max == pytest.approx(wk.d_hold.max())
+    assert r.d_const_max == pytest.approx(wk.d_const.max())
+    assert r.d_hold_daily == pytest.approx(dl.d_hold)
+    assert r.d_const_daily == pytest.approx(dl.d_const)
+    bad = t.copy()
+    bad.loc[sel & (bad.schedule == "daily"), ["status", "d_hold"]] = ["insufficient history", -9.0]
+    b = r1(lt.summarize(bad))
+    assert b.status == "ok" and b.d_hold_daily == -9.0
+    assert (b.d_hold_med, b.d_hold_min, b.d_hold_max) == (r.d_hold_med, r.d_hold_min, r.d_hold_max)
+
+
+def test_asof_before_the_observed_cost_window_leaves_criterion_1_incomplete():
+    summary, cyc = _synthetic_results("none")
+    v = lt.verdict(summary, cyc, observed_pit=False).loc[("R1", 0.5)]
+    assert (v.status, v.failed) == ("INCOMPLETE", "1")
+    summary.loc[summary.scenario == "observed/stressed", "d_hold_med"] = -1.0  # not point-in-time
+    v = lt.verdict(summary, cyc, observed_pit=False).loc[("R1", 0.5)]
+    assert (v.status, v.failed) == ("INCOMPLETE", "1")
+    summary.loc[summary.scenario == "nominal/stressed", "d_const_med"] = -1.0
+    v = lt.verdict(summary, cyc, observed_pit=False).loc[("R1", 0.5)]
+    assert (v.status, v.failed) == ("FAIL", "1")
+
+
+def test_observed_pit_compares_the_cut_with_the_window_end():
+    cfg = {"observed_extra_cost_window": ["2026-06-24", "2026-11-13"]}
+    assert lt._observed_pit(cfg, "2026-06-30") == (False, ("2026-06-24", "2026-11-13"))
+    assert lt._observed_pit(cfg, None)[0] and lt._observed_pit(cfg, "2026-11-13")[0]
+    assert lt._observed_pit({}, "2020-01-01") == (True, None)
+
+
+def test_report_says_when_the_observed_cost_postdates_the_cut():
+    meta = {**META, "observed_window": ("2026-06-24", "2026-11-13"), "observed_pit": False}
+    line = (
+        "observed cost measured 2026-06-24..2026-11-13, after this cut: "
+        "criterion 1 not point-in-time"
+    )
+    assert line in lt.report_md(meta, TODAY, VERDICT, SUMMARY, CYCLES, {})
+    meta["observed_pit"] = True
+    assert line not in lt.report_md(meta, TODAY, VERDICT, SUMMARY, CYCLES, {})
+
+
+def test_modelled_legs_charge_costs_at_their_own_rows_per_year():
+    pairs, _ = lt._build_pairs(_CFG, _closes(), DFF, None, [])
+    basket = next(p for p in pairs if p.name == "BASKET")
+    r = basket.signal.pct_change().dropna()
+    per = ls.rows_per_year(pd.DatetimeIndex(r.index))
+    assert per == pytest.approx(261, abs=1)  # weekday rows, not 252
+    assert np.allclose(basket.legs["nominal/as-is"]["core"], r - 0.0065 / per)
+
+
+def test_holdout_skip_names_the_missing_ticker():
+    closes = _closes()
+    del closes["KORU"]
+    skipped: list[str] = []
+    lt._build_pairs(_CFG, closes, DFF, None, skipped)
+    assert "H3: skipped, no history for KORU" in skipped
+
+
+def test_r6_text_flags_a_quarter_longer_than_its_year_earlier_one():
+    g = pd.DataFrame(
+        {
+            "end": pd.to_datetime(["2026-05-28", "2026-09-03"]),
+            "growth": [3.457155, 3.792665],
+            "available": pd.to_datetime(["2026-06-25", "2026-10-09"]),
+            "days": [91, 98],
+            "prior_days": [91, 91],
+        }
+    )
+    txt = lt._growth_text(g)
+    assert "2026-05-28 +345.7% (91 vs 91 days), 2026-09-03 +379.3% (98 vs 91 days)" in txt
+    assert "Q ending 2026-09-03 has 98 days vs 91 a year earlier: growth not like-for-like" in txt
+    assert "per day +345.7% then +345.0%" in txt
+    same = lt._growth_text(g.assign(days=91))
+    assert "not like-for-like" not in same and "per day" not in same
+    assert lt._growth_text(g[["end", "growth", "available"]]).endswith("2026-09-03 +379.3%")
+
+
+def test_today_r3_shows_both_of_its_inputs():
+    snap = lt.today_snapshot(SIG, DFF, None, [0.5], 2, 0.019, lr.RuleParams())
+    txt = snap.loc["R3@0.5", "inputs"]
+    assert txt.startswith("R1 ") and "SMA200" in txt and " and R2 " in txt
+    assert snap.loc["R2@0.5", "inputs"] in txt
+
+
+def test_today_carries_each_rules_verdict_beside_its_state():
+    today = pd.DataFrame(
+        {"state": ["ON", "OFF", "n/a"], "inputs": ["-", "-", "-"]},
+        index=["R1", "R2@0.5", "R1 (DRAM)"],
+    )
+    verd = VERDICT.copy()
+    verd.loc[("R2", 0.5), "status"] = "PASS"
+    out = lt._today_with_verdict(today, verd)
+    assert list(out["verdict"]) == ["FAIL/FAIL/FAIL", "PASS", "FAIL/FAIL/FAIL"]
+    assert list(lt._today_with_verdict(today, verd.iloc[0:0])["verdict"]) == ["n/a"] * 3
+    md = lt.report_md(META, TODAY, VERDICT, SUMMARY, CYCLES, {})
+    assert "| state | inputs | verdict |" in md and "at sizes 0.25/0.5/1" in md
+
+
+def test_report_has_a_legend_and_says_r6_is_scored_on_its_own_window():
+    summ = pd.DataFrame(
+        [
+            {"pair": "BASKET", "scenario": "nominal/as-is", "rule": r, "size": 0.5, "start": s}
+            for r, s in (("R1", pd.Timestamp("2006-10-24")), ("R6", pd.Timestamp("2011-04-12")))
+        ]
+    )
+    md = lt.report_md(META, TODAY, VERDICT, summ, CYCLES, {})
+    assert "d_hold = rule CAGR − hold CAGR" in md and "on calendar time" in md
+    assert (
+        "R6 is scored from 2011-04-12 (R1-R5 from 2006-10-24) against its own hold and never "
+        "faced 2008; compare rules on d_const, not d_hold, across different windows."
+    ) in md
+    assert "R2 annualises with 252 bars a year" in md
+    assert "| 2006-10-24 |" in md  # the window start is printed as a date
+
+
+def _late_cycle_pair() -> lt.Pair:
+    # peak ~row 300, 50% fall, new high ~row 1450, 50% fall, new high: one completed cycle that
+    # starts before the scoring window (~row 756, R2's 756 returns) and ends ~700 rows inside it
+    seg = [(300, 1.002), (150, 0.995), (1000, 1.002), (150, 0.995), (300, 1.006)]
+    r = np.concatenate([np.full(n, g - 1) for n, g in seg])
+    r = r + np.random.default_rng(5).normal(0, 0.004, len(r))
+    sig = pd.Series(100 * np.cumprod(1 + r), index=pd.bdate_range("2015-01-01", periods=len(r)))
+    dff = pd.Series(3.0, index=sig.index)
+    legs = {"nominal/as-is": ls.leg_returns(sig.pct_change().dropna(), dff, 2, 0.0065, 0.0125)}
+    return lt.Pair("BASKET", sig, legs, 2.0, 0.02)
+
+
+def test_a_cycle_starting_before_the_window_is_listed_and_never_scored():
+    pair, p = _late_cycle_pair(), lr.RuleParams()
+    done = [c for c in ls.cycles(pair.signal, 0.4) if c[1] is not None]
+    states = lt._states(pair, 0.5, p, DFF)
+    win = lt._window(pair.legs["nominal/as-is"], states, lt.scoring_start(states))
+    assert win is not None and len(done) == 1 and done[0][0] < win[0] < done[0][1]
+    scored = lt.cycle_table(pair, "nominal/as-is", [0.5], 0.0, 1, p, DFF, drop=0.4)
+    assert scored.empty and list(scored.columns) == lt.CYCLE_COLUMNS
+    cfg = {"sizes": [0.5], "cost_per_side": 0.0, "delay": 1, "cycle_drop": 0.4}
+    _, cyc = lt._run_grid(cfg, [pair], DFF, p)
+    assert cyc.empty and lt._c2(cyc, "R1", 0.5) is None  # the partial part feeds no verdict
+    part = lt.cycle_table(pair, "nominal/as-is", [0.5], 0.0, 1, p, DFF, drop=0.4, partial=True)
+    assert len(part) > 0 and list(part.columns) == [*lt.CYCLE_COLUMNS, "from"]
+    assert (part["from"] == win[0]).all() and (part.cycle_start < win[0]).all()
+    row = part[(part.rule == "R1") & (part.schedule == "fri")].iloc[0]
+    j = win.get_loc(row.cycle_end)
+    wl = pair.legs["nominal/as-is"].loc[win]
+    assert row.ret_hold == pytest.approx((1 + wl["core"]).iloc[1 : j + 1].prod() - 1)
+    lines = lt.cycles_outside(pair, "nominal/as-is", 0.5, p, DFF, drop=0.4)
+    a, b = done[0]
+    assert lines == [
+        f"- {a:%Y-%m-%d}..{b:%Y-%m-%d}: starts before the scoring window "
+        f"(R1-R5 from {win[0]:%Y-%m-%d}): not scored"
+    ]
+    md = lt.report_md(
+        {**META, "cycles_outside": lines}, TODAY, VERDICT, SUMMARY, scored, {}, partial_cycles=part
+    )
+    assert lines[0] in md and "shown, not scored" in md
+
+
+def test_holdout_notes_count_off_multiple_days_stale_prints_and_lone_passes():
+    idx = pd.bdate_range("2020-01-01", periods=4)
+    legs = pd.DataFrame({"core": [0.02, -0.02, 0.02, 0.005], "lev": [0.04, -0.09, 0.0, 0.01]}, idx)
+    spec = {"signal": "SOXX", "lev": "USD"}
+    note = lt._multiple_note("H2", spec, legs, 2.0)
+    assert note == (
+        "H2 USD/SOXX fell outside 1-3 on 2 of 3 days with |SOXX| > 1%, USD unchanged on 1 of "
+        f"them (stale prints, latest {idx[2]:%Y-%m-%d})"
+    )
+    summary, _ = _synthetic_results("none")
+    summary.loc[summary.pair == "H2", "d_const_med"] = -0.05
+    assert lt._c3_alone(summary) == {"H3": ["R1@0.5"]}
+    cfg = {"pairs": {"H2": spec}}
+    pair = lt.Pair("H2", pd.Series(dtype=float), {"real": legs}, 2.0, 0.01)
+    (line,) = lt._holdout_notes(cfg, [pair], summary)
+    assert line.startswith("- Holdouts are real funds, not exact multiples of their signal: H2")
+    assert line.endswith("; criterion 3 passes for R1@0.5 rest on H3 alone.")

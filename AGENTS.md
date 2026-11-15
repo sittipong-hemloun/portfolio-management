@@ -114,12 +114,15 @@ parts that are not obvious from the code:
   its verdict to `review.trend_gate` on truncated data, so change the two together.
   It is evidence about the owner's rule, not a new rule: do not tune parameters to it.
 - `src/leverage_test.py` (with `leverage_rules.py`, `leverage_sim.py`) tests the owner's
-  RAM-style idea: hold a core fund and add a 2x leveraged sleeve only while a locked rule
-  (R1-R6) says on, against holding the core and against a fixed leveraged weight equal to the
-  rule's own average. Values are locked in `leverage_test:` of run.yaml by the owner's approval
-  of the spec: never tune them to a result. `observed_extra_cost` is frozen at 0.17; the report
-  prints the latest measured one beside it. It reports facts and a PASS / FAIL / UNPROVEN
-  verdict per spec section 7, never a target weight; read its "Read before quoting" first.
+  RAM-style idea: hold a core fund and add a leveraged sleeve (2x, H3 3x) only while a locked
+  rule (R1-R6) says on, against holding the core and against a fixed leveraged weight equal to
+  the rule's own average. Values are locked in `leverage_test:` of run.yaml by the owner's
+  approval of the spec: never tune them to a result. `observed_extra_cost` is frozen at 0.17
+  (measured over `observed_extra_cost_window`; an `--as-of` cut before its end leaves
+  criterion 1 INCOMPLETE); the report prints the latest measured one beside it. CAGRs are on
+  calendar time and costs per row at each series' own rows a year (the weekday basket ~261).
+  It reports facts and a PASS / FAIL / UNPROVEN / INCOMPLETE verdict per spec section 7, never
+  a target weight; read its "Read before quoting" first.
 - `etf_universe.ranking_universe()` (watchlist minus `leverage` rows and
   `ranking_exclude_groups`) is the comparison set for outcomes' universe rank,
   signal-test and the prior. It removes nothing from the pack.

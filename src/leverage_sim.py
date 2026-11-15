@@ -6,7 +6,8 @@ question, as pure functions with no I/O:
 
   memory_basket   equal-weight daily-rebalanced USD basket of memory makers (a level series)
   leg_returns     the core leg (fee out) and the leveraged leg built from it:
-                  r_lev = L*r_core - (L-1)*DFF/252 - fee_lev/252 - extra/252
+                  r_lev = L*r_core - (L-1)*DFF/P - fee_lev/P - extra/P, r_core = r - fee_core/P,
+                  P the series' own rows per calendar year (`rows_per_year`; 252 by default)
   real_legs       the same two legs from real fund closes (no model)
   stress_k        how much wider the real core's daily swings are than the basket's
   observed_cost   what a real leveraged fund lost to its core beyond fee and financing
@@ -15,6 +16,7 @@ question, as pure functions with no I/O:
   run_rule        hold the leveraged leg at `size` while a boolean signal is on, else the core
   run_fixed       keep a fixed leveraged weight, rebalanced on check days
   metrics, cycles, anomalies   what to read off a run, a level series, a return series
+                  (CAGR, the worst 12 months and switches a year on calendar time)
 
 How the engine stays honest:
   - a check decides at that day's close and the trade fills `delay` bars later (default 1),
@@ -27,9 +29,10 @@ How the engine stays honest:
 What it is not: no signal is computed here (that is leverage_rules), no verdict is given
 (leverage_test), and nothing is optimised. Honest limits: the simulated daily-reset leg
 keeps its own returns after a wipeout, a leg cannot fall below zero within a day, and a
-fixed-weight run buys the leg again at its next check. No locked pair has a daily move that
-large (the basket's worst day is -22%; KORU is real data). Slippage beyond `cost_side`,
-borrow limits and taxes are not modelled. The basket takes a holiday as an unchanged price,
+fixed-weight run buys the leg again at its next check. No modelled pair comes near the -50%
+day that would wipe out a 2x leg: the basket's best day is +22.1% (2008-10-30) and its worst
+-14.3% (2008-11-20); H1's MU worst is -25.2% (1987-10-19); H2 / H3 are real fund data.
+Slippage beyond `cost_side`, borrow limits and taxes are not modelled. The basket takes a holiday as an unchanged price,
 never as a missing day, and drops nothing for being large.
 """
 
@@ -39,6 +42,7 @@ import numpy as np
 import pandas as pd
 
 TRADING_DAYS = 252
+DAYS_PER_YEAR = 365.25  # calendar days: CAGR and the 12-month window are on calendar time
 
 
 def memory_basket(
@@ -86,24 +90,33 @@ def leg_returns(
     fee_lev: float,
     extra: float = 0.0,
     k: float = 1.0,
+    periods_per_year: float = TRADING_DAYS,
 ) -> pd.DataFrame:
     """Daily `core` and `lev` returns (decimals) from the underlying's daily returns `r`.
 
     `dff` is the short rate in percent, NaN dropped then forward-filled onto `r`'s dates.
+    Every annual quantity (both fees, DFF, `extra`) is charged per row as annual /
+    `periods_per_year`: pass the series' own rows per calendar year (`rows_per_year`),
+    about 261 for a weekday series, so a year of rows pays one year of cost.
     Stress `k` widens the daily swings around the whole-sample mean, before fees:
     r' = mean + k (r - mean); the leveraged leg is built from the stressed core.
     """
     rate = dff.dropna().reindex(r.index.union(dff.dropna().index)).ffill().reindex(r.index).bfill()
     rate = rate.fillna(0.0) / 100.0
     mean = float(r.mean())
-    core = mean + k * (r - mean) - fee_core / TRADING_DAYS
-    lev = (
-        leverage * core
-        - (leverage - 1) * rate / TRADING_DAYS
-        - fee_lev / TRADING_DAYS
-        - extra / TRADING_DAYS
-    )
+    per = float(periods_per_year)
+    core = mean + k * (r - mean) - fee_core / per
+    lev = leverage * core - (leverage - 1) * rate / per - fee_lev / per - extra / per
     return pd.DataFrame({"core": core, "lev": lev})
+
+
+def rows_per_year(index: pd.DatetimeIndex) -> float:
+    """Rows per calendar year of a dated series: len / ((last - first).days / 365.25).
+
+    About 261 for weekday rows (the basket), 252 for exchange trading days.
+    """
+    years = (index[-1] - index[0]).days / DAYS_PER_YEAR if len(index) > 1 else 0.0
+    return len(index) / years if years > 0 else float(TRADING_DAYS)
 
 
 def real_legs(core_close: pd.Series, lev_close: pd.Series) -> pd.DataFrame:
@@ -244,27 +257,33 @@ def run_fixed(
 
 
 def metrics(run: pd.DataFrame) -> dict[str, float]:
-    """cagr, max_dd, worst_12m, time_on, switches_py, avg_w_lev of one run.
+    """cagr, max_dd, worst_12m, time_on, switches_py, avg_w_lev of one run, on calendar time.
 
-    years = rows / 252; max_dd from the running peak of value including the 1.0 start;
-    worst_12m the worst 252-row change (NaN when the run is shorter); time_on the share of
-    days with a leveraged weight above zero; switches_py traded days per year.
+    years = (last date - first date).days / 365.25. Value starts at 1.0 before the first
+    row, and that 1.0 is dated on the first row: the first row's return counts, its day
+    of time does not (one bar in thousands). cagr = last value ** (1 / years) - 1, so a
+    weekday series (about 261 rows a year) is not read as 261/252 years per year.
+    max_dd from the running peak of value including the 1.0 start; worst_12m the worst
+    value / the value 365 calendar days earlier (the last row on or before that day) - 1,
+    over rows at least 365 days after the first (NaN when the run is shorter); time_on
+    the share of rows with a leveraged weight above zero; switches_py traded days per
+    calendar year.
     """
     v = run["value"].to_numpy(float)
-    years = len(v) / TRADING_DAYS
+    idx = pd.DatetimeIndex(run.index)
+    years = (idx[-1] - idx[0]).days / DAYS_PER_YEAR if len(idx) > 1 else 0.0
     peak = np.maximum.accumulate(np.concatenate([[1.0], v]))[1:]
-    worst = (
-        float(np.min(v[TRADING_DAYS:] / v[:-TRADING_DAYS] - 1))
-        if len(v) > TRADING_DAYS
-        else float("nan")
-    )
+    back = idx.searchsorted(idx - pd.Timedelta(days=365), side="right") - 1
+    ok = back >= 0
+    worst = float(np.min(v[ok] / v[back[ok]] - 1)) if ok.any() else float("nan")
     w = run["w_lev"].to_numpy(float)
+    nan = float("nan")
     return {
-        "cagr": float(v[-1] ** (1 / years) - 1),
+        "cagr": float(v[-1] ** (1 / years) - 1) if years > 0 else nan,
         "max_dd": float(np.min(v / peak - 1)),
         "worst_12m": worst,
         "time_on": float(np.mean(w > 0)),
-        "switches_py": float(run["traded"].sum() / years),
+        "switches_py": float(run["traded"].sum() / years) if years > 0 else nan,
         "avg_w_lev": float(w.mean()),
     }
 

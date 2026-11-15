@@ -67,6 +67,7 @@ business-test: ## point-in-time test of the business layer on SEC data (holdings
 
 rule-replay: ## what the trend gate of make review did historically vs holding -> data/rule_replay.md (ARGS="--schedule daily")
 	$(PY) src/rule_replay.py $(ARGS)
+
 leverage-test: ## RAM-style leveraged sleeve: locked entry/exit rules vs holding the core -> data/leverage_test.md (ARGS="--as-of 2026-06-30")
 	$(PY) src/leverage_test.py $(ARGS)
 
