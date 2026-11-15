@@ -8,6 +8,8 @@ sign of a profit/loss. Every figure is dated with where it came from.
 
 from __future__ import annotations
 
+import contextlib
+import json
 import sys
 from datetime import date
 from pathlib import Path
@@ -18,9 +20,12 @@ sys.path.insert(0, str(_ROOT / "src"))
 
 import pandas as pd  # noqa: E402
 import streamlit as st  # noqa: E402
+import yaml  # noqa: E402
 import yfinance as yf  # noqa: E402
 
 import holdings as hd  # noqa: E402
+import outcomes as oc  # noqa: E402
+import review as rv  # noqa: E402
 import runs as rn  # noqa: E402
 from digest import _DEFAULT_COLS as FACT_COLS_DEFAULT  # noqa: E402
 from digest import column_help, is_pct_col  # noqa: E402
@@ -81,6 +86,29 @@ _FUND_PCT_EXACT = {
     "yield",
 }
 _GAIN, _LOSS = "#2e9e5b", "#d6455d"
+_ADDITIONAL_PCT_COLS = {
+    "ret",
+    "ref_ret",
+    "excess_vs_ref",
+    "bench_ret",
+    "excess_vs_bench",
+    "universe_median_ret",
+    "excess_vs_universe",
+    "universe_pctile",
+    "max_gain",
+    "max_loss",
+    "upside_low",
+    "upside_high",
+    "ret_at_first_breach",
+    "ret_since_first_breach",
+    "ret_at_horizon",
+    "p_beat_ref",
+    "p_upside_before_stop",
+    "signal_return",
+    "mean_p",
+    "hit_share",
+    "entry_prior_pctile",
+}
 
 
 # ---------------------------------------------------------------- display helpers
@@ -89,6 +117,7 @@ def _is_pct(col: str) -> bool:
     return (
         is_pct_col(col)
         or col in _FUND_PCT_EXACT
+        or col in _ADDITIONAL_PCT_COLS
         or col.endswith(("_cov", "_nonpos_weight", "_share"))
         or (col.startswith(_FUND_PCT_PREFIX) and col.endswith(("_wt", "_med", "_lookthru")))
     )
@@ -108,10 +137,10 @@ def _shown(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _column_config(df: pd.DataFrame) -> dict:
-    """Header tooltips from digest.METRIC_LEGEND plus unit-aware number formats."""
+    """Header tooltips from digest.METRIC_LEGEND and outcomes.OUTCOME_LEGEND plus unit-aware formats."""
     cfg = {}
     for c in df.columns:
-        tip = column_help(c)
+        tip = column_help(c) or oc.OUTCOME_LEGEND.get(c)
         if _is_pct(c) and _numeric(df[c]):
             cfg[c] = st.column_config.NumberColumn(help=tip, format="%.1f%%")
         elif c in _BIG_NUMBERS and _numeric(df[c]):
@@ -133,6 +162,19 @@ def _sign_colour(v) -> str:
     return f"color: {_GAIN if v > 0 else _LOSS}"
 
 
+def _action_colour(v: object) -> str:
+    s = str(v).upper()
+    if s in ("SELL", "TRIM"):
+        return f"color: {_LOSS}; font-weight: bold"
+    if s in ("ADD", "HOLD"):
+        return f"color: {_GAIN}; font-weight: bold"
+    if s == "WAIT":
+        return "color: #e69138; font-weight: bold"
+    if s == "FROZEN":
+        return "color: #3b82f6; font-weight: bold"
+    return ""
+
+
 def _legend_for_shown(cols: list[str]) -> None:
     lines = [f"- `{c}` — {column_help(c)}" for c in cols if column_help(c)]
     if lines:
@@ -141,6 +183,56 @@ def _legend_for_shown(cols: list[str]) -> None:
 
 
 # ---------------------------------------------------------------- cached loaders
+@st.cache_data(ttl=60)
+def _review_doc() -> dict:
+    dec_path = _ROOT / "data" / "review_decisions.json"
+    md_path = _ROOT / "data" / "review.md"
+    decisions = {}
+    md_text = ""
+    if dec_path.exists():
+        with contextlib.suppress(Exception):
+            decisions = json.loads(dec_path.read_text(encoding="utf-8"))
+    if md_path.exists():
+        with contextlib.suppress(Exception):
+            md_text = md_path.read_text(encoding="utf-8")
+    return {"decisions": decisions, "md": md_text}
+
+
+@st.cache_data(ttl=60)
+def _edca_doc() -> dict:
+    cfg_path = _ROOT / "config" / "edca.yaml"
+    ledger_path = _ROOT / "analysis" / "edca" / "ledger.csv"
+    md_path = _ROOT / "data" / "edca.md"
+    cfg = {}
+    ledger = pd.DataFrame()
+    md_text = ""
+    if cfg_path.exists():
+        with contextlib.suppress(Exception), open(cfg_path, encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+    if ledger_path.exists():
+        with contextlib.suppress(Exception):
+            ledger = pd.read_csv(ledger_path)
+    if md_path.exists():
+        with contextlib.suppress(Exception):
+            md_text = md_path.read_text(encoding="utf-8")
+    return {"config": cfg, "ledger": ledger, "md": md_text}
+
+
+@st.cache_data(ttl=60)
+def _outcomes_doc() -> dict:
+    csv_path = _ROOT / "data" / "outcomes.csv"
+    md_path = _ROOT / "data" / "outcomes.md"
+    df = pd.DataFrame()
+    md_text = ""
+    if csv_path.exists():
+        with contextlib.suppress(Exception):
+            df = pd.read_csv(csv_path)
+    if md_path.exists():
+        with contextlib.suppress(Exception):
+            md_text = md_path.read_text(encoding="utf-8")
+    return {"df": df, "md": md_text}
+
+
 @st.cache_data(ttl=60)
 def _holdings_doc() -> dict:
     return hd.load_holdings()
@@ -500,6 +592,282 @@ def _tab_history(run: rn.Run) -> None:
         st.dataframe(plot.T, width="stretch")
 
 
+def _tab_review(run: rn.Run) -> None:
+    data = _review_doc()
+    decisions = data.get("decisions", {})
+    md_text = data.get("md", "")
+    if not decisions and not md_text:
+        st.info(
+            "No review found in data/review_decisions.json or data/review.md. Run `make review` first."
+        )
+        return
+
+    st.subheader("Portfolio review (target.yaml rules)")
+    price_date = decisions.get("price_date", "?")
+    pack_date = decisions.get("pack_date", "?")
+    st.caption(
+        f"Price date: {price_date} | Evidence pack: {pack_date}. "
+        "Rule-implied actions from config/target.yaml applied to config/holdings.yaml. "
+        "Facts and arithmetic, not advice."
+    )
+
+    rows = decisions.get("rows", {})
+    if rows:
+        df_sheet = pd.DataFrame.from_dict(rows, orient="index")
+        df_sheet.index.name = "ticker"
+        styled = df_sheet.style.map(
+            _action_colour, subset=["action"] if "action" in df_sheet.columns else []
+        )
+        st.dataframe(styled, width="stretch")
+        st.caption(
+            "why = rule fired; flip = condition to pass gate; weight = now → after rule trades; "
+            "exit = exit_if level; prior = price rank tercile; gate_record = trend gate history vs holding; "
+            "if_unfrozen = gate verdict if unfrozen; replace_with = candidates passing replace_* rules."
+        )
+
+        tickers = [t for t in df_sheet.index if str(t).upper() != "CASH"]
+        pack_dir = _ROOT / "analysis" / "runs" / run.date
+        ev = rv.evidence_table(tickers, pack_dir)
+        if ev is not None and not ev.empty:
+            st.subheader("Pack evidence for reviewed funds")
+            st.caption(
+                "Facts from the evidence pack for context (no rule uses them directly). "
+                "net_flow_3m_pct: net flows / assets from SEC N-PORT (delayed 1-5m); "
+                "rec_chg_3m_wt: analyst recommendation rating change; earn_weight_7d: constituent earnings in 7d."
+            )
+            _table(ev)
+
+    if md_text:
+        with st.expander("Full review document (data/review.md)", expanded=not bool(rows)):
+            st.markdown(md_text)
+
+
+def _tab_edca(run: rn.Run) -> None:
+    data = _edca_doc()
+    cfg = data.get("config", {})
+    ledger = data.get("ledger", pd.DataFrame())
+    md_text = data.get("md", "")
+
+    if not cfg and ledger.empty and not md_text:
+        st.info(
+            "No EDCA data found under config/edca.yaml or analysis/edca/ledger.csv. "
+            "Run `make edca` first."
+        )
+        return
+
+    st.subheader("Enhanced Dollar-Cost Averaging (EDCA)")
+    st.caption(
+        "Monthly Dunham-Friesen (2012) step rule: invest base each month; add step if previous month was down, "
+        "subtract step if up. Follows config/edca.yaml and checks make review (buys only HOLD/ADD funds)."
+    )
+
+    m_range = cfg.get("monthly_range")
+    currency = cfg.get("currency", "USD")
+    confirmed = cfg.get("confirmed", False)
+    on_blocked = cfg.get("on_blocked", "hold")
+
+    c1, c2, c3, c4 = st.columns(4)
+    if m_range and len(m_range) == 2:
+        c1.metric("Monthly range", f"{m_range[0]:,} - {m_range[1]:,} {currency}")
+        base = (m_range[0] + m_range[1]) / 2
+        step = (m_range[1] - m_range[0]) / 2
+        c2.metric("Base ± Step", f"{base:,.0f} ± {step:,.0f} {currency}")
+    elif "base" in cfg:
+        base = cfg.get("base", 0)
+        step = cfg.get("step", 0)
+        c1.metric("Base amount", f"{base:,} {currency}")
+        c2.metric("Step amount", f"±{step:,} {currency}")
+    else:
+        c1.metric("Currency", currency)
+        c2.metric("Base / Step", "From target.yaml")
+
+    c3.metric(
+        "On blocked fund", str(on_blocked).upper(), help="hold = keep cash; buy = invest anyway"
+    )
+    c4.metric(
+        "Plan status",
+        "Confirmed" if confirmed else "Unconfirmed",
+        help="confirmed: true writes to ledger.csv",
+    )
+
+    if not ledger.empty and "buy_month" in ledger.columns:
+        latest_month = str(ledger["buy_month"].dropna().iloc[-1])
+        this_month = ledger[ledger["buy_month"] == latest_month]
+
+        st.subheader(f"This month's allocation ({latest_month})")
+        rule_tot = float(this_month["rule_amount"].sum()) if "rule_amount" in this_month else 0.0
+        invest_tot = float(this_month["invest_now"].sum()) if "invest_now" in this_month else 0.0
+        held_tot = float(this_month["held_back"].sum()) if "held_back" in this_month else 0.0
+
+        mc1, mc2, mc3 = st.columns(3)
+        mc1.metric(f"Rule amount ({currency})", f"{rule_tot:,.2f}")
+        mc2.metric(f"Invest now ({currency})", f"{invest_tot:,.2f}")
+        mc3.metric(f"Held back as cash ({currency})", f"{held_tot:,.2f}")
+
+        show_cols = [
+            c
+            for c in [
+                "ticker",
+                "weight",
+                "signal_month",
+                "signal_return",
+                "base",
+                "rule_amount",
+                "status",
+                "invest_now",
+                "held_back",
+                "price",
+                "est_shares",
+            ]
+            if c in this_month.columns
+        ]
+        _table(this_month[show_cols].set_index("ticker"))
+
+        st.subheader("Contribution ledger (analysis/edca/ledger.csv)")
+        st.caption(
+            "Historical record of all buy months. Rows with actual_usd and note reflect the owner's log."
+        )
+        _table(ledger.set_index("buy_month"))
+
+    if md_text:
+        with st.expander("Latest EDCA brief (data/edca.md)", expanded=ledger.empty):
+            st.markdown(md_text)
+
+
+def _tab_outcomes(run: rn.Run) -> None:
+    data = _outcomes_doc()
+    df = data.get("df", pd.DataFrame())
+    md_text = data.get("md", "")
+
+    if df.empty and not md_text:
+        st.info(
+            "No outcomes found under data/outcomes.csv or data/outcomes.md. Run `make outcomes` first."
+        )
+        return
+
+    st.subheader("Outcomes of recorded picks")
+    st.caption(
+        "Measurements of what happened after each recorded pick in analysis/runs/*/picks.json. "
+        "Realised returns, benchmark comparison, and level breaches. Facts and measurements, no grades."
+    )
+
+    if not df.empty:
+        picks_only = df[df["role"] == "pick"] if "role" in df.columns else df
+
+        n_picks = len(picks_only)
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric("Picks recorded", str(n_picks))
+        if "ret" in picks_only.columns and not picks_only["ret"].dropna().empty:
+            c2.metric("Median return", f"{picks_only['ret'].median():+.1%}")
+        if "excess_vs_ref" in picks_only.columns and not picks_only["excess_vs_ref"].dropna().empty:
+            c3.metric("vs SPY (median)", f"{picks_only['excess_vs_ref'].median():+.1%}")
+        if (
+            "reached_upside_low" in picks_only.columns
+            and not picks_only["reached_upside_low"].dropna().empty
+        ):
+            hit_up = picks_only["reached_upside_low"].astype(bool).mean()
+            c4.metric("Reached upside low", f"{hit_up:.0%}")
+        if "breaches" in picks_only.columns and not picks_only["breaches"].dropna().empty:
+            stopped = picks_only["breaches"].notna().mean()
+            c5.metric("Hit stop / breach", f"{stopped:.0%}")
+
+        left, mid, right = st.columns([1, 1, 2])
+        roles = sorted(df["role"].dropna().unique()) if "role" in df.columns else []
+        selected_roles = left.multiselect(
+            "Role", roles, default=["pick"] if "pick" in roles else roles
+        )
+        run_dates = (
+            sorted(df["run_date"].dropna().unique(), reverse=True)
+            if "run_date" in df.columns
+            else []
+        )
+        selected_dates = mid.multiselect("Run date", run_dates, default=[])
+        query = right.text_input("Find ticker", "").strip().upper()
+
+        view = df
+        if selected_roles and "role" in view.columns:
+            view = view[view["role"].isin(selected_roles)]
+        if selected_dates and "run_date" in view.columns:
+            view = view[view["run_date"].isin(selected_dates)]
+        if query and "ticker" in view.columns:
+            view = view[view["ticker"].str.upper().str.contains(query, regex=False)]
+
+        out_cols = [
+            c
+            for c in [
+                "run_date",
+                "role",
+                "rank",
+                "ticker",
+                "base_date",
+                "trading_days",
+                "entry_prior_tercile",
+                "ret",
+                "ref_ret",
+                "excess_vs_ref",
+                "bench_ret",
+                "excess_vs_bench",
+                "universe_median_ret",
+                "excess_vs_universe",
+                "universe_pctile",
+                "max_gain",
+                "max_loss",
+                "upside_low",
+                "reached_upside_low",
+                "breaches",
+                "ret_at_first_breach",
+                "ret_since_first_breach",
+            ]
+            if c in view.columns
+        ]
+
+        st.caption(f"Showing {len(view)} of {len(df)} records.")
+        if out_cols:
+            styled_view = _shown(view[out_cols])
+            color_cols = [
+                c
+                for c in [
+                    "ret",
+                    "excess_vs_ref",
+                    "excess_vs_bench",
+                    "excess_vs_universe",
+                    "ret_at_first_breach",
+                    "ret_since_first_breach",
+                ]
+                if c in styled_view.columns
+            ]
+            st.dataframe(
+                styled_view.style.map(_sign_colour, subset=color_cols),
+                column_config=_column_config(view[out_cols]),
+                width="stretch",
+                hide_index=True,
+            )
+
+        if "excess_vs_ref" in view.columns:
+            chart_data = view.dropna(subset=["excess_vs_ref", "ticker"]).copy()
+            if not chart_data.empty:
+                st.subheader("Excess return vs SPY (%)")
+                chart_data["excess_pct"] = chart_data["excess_vs_ref"] * 100
+                chart_labels = (
+                    chart_data["ticker"] + " (" + chart_data["run_date"].astype(str) + ")"
+                )
+                chart_df = pd.Series(chart_data["excess_pct"].values, index=chart_labels)
+                st.bar_chart(chart_df, y_label="Excess return vs SPY (%)", height=240)
+
+        cal = oc.calibration(df)
+        if not cal.empty and cal["n_forecasts"].sum() > 0:
+            st.subheader("Forecast calibration (Brier score)")
+            st.caption(
+                "Stated probabilities against outcomes (Brier = mean (p - outcome)^2, 0 = perfect forecast, "
+                "0.25 = equivalent to guessing 50/50 every time)."
+            )
+            _table(cal.set_index("forecast"))
+
+    if md_text:
+        with st.expander("Outcomes markdown report (data/outcomes.md)", expanded=df.empty):
+            st.markdown(md_text)
+
+
 def main() -> None:
     st.set_page_config(page_title="Portfolio facts", page_icon=":bar_chart:", layout="wide")
     st.title("Portfolio facts")
@@ -508,10 +876,30 @@ def main() -> None:
         st.error("No evidence pack found under analysis/runs/. Run `make brief` first.")
         st.stop()
     run = _sidebar(run_dates)
-    tabs = st.tabs(["Portfolio", "ETF facts", "Fundamentals", "Macro", "History"])
+    tabs = st.tabs(
+        [
+            "Portfolio",
+            "Review",
+            "EDCA",
+            "Outcomes",
+            "ETF facts",
+            "Fundamentals",
+            "Macro",
+            "History",
+        ]
+    )
     for tab, render in zip(
         tabs,
-        (_tab_portfolio, _tab_facts, _tab_fundamentals, _tab_macro, _tab_history),
+        (
+            _tab_portfolio,
+            _tab_review,
+            _tab_edca,
+            _tab_outcomes,
+            _tab_facts,
+            _tab_fundamentals,
+            _tab_macro,
+            _tab_history,
+        ),
         strict=True,
     ):
         with tab:

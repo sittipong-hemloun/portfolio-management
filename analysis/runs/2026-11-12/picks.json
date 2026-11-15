@@ -1,0 +1,54 @@
+{
+  "run_date": "2026-11-12",
+  "base_date": "2026-11-11",
+  "source": "REPORT.md",
+  "recorded": "2026-11-12, written with REPORT.md",
+  "picks": [
+    {
+      "ticker": "SKYY",
+      "rank": 1,
+      "base_close": 154.30,
+      "upside": [0.12, 0.20],
+      "horizon_months": [6, 12],
+      "p_beat_ref": 0.50,
+      "p_upside_before_stop": 0.50,
+      "levels": [
+        {"label": "stop", "price": 135.23, "basis": "close"}
+      ],
+      "note": "Entry only on a close above 155.76 (broken pivot); until then watch. Returns here are measured from the 11-11 close, before any trigger. Base rates: top-third prior funds beat SPY in 51% of months; own-history +12% before -12.4% in 71% of days."
+    },
+    {
+      "ticker": "IBB",
+      "rank": 2,
+      "base_close": 218.14,
+      "upside": [0.05, 0.10],
+      "horizon_months": [6, 12],
+      "p_beat_ref": 0.48,
+      "p_upside_before_stop": 0.58,
+      "levels": [
+        {"label": "stop", "price": 196.04, "basis": "close"}
+      ],
+      "note": "Entry zone 206-212; the 11-11 close is 2.9% above it. Also invalidated by the 10Y closing above 5.10% (4.998% in the pack). Own-history +5% before -10.1% in 74% of days."
+    },
+    {
+      "ticker": "PHO",
+      "rank": 3,
+      "base_close": 77.12,
+      "upside": [0.04, 0.08],
+      "horizon_months": [6, 12],
+      "p_beat_ref": 0.42,
+      "p_upside_before_stop": 0.55,
+      "levels": [
+        {"label": "stop", "price": 71.67, "basis": "close"}
+      ],
+      "note": "Entry zone 74.2-75.5. Stop raised from 69.16 (pivot 74.15 - 2 x ATR 1.24). Also invalidated by the 10Y closing above 5.10%. Own-history +4% before -7.1% in 74% of days."
+    }
+  ],
+  "considered": [
+    "SMH", "SOXQ", "SOXX", "XSD", "AIS", "IGPT", "QTUM",
+    "IGV", "FDN", "CIBR", "BUG", "WCLD",
+    "XBI", "ARKG",
+    "JETS", "KRE", "IHI", "IAI", "KBWB", "PEJ", "MOO", "ITB", "XRT", "IHF", "MLPX", "KIE",
+    "URA", "URNM", "PAVE", "IFRA", "DTCR", "ROBO", "OIH"
+  ]
+}

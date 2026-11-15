@@ -65,3 +65,48 @@ def test_leverage_tags_are_parsed_and_only_on_tagged_rows():
     assert rows["TTXU"]["leverage"] == 2.0 and rows["TTXU"]["underlying"] is None
     assert rows["URA"]["leverage"] is None and rows["URA"]["underlying"] is None
     assert u.LETF_WINDOWS and all(v > 0 for v in u.LETF_WINDOWS.values())
+
+
+def test_ranking_universe_drops_leveraged_rows_and_the_excluded_groups():
+    rows = [
+        {"ticker": "AAA", "group": "semis", "leverage": None},
+        {"ticker": "LEV", "group": "semis", "leverage": 2.0},
+        {"ticker": "HDG", "group": "hedge", "leverage": None},
+    ]
+    assert u.ranking_universe(rows, exclude_groups=["hedge"]) == ["AAA"]
+    assert u.ranking_universe(rows, exclude_groups=[]) == ["AAA", "HDG"]
+
+
+def test_ranking_universe_of_the_watchlist_keeps_ordinary_funds_only():
+    ranked = u.ranking_universe()
+    assert "SMH" in ranked
+    # 2x funds repeat their underlying's bet; hedges are not candidates for a pick
+    assert not {"URAA", "TTXU", "SH", "VIXY"} & set(ranked)
+
+
+def test_dotenv_fills_missing_variables_and_never_overrides(tmp_path, monkeypatch):
+    f = tmp_path / ".env"
+    f.write_text(
+        "# a comment\nNEW_KEY=abc123\nexport QUOTED='q v'\nSET_ALREADY=from_file\n\nBAD LINE\nEMPTY=\n"
+    )
+    monkeypatch.delenv("NEW_KEY", raising=False)
+    monkeypatch.delenv("QUOTED", raising=False)
+    monkeypatch.delenv("EMPTY", raising=False)
+    monkeypatch.setenv("SET_ALREADY", "from_shell")
+    loaded = u.load_dotenv(f)
+    import os
+
+    assert os.environ["NEW_KEY"] == "abc123" and os.environ["QUOTED"] == "q v"
+    assert os.environ["SET_ALREADY"] == "from_shell" and "EMPTY" not in os.environ
+    assert loaded == ["NEW_KEY", "QUOTED"]  # names only: values are never returned or printed
+    assert u.load_dotenv(tmp_path / "missing.env") == []
+
+
+def test_dotenv_strips_a_trailing_comment_from_an_unquoted_value(tmp_path, monkeypatch):
+    f = tmp_path / ".env"
+    f.write_text("WITH_NOTE=value123   # where it came from\n")
+    monkeypatch.delenv("WITH_NOTE", raising=False)
+    u.load_dotenv(f)
+    import os
+
+    assert os.environ["WITH_NOTE"] == "value123"

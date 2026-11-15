@@ -1,0 +1,45 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash '/Users/sittiponghemloun/Developer/my_project/portfolio-management/.codex/hooks/block_bare_python.sh'",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash '/Users/sittiponghemloun/Developer/my_project/portfolio-management/.codex/hooks/ruff_after_edit.sh'",
+            "timeout": 30
+          },
+          {
+            "type": "command",
+            "command": "bash '/Users/sittiponghemloun/Developer/my_project/portfolio-management/.codex/hooks/picks_after_edit.sh'",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash '/Users/sittiponghemloun/Developer/my_project/portfolio-management/.codex/hooks/check_on_stop.sh'",
+            "timeout": 180,
+            "statusMessage": "make check (code changed)"
+          }
+        ]
+      }
+    ]
+  }
+}

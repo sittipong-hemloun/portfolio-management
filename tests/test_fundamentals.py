@@ -627,3 +627,269 @@ def test_estimate_fields_retry_a_rate_limited_fetch(monkeypatch):
             return _EstTicker.eps_trend
 
     assert fu._estimate_fields(Limited())["est_eps_1y"] == pytest.approx(21.93)
+
+
+# ------------------------------------------------------------------ full holdings beyond the top ten
+def _stub_fund(monkeypatch, top, full, max_holdings):
+    monkeypatch.setattr(fu.fund_profile, "profile", lambda ticker, **kw: {"top_holdings": top})
+    monkeypatch.setattr(fu.fund_holdings, "full_holdings", lambda ticker: full)
+    monkeypatch.setitem(fu.RUN_CONFIG, "lookthru_max_holdings", max_holdings)
+
+    class MockTicker:
+        def __init__(self, sym):
+            self.sym = sym
+
+        @property
+        def info(self):
+            return {"marketCap": 100, "forwardPE": 20.0, "totalRevenue": 50, "revenueGrowth": 0.1}
+
+    monkeypatch.setattr(fu.yf, "Ticker", MockTicker)
+
+
+_TOP = [
+    {"symbol": "AAA", "name": "A", "weight": 0.20},
+    {"symbol": "BBB", "name": "B", "weight": 0.15},
+]
+_FULL = [
+    {"symbol": "AAA", "name": "A INC", "weight": 0.21},
+    {"symbol": "BBB", "name": "B INC", "weight": 0.14},
+    {"symbol": "CCC", "name": "C INC", "weight": 0.10},
+    {"symbol": "DDD", "name": "D INC", "weight": 0.08},
+    {"symbol": "EEE", "name": "E INC", "weight": 0.05},
+]
+
+
+def test_constituents_reach_past_the_top_list_when_the_full_list_is_known(monkeypatch):
+    _stub_fund(monkeypatch, _TOP, _FULL, max_holdings=4)
+    df = fu.constituents("MOCK", max_workers=1)
+    assert list(df["symbol"]) == ["AAA", "BBB", "CCC", "DDD"]
+    assert list(df["weight"]) == [0.20, 0.15, 0.10, 0.08]  # the top list keeps its own weights
+    row = fu.fund_fundamentals("MOCK", cons=df)
+    assert row["weight_covered"] == pytest.approx(0.53) and row["n_holdings"] == 4
+
+
+def test_constituents_are_the_top_list_alone_without_a_full_list(monkeypatch):
+    _stub_fund(monkeypatch, _TOP, None, max_holdings=25)
+    assert list(fu.constituents("MOCK", max_workers=1)["symbol"]) == ["AAA", "BBB"]
+
+
+def test_max_holdings_at_or_below_the_top_list_asks_for_nothing(monkeypatch):
+    _stub_fund(monkeypatch, _TOP, _FULL, max_holdings=2)
+    monkeypatch.setattr(
+        fu.fund_holdings, "full_holdings", lambda ticker: pytest.fail("should not be asked")
+    )
+    assert list(fu.constituents("MOCK", max_workers=1)["symbol"]) == ["AAA", "BBB"]
+
+
+def test_constituents_fall_back_to_the_full_list_when_the_top_list_is_missing(monkeypatch):
+    """yfinance sometimes returns no top holdings (a throttled call): a cached full list still serves."""
+    _stub_fund(monkeypatch, [], _FULL, max_holdings=3)
+    df = fu.constituents("MOCK", max_workers=1)
+    assert list(df["symbol"]) == ["AAA", "BBB", "CCC"] and list(df["weight"]) == [0.21, 0.14, 0.10]
+
+
+def test_constituents_use_the_sec_filing_when_no_current_full_list_exists(monkeypatch):
+    _stub_fund(monkeypatch, _TOP, None, max_holdings=4)
+    asked = {}
+
+    def filed(ticker, limit):
+        asked.update(ticker=ticker, limit=limit)
+        return [
+            {"symbol": "AAA", "name": "A", "weight": 0.21},
+            {"symbol": "ZZZ", "name": "Z", "weight": 0.18},  # heavier than BBB: not a new name
+            {"symbol": "BBB", "name": "B", "weight": 0.14},
+            {"symbol": "CCC", "name": "C", "weight": 0.10},
+            {"symbol": "DDD", "name": "D", "weight": 0.08},
+            {"symbol": "EEE", "name": "E", "weight": 0.05},
+        ]
+
+    monkeypatch.setattr(fu.edgar, "filed_holdings", filed)
+    df = fu.constituents("MOCK", max_workers=1)
+    assert list(df["symbol"]) == ["AAA", "BBB", "CCC", "DDD"]
+    assert asked == {"ticker": "MOCK", "limit": 4 + fu.FILED_EXTRA_ROWS}
+
+
+def test_a_filing_that_does_not_show_the_top_list_is_not_used(monkeypatch):
+    """Another fund's filing, a fund that changed its index, or holdings the filing spells
+    in a way that cannot be matched: adding its names would describe a different fund."""
+    _stub_fund(monkeypatch, _TOP, None, max_holdings=4)
+    filed = [
+        {"symbol": "AAA", "name": "A", "weight": 0.12},  # one of the two top names only
+        {"symbol": "CCC", "name": "C", "weight": 0.10},
+        {"symbol": "DDD", "name": "D", "weight": 0.08},
+    ]
+    monkeypatch.setattr(fu.edgar, "filed_holdings", lambda ticker, limit: filed[1:])
+    assert list(fu.constituents("MOCK", max_workers=1)["symbol"]) == ["AAA", "BBB"]
+    monkeypatch.setattr(fu.edgar, "filed_holdings", lambda ticker, limit: filed)  # half: enough
+    assert list(fu.constituents("MOCK", max_workers=1)["symbol"]) == ["AAA", "BBB", "CCC", "DDD"]
+
+
+def test_a_current_full_list_is_preferred_to_the_filing(monkeypatch):
+    _stub_fund(monkeypatch, _TOP, _FULL, max_holdings=4)
+    monkeypatch.setattr(fu.edgar, "filed_holdings", lambda *a, **k: pytest.fail("not needed"))
+    assert list(fu.constituents("MOCK", max_workers=1)["symbol"]) == ["AAA", "BBB", "CCC", "DDD"]
+
+
+def test_the_filing_alone_serves_a_fund_with_no_top_list(monkeypatch):
+    _stub_fund(monkeypatch, [], None, max_holdings=2)
+    monkeypatch.setattr(fu.edgar, "filed_holdings", lambda ticker, limit: _FULL)
+    df = fu.constituents("MOCK", max_workers=1)
+    assert list(df["symbol"]) == ["AAA", "BBB"] and list(df["weight"]) == [0.21, 0.14]
+
+
+def test_no_top_list_and_no_full_list_is_still_an_empty_frame(monkeypatch):
+    _stub_fund(monkeypatch, [], None, max_holdings=25)
+    assert fu.constituents("MOCK", max_workers=1).empty
+
+
+def test_a_fund_whose_holdings_did_not_arrive_is_asked_once_more(monkeypatch):
+    """A throttled first pass returns nothing for a fund; one serial retry usually gets it."""
+    calls = {"AAA": 0, "BBB": 0}
+
+    def profile(ticker, **kw):
+        calls[ticker] += 1
+        if ticker == "BBB" and calls["BBB"] == 1:
+            return {"top_holdings": []}  # the throttled answer
+        return {"top_holdings": [{"symbol": f"{ticker}1", "weight": 1.0, "name": "x"}]}
+
+    monkeypatch.setattr(fu.fund_profile, "profile", profile)
+    monkeypatch.setitem(fu.RUN_CONFIG, "lookthru_max_holdings", 0)
+
+    class MockTicker:
+        def __init__(self, sym):
+            self.sym = sym
+
+        @property
+        def info(self):
+            return {"marketCap": 100, "forwardPE": 20.0, "totalRevenue": 50}
+
+    monkeypatch.setattr(fu.yf, "Ticker", MockTicker)
+    table, cons = fu.fundamentals_table(["AAA", "BBB"], with_constituents=True, max_workers=2)
+    assert calls == {"AAA": 1, "BBB": 2}
+    assert set(cons["etf"]) == {"AAA", "BBB"} and table.loc["BBB", "n_holdings"] == 1
+
+
+def test_a_fund_that_has_no_holdings_at_all_is_retried_once_and_stays_empty(monkeypatch):
+    calls = []
+
+    def profile(ticker, **kw):
+        calls.append(ticker)
+        return {"top_holdings": []}
+
+    monkeypatch.setattr(fu.fund_profile, "profile", profile)
+    monkeypatch.setitem(fu.RUN_CONFIG, "lookthru_max_holdings", 0)
+    table = fu.fundamentals_table(["UUP"], max_workers=1)
+    assert calls == ["UUP", "UUP"] and table.loc["UUP", "error"] == "no_holdings"
+
+
+# ------------------------------------------------------------------ a Yahoo session that was cut off
+class _Flaky:
+    """`.info` answers nothing the first time a symbol in `fails` is asked: what yfinance
+    returns after an HTTP 401, with no error raised."""
+
+    fails: set[str] = set()
+    asked: dict[str, int] = {}
+
+    def __init__(self, sym):
+        self.sym = sym
+
+    @property
+    def info(self):
+        n = _Flaky.asked[self.sym] = _Flaky.asked.get(self.sym, 0) + 1
+        if self.sym in _Flaky.fails and n == 1:
+            return {}
+        return {"marketCap": 100, "forwardPE": 20.0, "totalRevenue": 50, "revenueGrowth": 0.1}
+
+
+def _flaky_funds(monkeypatch, tops, fails):
+    _Flaky.fails, _Flaky.asked = set(fails), {}
+    monkeypatch.setattr(
+        fu.fund_profile,
+        "profile",
+        lambda t, **kw: {
+            "top_holdings": [{"symbol": s, "name": s, "weight": 1 / len(tops[t])} for s in tops[t]]
+        },
+    )
+    monkeypatch.setitem(fu.RUN_CONFIG, "lookthru_max_holdings", 0)
+    monkeypatch.setattr(fu.yf, "Ticker", _Flaky)
+    waits: list[float] = []
+    monkeypatch.setattr(fu.yfretry, "_sleep", waits.append)
+    return waits
+
+
+def test_holdings_that_came_back_without_data_are_asked_again(monkeypatch):
+    waits = _flaky_funds(monkeypatch, {"F1": ["AAA", "BBB"], "F2": ["BBB", "CCC"]}, fails={"BBB"})
+    table, cons = fu.fundamentals_table(["F1", "F2"], with_constituents=True, max_workers=2)
+    assert len(cons) == 4 and cons["fwd_pe"].notna().all()
+    assert _Flaky.asked["BBB"] == 2 and _Flaky.asked["AAA"] == 1 and _Flaky.asked["CCC"] == 1
+    assert waits == [fu.BLANK_RETRY_PAUSE]  # half the rows blank: a cut-off session, wait first
+    assert table.loc["F1", "weight_covered"] == pytest.approx(1.0)
+
+
+def test_a_few_blank_holdings_are_retried_without_waiting(monkeypatch):
+    names = [f"S{i}" for i in range(25)]
+    waits = _flaky_funds(monkeypatch, {"F1": names}, fails={"S3"})
+    _, cons = fu.fundamentals_table(["F1"], with_constituents=True)
+    assert _Flaky.asked["S3"] == 2 and cons["fwd_pe"].notna().all()
+    assert waits == []  # one of 25 is ordinary: no pause
+
+
+def test_a_holding_fetched_today_is_read_from_disk_and_a_failure_is_never_stored(monkeypatch):
+    _flaky_funds(monkeypatch, {}, fails=set())
+    clock = [1_000_000.0]
+    monkeypatch.setattr(fu, "_now", lambda: clock[0])
+    monkeypatch.setattr(fu, "_estimate_fields", lambda tk: {"est_eps_1y": 2.0})
+    first = fu._fetch_holding_info("AAA")
+    again = fu._fetch_holding_info("AAA")
+    assert _Flaky.asked["AAA"] == 1 and first[0] == again[0] == "AAA"
+    assert again[1]["forwardPE"] == 20.0 and again[1]["est_eps_1y"] == 2.0
+    clock[0] += (fu.INFO_TTL_HOURS + 1) * 3600
+    fu._fetch_holding_info("AAA")
+    assert _Flaky.asked["AAA"] == 2  # past its age: asked again
+
+    _Flaky.fails = {"ZZZ"}
+    assert fu._fetch_holding_info("ZZZ")[1] is None
+    assert fu._fetch_holding_info("ZZZ")[1] is not None  # the empty answer was not kept
+
+
+def test_a_holding_without_estimates_is_not_kept_on_disk(monkeypatch):
+    """No estimates can mean no coverage or a throttled call: asking again next run is cheap."""
+    _flaky_funds(monkeypatch, {}, fails=set())
+    monkeypatch.setattr(fu, "_estimate_fields", lambda tk: {"est_eps_1y": None})
+    fu._fetch_holding_info("AAA")
+    fu._fetch_holding_info("AAA")
+    assert _Flaky.asked["AAA"] == 2
+
+
+def test_a_filing_stands_in_for_a_missing_top_list_only_after_the_retry(monkeypatch):
+    _stub_fund(monkeypatch, [], None, max_holdings=3)
+    monkeypatch.setattr(fu.edgar, "filed_holdings", lambda ticker, limit: _FULL)
+    calls = {"n": 0}
+
+    def profile(ticker, **kw):
+        calls["n"] += 1
+        return {"top_holdings": [] if calls["n"] == 1 else _TOP}
+
+    monkeypatch.setattr(fu.fund_profile, "profile", profile)
+    _, cons = fu.fundamentals_table(["MOCK"], with_constituents=True)
+    assert calls["n"] == 2  # the throttled first answer was not papered over with the filing
+    assert list(cons["symbol"]) == ["AAA", "BBB", "CCC"]
+    assert list(cons["weight"]) == [0.20, 0.15, 0.10]  # the current list, extended
+
+    monkeypatch.setattr(fu.fund_profile, "profile", lambda ticker, **kw: {"top_holdings": []})
+    _, cons = fu.fundamentals_table(["MOCK"], with_constituents=True)
+    assert list(cons["weight"]) == [0.21, 0.14, 0.10]  # still no list: the filing, as a last resort
+    assert fu.constituents("MOCK", max_workers=1, allow_filed_alone=False).empty
+
+
+def test_blank_share_counts_holdings_without_any_data():
+    cons = pd.DataFrame(
+        {
+            "etf": ["A", "A"],
+            "symbol": ["X", "Y"],
+            "weight": [0.5, 0.5],
+            "fwd_pe": [20.0, np.nan],
+            "rev_growth": [np.nan, np.nan],
+        }
+    )
+    assert fu.blank_share(cons) == 0.5 and fu.blank_share(pd.DataFrame()) == 0.0

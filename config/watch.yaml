@@ -4,6 +4,8 @@
 #
 # when: close_above | close_below            (needs level: a price)
 #       close_above_sma200 | close_below_sma200
+#       close_below_chandelier               (no level: highest high of 22 bars - 3 x ATR(22),
+#                                             recomputed every day, so it follows the price up)
 #       breadth_above | breadth_below        (needs level: 0-1, est_eps_up90_1y_share
 #                                             from the latest evidence pack)
 

@@ -1,0 +1,15 @@
+date,pack_date,out,in,weight,why,wait_level,exit_level,how,out_row,old_note
+2026-11-13,2026-11-14,IBB,XBI,35.0,same_theme_as_XBI,155.78,139.3,wait = close above nearest pivot 155.78; stop = pivot 149.15 - 2 x ATR14 4.93,"- ticker: IBB
+  weight: 35
+  wait_for: {when: close_below, level: 212.00}   # entry zone top (REPORT 11-08: 206-212)
+  exit_if:  {when: close_below, level: 196.04}   # stop
+",path 2 — 30/35/35 model from REPORT 2026-11-01/11-08
+2026-11-13,2026-11-14,SKYY,IGV,35.0,same_theme_as_IGV,103.75,94.71,wait = close above nearest pivot 103.75; stop = pivot 100.59 - 2 x ATR14 2.94,"- ticker: SKYY
+  weight: 35
+  wait_for: {when: close_above, level: 155.76}   # same vocabulary as watch.yaml
+  exit_if:  {when: close_below, level: 135.23}
+",path 2 — 30/35/35 model from REPORT 2026-11-01/11-08
+2026-11-13,2026-11-14,SMH,FDN,30.0,gate_fail_trend,273.2,245.82,wait = close above nearest pivot 273.20; stop = pivot 258.71 - 2 x ATR14 6.44,"- ticker: SMH
+  weight: 30
+  wait_for: {when: close_above_sma200}
+",path 2 — 30/35/35 model from REPORT 2026-11-01/11-08

@@ -1,0 +1,16 @@
+{
+  "generated_utc": "2026-11-14T01:05:06+00:00",
+  "as_of": null,
+  "point_in_time": false,
+  "python": "3.13.0",
+  "yfinance": "1.7.0",
+  "pandas": "3.0.5",
+  "git_sha": "b1e60ca",
+  "git_dirty": true,
+  "argv": "src/snapshots.py",
+  "snapshot_date": "2026-11-13",
+  "n_tickers": 74,
+  "n_funds": 74,
+  "n_estimates": 62,
+  "n_assets": 74
+}

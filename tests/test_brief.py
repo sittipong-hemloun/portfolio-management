@@ -173,3 +173,170 @@ def test_search_ignore_covers_every_generated_file():
     lines = {ln.strip() for ln in ignore.splitlines()}
     missing = [f for f in brief.GENERATED_FILES if f"analysis/runs/**/{f}" not in lines]
     assert not missing, f"add to .ignore: {missing}"
+
+
+def _facts_with_signals(n: int) -> pd.DataFrame:
+    import prior
+
+    signs = prior.configured_signals(brief.RUN_CONFIG)
+    rows = [{"ticker": f"F{i:02d}", "close": 10.0, **{s: i / 100 for s in signs}} for i in range(n)]
+    return pd.DataFrame(rows).set_index("ticker")
+
+
+def _build(tmp_path, monkeypatch, facts):
+    macro_snap = pd.DataFrame([{"proxy": "^TNX", "last": 4.2}]).set_index("proxy")
+    monkeypatch.setattr(brief.collect, "collect_watchlist", lambda *a, **k: facts)
+    monkeypatch.setattr(brief.macro, "snapshot", lambda **k: macro_snap)
+    monkeypatch.setattr(brief, "ranking_universe", lambda: list(facts.index))
+    return brief.build(list(facts.index), outdir=tmp_path / "custom", with_fundamentals=False)
+
+
+def test_build_writes_the_evidence_prior_for_a_full_cross_section(tmp_path, monkeypatch):
+    out = _build(tmp_path, monkeypatch, _facts_with_signals(30))
+    table = pd.read_csv(out / "prior.csv", index_col="ticker")
+    assert (
+        table.loc["F29", "prior_tercile"] == "top" and table.loc["F00", "prior_tercile"] == "bottom"
+    )
+    assert "prior_pctile" in (out / "prior.md").read_text()
+    assert {"prior.csv", "prior.md"} <= set(brief.GENERATED_FILES)
+
+
+def test_build_writes_no_prior_when_too_few_funds_can_be_ranked(tmp_path, monkeypatch):
+    out = _build(tmp_path, monkeypatch, _facts_with_signals(3))
+    assert not (out / "prior.csv").exists() and not (out / "prior.md").exists()
+
+
+def test_bad_prior_config_fails_before_the_old_pack_is_cleared(tmp_path, monkeypatch):
+    out = _completed_run(tmp_path / "custom")
+    (out / "facts.md").write_text("previous")
+    facts = pd.DataFrame([{"ticker": "AAA", "close": 10.0}]).set_index("ticker")
+    macro_snap = pd.DataFrame([{"proxy": "^TNX", "last": 4.2}]).set_index("proxy")
+    monkeypatch.setattr(brief.collect, "collect_watchlist", lambda *a, **k: facts)
+    monkeypatch.setattr(brief.macro, "snapshot", lambda **k: macro_snap)
+    monkeypatch.setattr(brief, "RUN_CONFIG", {**brief.RUN_CONFIG, "prior_signals": {"ret_6m": 2}})
+
+    with pytest.raises(ValueError, match="prior_signals"):
+        brief.build(["AAA"], outdir=out, force=True, with_fundamentals=False)
+
+    assert (out / "run_meta.json").exists() and (out / "facts.md").read_text() == "previous"
+
+
+def test_run_config_always_carries_prior_signals():
+    import etf_universe
+    import prior
+
+    assert prior.configured_signals(etf_universe.load_run_config())
+
+
+def test_build_writes_dated_catalysts_when_the_calendar_answers(tmp_path, monkeypatch):
+    facts = pd.DataFrame([{"ticker": "AAA", "close": 10.0}]).set_index("ticker")
+    table = pd.DataFrame(
+        {"earn_weight_7d": [0.2], "next_earnings": ["NVDA 11-17 amc (20.0%)"]},
+        index=pd.Index(["AAA"], name="etf"),
+    )
+    seen = []
+
+    def fake(cons):
+        seen.append(cons)
+        return table
+
+    monkeypatch.setattr(brief.catalysts, "pack_catalysts", fake)
+    out = _build(tmp_path, monkeypatch, facts)  # no fundamentals pass in this helper
+    assert not (out / "catalysts.csv").exists() and seen == []  # nothing to join without holdings
+    assert "catalysts.csv" in brief.GENERATED_FILES
+
+
+def test_catalysts_follow_the_constituents_and_a_missing_answer_writes_no_file(
+    tmp_path, monkeypatch
+):
+    import fundamentals as fu
+
+    facts = pd.DataFrame([{"ticker": "AAA", "close": 10.0}]).set_index("ticker")
+    macro_snap = pd.DataFrame([{"proxy": "^TNX", "last": 4.2}]).set_index("proxy")
+    fund = pd.DataFrame([{"etf": "AAA", "weight_covered": 0.5}]).set_index("etf")
+    cons = pd.DataFrame([{"etf": "AAA", "symbol": "NVDA", "weight": 0.2}])
+    monkeypatch.setattr(brief.collect, "collect_watchlist", lambda *a, **k: facts)
+    monkeypatch.setattr(brief.macro, "snapshot", lambda **k: macro_snap)
+    monkeypatch.setattr(brief, "ranking_universe", lambda: ["AAA"])
+    monkeypatch.setattr(
+        fu, "fundamentals_table", lambda ticks, with_constituents=True: (fund, cons)
+    )
+    table = pd.DataFrame({"earn_weight_7d": [0.2]}, index=pd.Index(["AAA"], name="etf"))
+    monkeypatch.setattr(brief.catalysts, "pack_catalysts", lambda c: table if c is cons else None)
+
+    out = brief.build(["AAA"], outdir=tmp_path / "with")
+    assert pd.read_csv(out / "catalysts.csv", index_col="etf").loc["AAA", "earn_weight_7d"] == 0.2
+
+    monkeypatch.setattr(brief.catalysts, "pack_catalysts", lambda c: None)  # no key, or it failed
+    out = brief.build(["AAA"], outdir=tmp_path / "without")
+    assert not (out / "catalysts.csv").exists() and (out / "run_meta.json").exists()
+
+
+def test_build_writes_flows_and_analyst_trends_when_their_sources_answer(tmp_path, monkeypatch):
+    import fundamentals as fu
+
+    facts = pd.DataFrame([{"ticker": "AAA", "close": 10.0}]).set_index("ticker")
+    macro_snap = pd.DataFrame([{"proxy": "^TNX", "last": 4.2}]).set_index("proxy")
+    fund = pd.DataFrame([{"etf": "AAA", "weight_covered": 0.5}]).set_index("etf")
+    cons = pd.DataFrame([{"etf": "AAA", "symbol": "NVDA", "weight": 0.2}])
+    monkeypatch.setattr(brief.collect, "collect_watchlist", lambda *a, **k: facts)
+    monkeypatch.setattr(brief.macro, "snapshot", lambda **k: macro_snap)
+    monkeypatch.setattr(brief, "ranking_universe", lambda: ["AAA"])
+    monkeypatch.setattr(
+        fu, "fundamentals_table", lambda ticks, with_constituents=True: (fund, cons)
+    )
+    flows = pd.DataFrame({"net_flow_3m_pct": [0.04]}, index=pd.Index(["AAA"], name="etf"))
+    trends = pd.DataFrame({"rec_chg_3m_wt": [0.1]}, index=pd.Index(["AAA"], name="etf"))
+    monkeypatch.setattr(
+        brief.edgar, "pack_flows", lambda ticks: flows if ticks == ["AAA"] else None
+    )
+    monkeypatch.setattr(
+        brief.analyst_trends, "pack_trends", lambda c: trends if c is cons else None
+    )
+
+    out = brief.build(["AAA"], outdir=tmp_path / "with")
+    assert pd.read_csv(out / "flows.csv", index_col="etf").loc["AAA", "net_flow_3m_pct"] == 0.04
+    assert (
+        pd.read_csv(out / "analyst_trends.csv", index_col="etf").loc["AAA", "rec_chg_3m_wt"] == 0.1
+    )
+    assert {"flows.csv", "analyst_trends.csv"} <= set(brief.GENERATED_FILES)
+
+    monkeypatch.setattr(brief.edgar, "pack_flows", lambda ticks: None)
+    monkeypatch.setattr(brief.analyst_trends, "pack_trends", lambda c: None)
+    out = brief.build(["AAA"], outdir=tmp_path / "without")
+    assert not (out / "flows.csv").exists() and not (out / "analyst_trends.csv").exists()
+
+
+def test_filings_are_read_before_the_fundamentals_pass(tmp_path, monkeypatch):
+    """The look-through takes names past the top ten from the filing cache pack_flows fills."""
+    import fundamentals as fu
+
+    order = []
+    facts = pd.DataFrame([{"ticker": "AAA", "close": 10.0}]).set_index("ticker")
+    macro_snap = pd.DataFrame([{"proxy": "^TNX", "last": 4.2}]).set_index("proxy")
+    fund = pd.DataFrame([{"etf": "AAA", "weight_covered": 0.5}]).set_index("etf")
+    cons = pd.DataFrame([{"etf": "AAA", "symbol": "NVDA", "weight": 0.2}])
+    monkeypatch.setattr(brief.collect, "collect_watchlist", lambda *a, **k: facts)
+    monkeypatch.setattr(brief.macro, "snapshot", lambda **k: macro_snap)
+    monkeypatch.setattr(brief, "ranking_universe", lambda: ["AAA"])
+    monkeypatch.setattr(brief.edgar, "pack_flows", lambda ticks: order.append("filings"))
+    monkeypatch.setattr(
+        fu,
+        "fundamentals_table",
+        lambda ticks, with_constituents=True: (order.append("fundamentals"), (fund, cons))[1],
+    )
+    out = brief.build(["AAA"], outdir=tmp_path / "p")
+    assert order == ["filings", "fundamentals"]
+    # the stub holding carries no figures at all: the pack says so
+    assert json.loads((out / "run_meta.json").read_text())["holdings_without_data_share"] == 1.0
+
+
+def test_a_point_in_time_pack_carries_no_flows_or_trends(tmp_path, monkeypatch):
+    facts = pd.DataFrame([{"ticker": "AAA", "close": 10.0}]).set_index("ticker")
+    macro_snap = pd.DataFrame([{"proxy": "^TNX", "last": 4.2}]).set_index("proxy")
+    monkeypatch.setattr(brief.collect, "collect_watchlist", lambda *a, **k: facts)
+    monkeypatch.setattr(brief.macro, "snapshot", lambda **k: macro_snap)
+    monkeypatch.setattr(brief, "ranking_universe", lambda: ["AAA"])
+    monkeypatch.setattr(brief.edgar, "pack_flows", lambda ticks: pytest.fail("not for a past date"))
+    out = brief.build(["AAA"], outdir=tmp_path / "p", as_of="2026-06-30", with_fundamentals=False)
+    assert not (out / "flows.csv").exists()

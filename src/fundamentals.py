@@ -25,9 +25,11 @@ reported explicitly so you can see how much of the fund the numbers describe.
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 import threading as _threading
+import time
 from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
 from concurrent.futures import as_completed as _as_completed
 from functools import partial
@@ -43,8 +45,11 @@ sys.path.insert(0, str(_ROOT / "src"))
 sys.path.insert(0, str(_ROOT / "config"))
 
 import analytics as ta  # noqa: E402
+import edgar  # noqa: E402
+import fund_holdings  # noqa: E402
 import fund_profile  # noqa: E402
 import yfretry  # noqa: E402
+from etf_universe import RUN_CONFIG  # noqa: E402
 
 
 def find_snapshot_date(as_of: str, runs_dir: Path | str | None = None) -> str | None:
@@ -143,6 +148,45 @@ def _est_frame(tk, attr: str) -> pd.DataFrame | None:
     except Exception:  # noqa: BLE001 - no estimates for this holding
         return None
     return f if isinstance(f, pd.DataFrame) and not f.empty else None
+
+
+# One holding's Yahoo answer, kept on disk so a rebuild or a retry asks only for what is
+# missing: a pack reads about a thousand companies and Yahoo cuts a busy session off.
+INFO_CACHE_DIR = _ROOT / "data" / ".cache" / "holding_info"
+INFO_TTL_HOURS = float(RUN_CONFIG.get("holding_info_ttl_hours", 20))
+# Above this share of holdings without any data the session was cut off, not the holdings
+# unknown: wait before asking again.
+BLANK_RETRY_TRIGGER = 0.05
+BLANK_RETRY_PAUSE = float(RUN_CONFIG.get("yahoo_retry", {}).get("blank_pause_seconds", 60))
+_now = time.time  # tests replace this
+
+
+def _info_path(symbol: str, is_cdi: bool) -> Path:
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", symbol) + ("__cdi" if is_cdi else "")
+    return INFO_CACHE_DIR / f"{name}.json"
+
+
+def _read_info(path: Path) -> tuple[str, dict] | None:
+    try:
+        doc = json.loads(path.read_text())
+        if _now() - float(doc["saved"]) > INFO_TTL_HOURS * 3600:
+            return None
+        return str(doc["resolved"]), dict(doc["info"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _write_info(path: Path, resolved: str, info: dict) -> None:
+    """Keep a complete answer only. Without one estimate the holding has no coverage or
+    the estimate calls were throttled: asking again next run costs little either way."""
+    if all(info.get(col) is None for col in EST_FIELDS):
+        return
+    plain = {k: v for k, v in info.items() if v is None or isinstance(v, str | int | float | bool)}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"saved": _now(), "resolved": resolved, "info": plain}))
+    except (OSError, TypeError, ValueError):
+        pass  # a cache that cannot be written costs a request next time, nothing else
 
 
 def _est_cell(f: pd.DataFrame | None, period: str, col: str) -> float | None:
@@ -245,7 +289,11 @@ def _fetch_holding_info(
     resolved_sym = symbol
     info = None
     last_err = None
-    for cand in _candidate_symbols(symbol, name):
+    path = _info_path(symbol, is_cdi)
+    kept = _read_info(path)
+    if kept is not None:
+        resolved_sym, info = kept
+    for cand in _candidate_symbols(symbol, name) if kept is None else ():
         try:
             tk = yf.Ticker(cand)
             ci = yfretry.call(partial(getattr, tk, "info"))
@@ -261,6 +309,7 @@ def _fetch_holding_info(
             ):
                 info = {**ci, **_estimate_fields(tk)}
                 resolved_sym = cand
+                _write_info(path, cand, info)
                 break
         except Exception as e:  # noqa: BLE001 - try next candidate
             last_err = str(e)[:80]
@@ -311,6 +360,19 @@ def _fetch_holding(
     return row
 
 
+# Filed positions read past `lookthru_max_holdings`: some repeat the top list, some map to no ticker.
+FILED_EXTRA_ROWS = 10
+# A filing extends a top list only when it shows at least this share of that list's names.
+FILED_MIN_OVERLAP = 0.5
+
+
+def _same_fund(top: list[dict], filed: list[dict]) -> bool:
+    """Whether a filing's holdings describe the fund the top list describes."""
+    known = {fund_holdings.root(h["symbol"]) for h in filed}
+    shared = sum(fund_holdings.root(h["symbol"]) in known for h in top)
+    return shared >= FILED_MIN_OVERLAP * len(top)
+
+
 def constituents(
     ticker: str,
     *,
@@ -319,8 +381,13 @@ def constituents(
     cache: dict[tuple[str, bool], tuple[str, dict | None, str | None]] | None = None,
     lock: _threading.Lock | None = None,
     runs_dir: Path | str | None = None,
+    allow_filed_alone: bool = True,
 ) -> pd.DataFrame:
     """Top holdings of `ticker` with each one's fundamentals. One row per holding.
+
+    `allow_filed_alone=False` returns nothing when the current top list is missing and
+    only an SEC filing could stand in for it: a throttled call is retried before a
+    months-old list replaces the current one.
 
     When `as_of` (YYYY-MM-DD) is provided, loads the point-in-time holding fundamentals
     from the historical snapshot repository (run_date <= as_of). Live data is never
@@ -337,6 +404,23 @@ def constituents(
 
     prof = fund_profile.profile(ticker, with_prices=False)
     holdings = prof.get("top_holdings", [])
+    # yfinance stops at the ten largest, and a throttled call returns none at all;
+    # with the full list known, read further down (or use it in place of a missing top list)
+    max_holdings = int(RUN_CONFIG.get("lookthru_max_holdings", 0))
+    if max_holdings > len(holdings):
+        full = fund_holdings.full_holdings(ticker)
+        ceiling = None
+        if not full:
+            # no current list: the fund's latest SEC filing, one to five months old. A filed
+            # row heavier than the top list's lightest is not a name past the top list.
+            full = edgar.filed_holdings(ticker, limit=max_holdings + FILED_EXTRA_ROWS)
+            ceiling = min((h["weight"] for h in holdings), default=None)
+            if full and holdings and not _same_fund(holdings, full):
+                full = None  # the filing does not show this top list: it adds nothing safely
+            if not holdings and not allow_filed_alone:
+                full = None
+        if full:
+            holdings = fund_holdings.extend(holdings, full, max_holdings, max_weight=ceiling)
     if not holdings:
         return pd.DataFrame()
 
@@ -606,6 +690,57 @@ def fund_fundamentals(ticker: str, cons: pd.DataFrame | None = None) -> dict:
     return out
 
 
+_DATA_COLS = [*_FIELDS.values(), *EST_FIELDS]
+
+
+def _blank(cons: pd.DataFrame) -> pd.Series:
+    """Rows that carry no fundamentals and no estimates at all."""
+    return cons.reindex(columns=_DATA_COLS).isna().all(axis=1)
+
+
+def blank_share(cons: pd.DataFrame | None) -> float:
+    """Share of constituent rows without any data. Above a few percent, Yahoo cut the run off."""
+    if cons is None or cons.empty:
+        return 0.0
+    return float(_blank(cons).mean())
+
+
+def _retry_blank_holdings(
+    cons_list: list[pd.DataFrame],
+    cache: dict[tuple[str, bool], tuple[str, dict | None, str | None]],
+    lock: _threading.Lock,
+) -> None:
+    """Ask again, one at a time, for the holdings that came back with no data at all.
+
+    A cut-off Yahoo session (HTTP 401) makes yfinance return an empty answer without an
+    error, so the row looks like a company with no figures. Answers kept on disk are
+    not asked for again; when many rows are blank the session is given time to recover.
+    """
+    blanks = [(i, _blank(df)) for i, df in enumerate(cons_list) if not df.empty]
+    n_blank = sum(int(b.sum()) for _, b in blanks)
+    if not n_blank:
+        return
+    if n_blank > BLANK_RETRY_TRIGGER * sum(len(b) for _, b in blanks):
+        yfretry._sleep(BLANK_RETRY_PAUSE)
+    with lock:
+        for key in [k for k, v in cache.items() if v[1] is None]:
+            del cache[key]
+    for i, blank in blanks:
+        if not blank.any():
+            continue
+        rows = cons_list[i].to_dict("records")
+        for j in np.flatnonzero(blank.to_numpy()):
+            old = rows[j]
+            name = old.get("holding")
+            holding = {
+                "symbol": old["symbol"],
+                "weight": old["weight"],
+                "name": name if isinstance(name, str) else None,
+            }
+            rows[j] = _fetch_holding(holding, old["etf"], cache, lock)
+        cons_list[i] = pd.DataFrame(rows)
+
+
 def fundamentals_table(
     tickers: list[str],
     with_constituents: bool = False,
@@ -639,10 +774,13 @@ def fundamentals_table(
     lock = _threading.Lock()
 
     if len(tickers) <= 1 or max_workers <= 1:
-        cons_list = [constituents(t, max_workers=8, cache=shared_cache, lock=lock) for t in tickers]
+        cons_list = [
+            constituents(t, max_workers=4, cache=shared_cache, lock=lock, allow_filed_alone=False)
+            for t in tickers
+        ]
     else:
         cons_list = [pd.DataFrame()] * len(tickers)
-        inner_workers = 4
+        inner_workers = 2  # 12 requests at once at most: more and Yahoo cuts the session off
         with _ThreadPoolExecutor(max_workers=min(max_workers, len(tickers))) as executor:
             future_to_idx = {
                 executor.submit(
@@ -651,12 +789,19 @@ def fundamentals_table(
                     max_workers=inner_workers,
                     cache=shared_cache,
                     lock=lock,
+                    allow_filed_alone=False,
                 ): i
                 for i, t in enumerate(tickers)
             }
             for future in _as_completed(future_to_idx):
                 idx = future_to_idx[future]
                 cons_list[idx] = future.result()
+
+    # a throttled yfinance call returns no holdings: ask those funds once more, one at a time
+    for i, t in enumerate(tickers):
+        if cons_list[i].empty:
+            cons_list[i] = constituents(t, max_workers=1, cache=shared_cache, lock=lock)
+    _retry_blank_holdings(cons_list, shared_cache, lock)
 
     valid_cons = [c for c in cons_list if not c.empty]
     cons = pd.concat(valid_cons, ignore_index=True) if valid_cons else pd.DataFrame()

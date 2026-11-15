@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import sys
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -48,16 +49,37 @@ _CACHE_DIR = _ROOT / "data" / ".cache"
 
 
 # --------------------------------------------------------------------- download + cache
+def _now() -> datetime:
+    """The clock, New York time. Tests monkeypatch it."""
+    return datetime.now(ta.NY_TZ)
+
+
 def _cache_path(tickers: list[str], period: str) -> Path:
     key = hashlib.md5(("|".join(sorted(tickers)) + f"@{period}").encode()).hexdigest()[:16]
     return _CACHE_DIR / f"ohlcv_{period}_{key}.parquet"
 
 
-def _fresh(path: Path, ttl_hours: float) -> bool:
+def _fresh(path: Path, ttl_hours: float, now: datetime | None = None) -> bool:
+    """A cached download is reusable when it is younger than the TTL AND no New York
+    close (16:00) has passed since it was written.
+
+    A file written during the session ends in a live price; once the market has
+    closed that bar is wrong, however young the file is. A weekend "close" only
+    forces one harmless re-download.
+    """
     if not path.exists():
         return False
-    age_h = (time.time() - path.stat().st_mtime) / 3600
-    return age_h < ttl_hours
+    now = (now or _now()).astimezone(ta.NY_TZ)
+    written = datetime.fromtimestamp(path.stat().st_mtime, ta.NY_TZ)
+    if (now - written).total_seconds() / 3600 >= ttl_hours:
+        return False
+    day = written.date()
+    while day <= now.date():
+        close = datetime.combine(day, ta.US_CLOSE, ta.NY_TZ)
+        if written < close <= now:
+            return False
+        day += timedelta(days=1)
+    return True
 
 
 def _download(
@@ -93,6 +115,25 @@ def _download(
                     out[t] = sub
     elif not raw.empty:
         out[tickers[0]] = raw.dropna(how="all")
+    return out
+
+
+def completed_closes(px: dict[str, pd.DataFrame], as_of: str | None) -> dict[str, pd.Series]:
+    """Close series per ticker from a `_download` result, safe to read "the last close" from.
+
+    A live run (`as_of` None) leaves out today's bar while New York is still trading;
+    a point-in-time run is truncated at `as_of`. Tickers without a close are dropped.
+    Every command that reads closes outside `collect_watchlist` should come through here.
+    """
+    now = _now()
+    out = {}
+    for t, df in px.items():
+        if "Close" not in df:
+            continue
+        bars = df if as_of is not None else ta.drop_unfinished_bar(df, now)[0]
+        close = ta.as_of(bars["Close"].dropna(), as_of)
+        if len(close):
+            out[t] = close
     return out
 
 
@@ -167,6 +208,7 @@ def collect_watchlist(
     ret_w = RUN_CONFIG.get("return_windows")
     rs_w = RUN_CONFIG.get("rs_windows")
     rrg_cfg = RUN_CONFIG.get("rrg", {})
+    trail_cfg = RUN_CONFIG.get("chandelier", {})
     if as_of:
         with_fund_facts = False
 
@@ -184,6 +226,12 @@ def collect_watchlist(
     )
 
     px = _download(all_ticks, period, use_cache=use_cache)
+    dropped_bar = None
+    if as_of is None:  # a live run during US hours: today's bar is a live price, not a close
+        now = _now()
+        for t in list(px):
+            px[t], gone = ta.drop_unfinished_bar(px[t], now)
+            dropped_bar = dropped_bar or gone
     close = {t: ta.as_of(df["Close"].dropna(), as_of) for t, df in px.items() if "Close" in df}
 
     factor_dict = {}
@@ -241,6 +289,10 @@ def collect_watchlist(
         row["atr_pct"] = (
             round(float(ta.atr(h, lo, c).iloc[-1] / c.iloc[-1]), 4) if len(c) > 14 else None
         )
+        trail = ta.chandelier_stop(
+            h, lo, c, window=int(trail_cfg.get("window", 22)), mult=float(trail_cfg.get("mult", 3))
+        )
+        row["chandelier_stop"] = round(trail, 4) if pd.notna(trail) else None
         row["ann_vol_1y"] = round(ta.ann_vol(c.tail(252)), 6)
         row["max_dd_1y"] = round(ta.max_drawdown(c.tail(252)), 6)
         row["cagr_period"] = round(ta.cagr(c), 6)
@@ -322,6 +374,7 @@ def collect_watchlist(
     if validate:
         validate_etf_facts(out)
     out.attrs["run_meta"] = runmeta.run_meta(as_of=as_of, period=period, n_etfs=len(out))
+    out.attrs["dropped_unfinished_bar"] = dropped_bar
     # full matrix as a plain dict: a DataFrame in attrs breaks pandas' attrs comparison
     out.attrs["correlation_1y"] = corr.round(4).to_dict()
     return out

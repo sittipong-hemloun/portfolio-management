@@ -12,12 +12,44 @@ rest of the code (and older imports) keep working:
 
 from __future__ import annotations
 
+import os
+from collections.abc import Iterable
 from functools import lru_cache
 from pathlib import Path
 
 import yaml
 
 _CFG_DIR = Path(__file__).resolve().parent
+
+
+def load_dotenv(path: Path | str | None = None) -> list[str]:
+    """Put KEY=VALUE lines of `.env` (repo root) into the environment; return the names set.
+
+    A variable that is already set wins, so the shell can override the file. Blank
+    values and malformed lines are skipped. Values are never returned or printed:
+    `.env` holds the free API keys (see `.env.example`) and is git-ignored.
+    """
+    path = Path(path) if path is not None else _CFG_DIR.parent / ".env"
+    if not path.exists():
+        return []
+    added = []
+    for raw in path.read_text().splitlines():
+        line = raw.strip().removeprefix("export ").strip()
+        name, sep, value = line.partition("=")
+        name, value = name.strip(), value.strip()
+        if not sep or not name.isidentifier() or line.startswith("#"):
+            continue
+        if value[:1] in "'\"" and value[-1:] == value[:1] and len(value) > 1:
+            value = value[1:-1]
+        else:
+            value = value.split(" #")[0].strip()
+        if value and name not in os.environ:
+            os.environ[name] = value
+            added.append(name)
+    return added
+
+
+load_dotenv()
 _WATCHLIST_YAML = _CFG_DIR / "watchlist.yaml"
 _RUN_YAML = _CFG_DIR / "run.yaml"
 
@@ -64,6 +96,10 @@ def load_run_config() -> dict:
     cfg.setdefault("cmf_windows", [10, 20, 60])
     cfg.setdefault("fred_series", {})
     cfg.setdefault("letf_windows", {"3m": 63, "12m": 252})
+    cfg.setdefault("ranking_exclude_groups", ["hedge"])
+    cfg.setdefault(
+        "prior_signals", {"ret_12_1_over_vol": 1, "close_over_sma200": 1, "dist_from_252d_high": 1}
+    )
     return cfg
 
 
@@ -78,10 +114,25 @@ FRED_SERIES: dict[str, str] = dict(RUN_CONFIG.get("fred_series", {}))
 FRED_RELEASE_LAG: dict[str, int] = dict(RUN_CONFIG.get("fred_release_lag_bdays", {}))
 CMF_WINDOWS: tuple[int, ...] = tuple(RUN_CONFIG.get("cmf_windows", [10, 20, 60]))
 LETF_WINDOWS: dict[str, int] = dict(RUN_CONFIG["letf_windows"])
+RANKING_EXCLUDE_GROUPS: tuple[str, ...] = tuple(RUN_CONFIG["ranking_exclude_groups"])
 
 
 def universe_tickers() -> list[str]:
     return [r["ticker"] for r in ETF_UNIVERSE]
+
+
+def ranking_universe(
+    rows: list[dict] | None = None, exclude_groups: Iterable[str] | None = None
+) -> list[str]:
+    """Funds that compete for a pick: the watchlist minus leveraged / inverse rows
+    (they repeat their underlying's bet) and the `ranking_exclude_groups` of run.yaml.
+
+    Used wherever funds are compared with each other (outcomes' universe rank,
+    signal_test, prior). It filters nothing out of the evidence pack.
+    """
+    rows = ETF_UNIVERSE if rows is None else rows
+    skip = set(RANKING_EXCLUDE_GROUPS if exclude_groups is None else exclude_groups)
+    return [r["ticker"] for r in rows if r.get("leverage") is None and r.get("group") not in skip]
 
 
 def universe_frame():

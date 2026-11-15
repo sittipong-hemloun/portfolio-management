@@ -283,11 +283,17 @@ def compare_mixes(
 
 
 def _download_closes(tickers: list[str], period: str) -> pd.DataFrame:
+    from datetime import datetime
+
     import yfinance as yf
+
+    import analytics as ta
 
     raw = yf.download(tickers, period=period, interval="1d", auto_adjust=True, progress=False)
     closes = raw["Close"]
-    return closes.to_frame(tickers[0]) if isinstance(closes, pd.Series) else closes
+    closes = closes.to_frame(tickers[0]) if isinstance(closes, pd.Series) else closes
+    # during US hours today's bar is a live price, not a close
+    return ta.drop_unfinished_bar(closes.dropna(how="all"), datetime.now(ta.NY_TZ))[0]
 
 
 def _mix_report(mix_texts: list[str], include_current: bool, window: int, period: str) -> str:

@@ -59,6 +59,10 @@ macro_factors:
 yahoo_retry:
   attempts: 4
   backoff_seconds: 5
+  blank_pause_seconds: 60  # wait before re-asking when over 5% of holdings came back empty
+# Hours one holding's Yahoo answer is reused from data/.cache/holding_info/ (a rebuild
+# or a retry then asks only for what is missing).
+holding_info_ttl_hours: 20
 # Macro factors whose LEVEL change is the shock: yields quoted in percent (^TNX
 # 4.2 = 4.20%). They enter the beta regression as first differences, so
 # beta_tnx_1y is the ETF's daily return per +1.00 percentage-point move.
@@ -79,6 +83,32 @@ correlation:
 letf_windows:
   3m: 63
   12m: 252
+# Funds compared with each other (outcomes' universe rank, signal-test, prior.csv):
+# the watchlist minus rows tagged `leverage` and minus these groups. It filters
+# nothing out of the evidence pack.
+ranking_exclude_groups:
+  - hedge
+# Trailing reference level (facts `chandelier_stop`): highest high of the last
+# `window` bars minus `mult` x ATR(window). A fact, not a rule.
+chandelier:
+  window: 22
+  mult: 3
+# How far down a fund's holdings the business roll-up reads. yfinance lists the ten
+# largest; with ALPHAVANTAGE_API_KEY set (.env.example) the full list is fetched once
+# a month per fund (25 free calls a day, cached in data/.cache/holdings/) and the
+# roll-up reads the heaviest `lookthru_max_holdings` names. More names = more of the
+# fund seen (weight_covered) and a slower `make brief`. 10 or less = top ten only.
+lookthru_max_holdings: 25
+# Evidence prior (prior.csv in each pack; src/prior.py). Pack facts that ranked this
+# watchlist's forward returns in `make signal-test`, with a sign: 1 = higher is
+# better, -1 = lower is better. Yours to edit: re-run `make signal-test` after a
+# change and read the `prior` row (it scores exactly this combination).
+prior_signals:
+  ret_12_1_over_vol: 1
+  close_over_sma200: 1
+  dist_from_252d_high: 1
+# A percentile among a handful of funds says nothing: no prior.csv below this.
+prior_min_funds: 20
 fred_series:
   DFF: Fed Funds Effective Rate (%)
   T10YIE: US 10Y Breakeven Inflation Rate (%)

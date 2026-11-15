@@ -13,7 +13,9 @@ true — only what an agent cannot learn by reading the code.
 
 A Python + Jupyter toolkit that **fetches market data and computes deterministic
 indicators** for sub-sector ETF / portfolio analysis. It produces fact tables.
-It does **not** analyze them.
+It does **not** analyze them. One file ranks funds (`prior.csv`, on price history
+only) and one command says what that rank is worth (`make signal-test`); both are
+evidence for the analysis, not the analysis.
 
 **Priority of evidence for this project's owner: business demand outranks price
 action.** `src/fundamentals.py` is the module that answers "is the industry
@@ -55,6 +57,10 @@ make test        # pytest only (~11s, no network)
 make lint        # ruff check + format --check   (make fmt applies the fixes)
 make typecheck   # pyright; config in pyproject.toml resolves the src/ + config/ imports
 make brief       # FULL evidence pack -> analysis/runs/<date>/   <- start of any analysis
+make signal-test # which pack facts ranked forward returns here -> data/signal_test.md
+make rule-replay # what review's trend gate did on each fund's history vs holding it
+make business-test # point-in-time test of the business layer on SEC data (trailing growth)
+make edca        # this month's EDCA under config/edca.yaml (runs review first)
 make help        # every other target: collect, fundamentals, profile, macro, query,
                  # sync-db, outcomes, holdings, watch, base-rates, edca, review, snapshot,
                  # nb, app
@@ -85,9 +91,72 @@ parts that are not obvious from the code:
 - `src/analytics.py` is pure indicator math: no I/O, no scoring. A new
   *calculation* goes here.
 - `digest.METRIC_LEGEND` is the source of truth for what each column means.
-- `dashboard`, `holdings`, `outcomes`, `watch`, `edca`, `base_rates` report facts
-  only — never a score, rank, target weight or grade.
-- `review` applies the owner's `config/target.yaml` rules to `config/holdings.yaml`: it prints rule-implied actions but never invents a target weight or adds a ticker to the mix; new tickers appear only as challengers.
+- `dashboard`, `holdings`, `watch`, `edca`, `base_rates` report facts only — never
+  a score, rank, target weight or grade. `outcomes` measures (returns, the pick's
+  place among the funds it competed with, what followed a broken level, Brier of
+  stated probabilities) and still gives no grade.
+- `src/prior.py` is the ONE place code ranks funds (owner's decision, 2026-11-12):
+  percentile on `prior_signals` of run.yaml, written to `prior.csv` / `prior.md` in
+  each full pack. Price history only. `src/signal_test.py` scores those same signals
+  (and the composite, row `prior`) against forward returns, point-in-time. Change
+  `prior_signals` only with a fresh `make signal-test` to quote, and never add a
+  second ranking somewhere else.
+- `src/rule_replay.py` replays ONE rule of `review` (the trend gate) on each fund's
+  history; `review` shows its result as `gate_record` beside each action. `cagr_diff`
+  leaves idle cash at 0%, `cagr_diff_cash` pays it the fed funds rate (FRED DFF): the
+  truth for a broker balance lies between, so quote both. A test pins
+  its verdict to `review.trend_gate` on truncated data, so change the two together.
+  It is evidence about the owner's rule, not a new rule: do not tune parameters to it.
+- `etf_universe.ranking_universe()` (watchlist minus `leverage` rows and
+  `ranking_exclude_groups`) is the comparison set for outcomes' universe rank,
+  signal-test and the prior. It removes nothing from the pack.
+- `review` applies the owner's `config/target.yaml` rules to `config/holdings.yaml`: it prints rule-implied actions and never invents a target weight. The one way a ticker enters the mix by code is `auto_select` (below); otherwise new tickers appear only as challengers. Its loss-at-exit block is arithmetic on the owner's `exit_if` levels; `trail_ref` there is the pack's `chandelier_stop`, a fact for comparison, never a rule.
+- `review` is the owner's portfolio-management page, and the decision sheet at its top is what they read first: keep every row traceable to a rule in `target.yaml`. Replacements beside a SELL come from the owner's `replace_*` rules (named, never bought, no weight invented); `if_unfrozen` is a preview of the gate rules, not a trade. A new condition kind goes in `watch.KINDS` so `watch.yaml` and `target.yaml` keep one vocabulary (`close_below_chandelier` needs high / low bars).
+- `src/edca.py` is the monthly EDCA system: `config/edca.yaml` (the owner's
+  `monthly_range` or base / step in their `currency`, funds) → the Dunham-Friesen
+  amount per fund → bought only where the review's
+  row is HOLD or ADD (it reads `data/review_decisions.json`, which `review` writes;
+  EDCA never re-judges a gate). `analysis/edca/ledger.csv` is the record: tracked,
+  written only when the plan is `confirmed: true`, and a rerun must keep the owner's
+  `actual_usd` / `note`. Never put amounts into `edca.yaml` for the owner.
+  Its take-profit / buy-back reserve (owner, 2026-11-15: ALL IN AIS, `on_blocked: buy`)
+  decides in `src/edca_rules.py` on the last completed month-end close (close vs SMA200,
+  vs the 252-day high), keeps the reserve in the ledger (`kind`, `reserve_usd`), and
+  `--replay` shows the owner's levels against DCA (`src/edca_replay.py`): the levels,
+  fractions and `reserve_start_usd` are the owner's to type, never filled in for them.
+- `review` also prints a **fresh selection** each run (owner, 2026-11-14: "the best ETFs
+  every run, not three locked names"): the same gates and `replace_*` rules with no
+  target list, every fund of the ranking universe competing, current targets included,
+  one per theme, as many as target.yaml has slots (frozen rows excluded).
+  **`auto_select: true`** in target.yaml (owner, 2026-11-14: "change it whenever a better
+  one turns up") makes review rewrite target.yaml to that pick BEFORE it computes the
+  sheet: a still-picked target stays with its own levels; each dropped one gives its
+  slot and weight to a new pick (same theme first, `slot_swaps`), with wait_for /
+  exit_if computed from the pack (`auto_levels`: pivot above; nearest pivot below −
+  `auto_stop_atr` × ATR14). Only the `targets:` block is rewritten (comments kept,
+  parsed before the file is replaced); each swap goes to the tracked
+  `analysis/target_changes.csv` with `out_row` (the replaced row verbatim) and
+  `old_note`, the only way to undo one. Levels are measured from today's close. It
+  refuses on a stale / fallback pack, blank holdings above `auto_max_blank_holdings` or
+  old prices (`auto_select_blockers`). EDCA re-reads target.yaml after the review it
+  runs, so it budgets the swapped-in funds. Hysteresis is the owner's
+  `auto_min_edge` (added 2026-11-15, after first asking for immediate switches): a
+  target is ranked as if its metric were that much higher, so a rival replaces it only
+  by leading by MORE than the edge; a target failing a gate or a `replace_*` rule
+  still goes at once, and 0 restores immediate switching. The head start applies only
+  under `auto_select` (`fresh_selection(incumbents=, min_edge=)`); the starting 0.04 is
+  the 90th percentile of one fund's week-to-week change in the metric. Do not tune it
+  to a result.
+- `src/business_test.py` (with `src/xbrl.py` and `edgar.holdings_history`) tests the
+  business layer point-in-time: each fund's N-PORT holdings from their filing date,
+  each holding's reported revenue from its filing deadline, against forward returns.
+  It is TRAILING growth, not the consensus the gate reads: quote it as evidence about
+  the idea, never as a replay of the gate. First run (2026-11-14): no ranking power
+  (rank IC about zero at 1, 3 and 6 months); numbers in `docs/AI_PLAYBOOK.md` §1.
+- `review` checks every close it uses against Nasdaq (`src/price_check.py`) and prints
+  an evidence block from the pack (flows, analyst-rating change, earnings weight).
+  Both are facts beside the decision sheet: no rule reads them, and a price mismatch
+  is a warning, never a correction.
 - `config/*.yaml` is pure data the owner edits; `config/holdings.yaml` is the
   owner's real broker positions.
 - `data/` is generated output + cache. Git-ignored. Never commit.
@@ -112,7 +181,9 @@ pre-mortem → REPORT + picks.json). Use it for any "new picks" request.
   docstring). Write it when the REPORT is written; `brief --force` never deletes it.
   `make check-picks` validates every ledger offline — run it after writing one.
   Read `make outcomes` before a new brief — past picks are the only evidence of
-  whether the process works.
+  whether the process works. New picks state `p_beat_ref` and
+  `p_upside_before_stop` (0-1); outcomes resolves them and prints a Calibration
+  block once any is stated.
 - Watchlist rows may carry `leverage` (2, -1 ...) and `underlying`; those rows get
   `letf_*` facts (return vs L x underlying, split into path effect and costs, plus
   the yearly variance drag). `underlying` can be a proxy — URAA's index blends URA
@@ -127,6 +198,10 @@ pre-mortem → REPORT + picks.json). Use it for any "new picks" request.
   set, fund holdings / AUM / sector mix are skipped (yfinance keeps no history).
 - Any normalization must be rolling (see `rrg_coordinates`), never fit on the
   whole series — that leaks the future into the past.
+- A new signal in `signal_test.SIGNALS` needs its pack definition in
+  `tests/test_signal_test.py::_PACK`: the test compares the vectorised value on a
+  past day with the pack function run on data truncated to that day, so it guards
+  both the definition and look-ahead.
 - Every CLI parses `--as-of` with `analytics.iso_date` (zero-padded YYYY-MM-DD).
   Run folders compare as strings; `2026-9-5` would sort after `2026-09-26`.
 - `git_dirty: true` in `run_meta.json` means `git_sha` does not fully describe
@@ -153,17 +228,59 @@ pre-mortem → REPORT + picks.json). Use it for any "new picks" request.
 - **In code:** yfinance (keyless) and FRED (`src/fred.py`; keyless CSV, or the
   API when `FRED_API_KEY` is set). Real history up to this environment's simulated
   "today" — prices are 2026, not stale.
+- **Free keys live in `.env`** (git-ignored; names in `.env.example`), loaded once by
+  `config/etf_universe.py` without overriding the shell. `ALPHAVANTAGE_API_KEY` →
+  `src/fund_holdings.py` (every holding of a fund; 25 calls a day, one a second,
+  cached a month in `data/.cache/holdings/`); `FINNHUB_API_KEY` → `src/catalysts.py`
+  (earnings calendar) and `src/analyst_trends.py` (rating changes on a fund's holdings;
+  ETF holdings and EPS estimates are NOT on the free tier); `SEC_EDGAR_CONTACT` (a name
+  and an e-mail, sent in the User-Agent as SEC asks) → `src/edgar.py`;
+  `OPENFIGI_API_KEY` is optional (`src/openfigi.py` works without it, slower). Never print a key, never commit `.env`. `tests/conftest.py` removes the keys
+  and empties the holdings cache for every test: a test that needs one sets it.
 - **MCP tools (FMP, Massive, Bigdata.com, TradingView) are agent-side only**, not
   callable from the venv. Which calls work and which are plan-gated (do not retry
   those): `docs/AI_PLAYBOOK.md` §4 and `docs/DATA_SOURCES.md`.
-- **Fund flows are unobtainable from code.** `get_shares_full()` returns `None`;
-  etf.com / etfdb.com return 403 on direct fetch and surface only through web
-  *search* snippets, which blend providers and as-of dates. Label accordingly.
+- **Fund flows are official but slow.** `src/edgar.py` reads each fund's latest SEC
+  N-PORT into `flows.csv` (sales minus redemptions over a quarter, share of net
+  assets): one to five months old, so quote `flow_report_date`. Nothing fresher is
+  reachable from code (`get_shares_full()` returns `None`; etf.com / etfdb.com return
+  403 and surface only through search snippets that blend providers and dates).
+  Heavy inflows are a crowding caution, not a confirmation (Brown, Davies &
+  Ringgenberg 2021: high-flow ETFs returned less afterwards).
 
 ## Gotchas that have already bitten
 
 - yfinance sometimes appends a trailing row with `NaN` Close. Always
   `dropna(subset=["Close"])` before taking `.iloc[-1]`.
+- **During US hours yfinance's daily download carries today's live price as a bar.**
+  A pack built at 10:10 New York on 2026-11-13 dated 40 minutes of trading as that
+  day's close. `analytics.drop_unfinished_bar` removes it; `collect`, `review`,
+  `edca`, `watch` and `outcomes` call it on live runs (`run_meta.json` records
+  `dropped_unfinished_bar`). Any new command that reads the last close must too.
+- **A top-ten look-through flatters cap-weighted funds.** Read 25 names instead of 10
+  and SKYY's consensus growth went from 23.8% to 14.1%, SMH's from 45.8% to 32.8%
+  (2026-11-12 vs 11-14 packs). Quote `weight_covered` beside every business number,
+  and do not compare a fund read to 25 names with one still read to 10.
+- **A cut-off Yahoo session returns blank holdings, not an error.** Reading 25 names a
+  fund means about a thousand companies a pack; on 2026-11-14 Yahoo answered HTTP 401
+  partway and 19% of holdings came back empty (KIE, KRE, KBWB whole). `fundamentals`
+  now asks blank holdings again one at a time (after a pause when more than 5% are
+  blank), keeps each answer on disk for `holding_info_ttl_hours`
+  (`data/.cache/holding_info/`), and `run_meta.json` records
+  `holdings_without_data_share`: above about 0.05, rebuild later rather than quote.
+- **Lint-fix only the files you changed.** Another session edits this repo at the same
+  time (`.agents/`, `.codex/`). On 2026-11-14 a tree-wide `ruff check --fix` removed
+  imports from `src/dashboard.py` that the other session had added a minute before the
+  code using them. Pass paths to ruff; if `make check` fails on a file you did not
+  touch, report it and leave it.
+- **Names past the top ten can come from a filing.** With no Alpha Vantage list for a
+  fund, `fundamentals` extends yfinance's ten with the fund's latest N-PORT (CUSIP →
+  ticker by `src/openfigi.py`): weights one to five months old, positions without a
+  CUSIP (foreign listings) left out, a filed row heavier than the top list's
+  lightest skipped as a likely repeat, and the filing ignored when it shows fewer
+  than half of the top list's names. `brief` reads filings before the fundamentals
+  pass for this; a standalone `make fundamentals` uses whatever is cached. A filing
+  replaces a missing top list only after that list was asked for twice.
 - **yfinance daily bars can lag a full session behind Massive aggregates.** Always
   cross-check the last close before quoting a price.
 - yfinance `.info` can return **strings in numeric fields** — this crashed a

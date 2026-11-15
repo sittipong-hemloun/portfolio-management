@@ -9,13 +9,17 @@ Takes a pandas Series/DataFrame of prices (DatetimeIndex, ascending). No network
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, time
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 
 # Calendar constant, not a tunable: US equity trading days per year.
 TRADING_DAYS = 252
+# Market hours, not a rule: the regular New York session ends at 16:00 local time.
+NY_TZ = ZoneInfo("America/New_York")
+US_CLOSE = time(16, 0)
 
 # Stamped on every fact row (`facts_method`). Changes by version:
 #   v2  ret_ytd from the prior year's close (v1: the year's first bar);
@@ -64,6 +68,24 @@ def as_of(px, when: str | pd.Timestamp | None):
     elif idx_tz is None and ts.tz is not None:
         ts = ts.tz_localize(None)
     return px.loc[px.index <= ts]
+
+
+def drop_unfinished_bar(px, now: datetime):
+    """(`px` without today's bar while the New York session is still open, that date or None).
+
+    During US hours yfinance's daily download carries today's live price as a bar; it
+    is not a close, and every fact computed on it would be an intraday number dated
+    as a close. Works on a Series or a DataFrame with a date index. `now` must be
+    tz-aware; it is read as New York time. Half-days and holidays are not known here:
+    a bar is only dropped when it is dated today and it is before 16:00 in New York.
+    """
+    if len(px) == 0:
+        return px, None
+    ny = now.astimezone(NY_TZ)
+    last = pd.Timestamp(px.index[-1])
+    if last.date() != ny.date() or ny.time() >= US_CLOSE:
+        return px, None
+    return px.iloc[:-1], f"{last:%Y-%m-%d}"
 
 
 def iso_date(s: str) -> str:
@@ -144,6 +166,29 @@ def atr(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14) -> 
         axis=1
     )
     return tr.ewm(alpha=1 / period, min_periods=period, adjust=False).mean().rename("atr")
+
+
+def chandelier_stop(
+    high: pd.Series, low: pd.Series, close: pd.Series, window: int = 22, mult: float = 3.0
+) -> float:
+    """Chandelier exit, long side: highest high of the last `window` bars - `mult` x ATR(window).
+
+    A trailing reference level in price units (LeBeau): it rises with new highs and
+    never needs a hand-typed price. Fact, not a rule; NaN with fewer than `window` bars.
+    A close below it means the fund has given back `mult` ATRs from its recent high.
+    """
+    if len(close.dropna()) < window:
+        return float("nan")
+    return float(chandelier_series(high, low, close, window, mult).iloc[-1])
+
+
+def chandelier_series(
+    high: pd.Series, low: pd.Series, close: pd.Series, window: int = 22, mult: float = 3.0
+) -> pd.Series:
+    """`chandelier_stop` for every bar (each from bars up to its own day); NaN until
+    `window` bars exist. What a `close_below_chandelier` condition compares the close with."""
+    level = high.rolling(window).max() - mult * atr(high, low, close, window)
+    return level.rename("chandelier")
 
 
 # --------------------------------------------------------------------- returns / risk

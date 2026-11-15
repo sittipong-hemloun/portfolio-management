@@ -243,7 +243,7 @@ if __name__ == "__main__":
     rules = parse_rules(args.when)
     ticks = args.tickers or universe_tickers()
     px = collect._download(ticks, args.period)
-    closes = {t: ta.as_of(df["Close"].dropna(), args.as_of) for t, df in px.items()}
+    closes = collect.completed_closes(px, args.as_of)
     res = base_rates(closes, rules, min_gap=args.min_gap)
 
     stem = Path(args.stem or _ROOT / "data" / "base_rates")

@@ -20,29 +20,39 @@ options and let them choose.
    pack as current. If today's folder exists, read it instead.
 2. **Look back first.**
    - `make outcomes` → `data/outcomes.md`: which recorded picks hit their stop /
-     veto levels, which have a horizon that has elapsed. Say it in two lines.
+     veto levels, which have a horizon that has elapsed. Also read
+     `universe_pctile` (did the picks beat the funds they competed with, or did the
+     whole universe fall?), `ret_since_first_breach` (did obeying the level help?),
+     `entry_prior_tercile`, and the Calibration block. Say it in three lines.
    - `make watch` → `data/watch.md`: which owner conditions fired.
    - `make holdings` (and `MIX="..."` for the owner's plan) for risk facts.
-   - `make review` → `data/review.md`: the owner's target rules applied to their holdings (gate, drift, rule-implied actions).
+   - `make review` → `data/review.md`: the owner's target rules applied to their holdings. Start with the decision sheet at the top (action per position, why, what flips it, `gate_record` = what the trend rule did on that fund historically, `replace_with`) and the changes since the last review; then gate, drift, and the loss-at-exit block: what the owner's `exit_if` levels bound, and which positions or targets have no exit rule at all.
    - Check memory for the owner's current plan before suggesting anything.
 3. **Evidence, in this order:** `macro.md` → `fundamentals.csv` (lookthru growth,
    consensus, revision breadth, profitable share, fwd/trail) → `facts.csv`
-   (trend, `ret_12_1`, `fip_id_12_1`, OBV/CMF, RRG) → `correlation_1y.csv` →
-   `run_meta.json`. Cross-check key closes with Massive `/v2/aggs` when available.
+   (trend, `ret_12_1`, `fip_id_12_1`, OBV/CMF, RRG) → `prior.md` (each fund's
+   third on the price facts that ranked forward returns; `data/signal_test.md` is
+   the evidence — `make signal-test` if it is missing, over a month old, or
+   `prior_signals` changed) → `correlation_1y.csv` → `run_meta.json`. Cross-check
+   key closes with Massive `/v2/aggs` when available.
 4. **News and catalysts** (WebSearch): the week's market story, dated catalysts
    for each candidate, fund flows if any surface. Cite; mark single-source items.
 5. **Gate table.** Who passes (demand growing AND not vetoed: above SMA200, no
    fresh death cross), who fails and the exact observable that would make it pass.
+   Add `prior_tercile` as a column (not a gate): a bottom-third pass needs the
+   demand evidence that outweighs it written beside it.
    Count independent bets with the correlation file: ρ ≥ 0.9 marks the "same bet"
    (near-duplicates); theme clusters use `cluster_rho` (0.80, `config/target.yaml`)
    — see step 7.
 6. **Outside view.** For each pick's situation, `make base-rates WHEN="..."`;
    quote median / quartiles / share_positive vs the baseline and
    `n_event_months`; say when one period dominates.
-7. **Rank three** (opinion), with entry zone, stop (pivot − 2×ATR), upside range
-   and named, dated catalysts. Vehicle choice vs siblings, correlation with the
+7. **Rank up to three** (opinion; fewer when fewer pass — never fill a slot), with
+   entry zone, stop (pivot − 2×ATR; compare with `chandelier_stop`), upside range,
+   two probabilities (`p_beat_ref`, `p_upside_before_stop`, each anchored on its
+   base rate) and named, dated catalysts. Vehicle choice vs siblings, correlation with the
    owner's holdings, shared macro betas (read the t-stats). Show each pick's cluster
-   (ρ ≥ `cluster_rho`) and the ENB of the three picks; flag ENB < 2.
+   (ρ ≥ `cluster_rho`) and the ENB of the picks together; flag ENB < 2.
 8. **Pre-mortem** per pick: three concrete failure reasons, each mapped to an
    invalidation line or a watch condition; name any blind risk.
 9. **Write** `analysis/runs/<date>/REPORT.md` (Thai unless asked otherwise;
@@ -58,3 +68,5 @@ options and let them choose.
 - Re-pitch a plan the owner already chose (see memory) — help execute it.
 - Quote a figure without its date, or a weighted multiple without its median.
 - Treat a base rate or a backtest as a forecast.
+- Pick a fund because its prior is high, or up-rank one for being volatile. The
+  prior tilts odds across many picks; it has trailed for months at a time.

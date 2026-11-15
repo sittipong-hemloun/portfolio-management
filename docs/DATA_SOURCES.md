@@ -17,7 +17,22 @@ calls them directly and merges results. Simulated "today" in this environment is
 | Source | Where | Status | Use for |
 |--------|-------|--------|---------|
 | **yfinance** `1.7.0` | venv (`.venv`) | ✅ working | prices, OHLCV history, fund holdings, sector weights, AUM, expense ratio, fast_info, analyst consensus per holding (`revenue_estimate` / `eps_trend` / `eps_revisions`, one earningsTrend call; thin or empty for small non-US names, e.g. 7610.TW). Consumed by `analytics.py` (indicator math), `collect.py` (fact table), `fund_profile.py`, `macro.py`. |
-| **FRED (St. Louis Fed)** | venv (`src/fred.py`) | ✅ working (keyless) | Official macro series: Fed Funds (`DFF`), M2 (`M2SL`), 5Y/10Y Breakeven Inflation (`T5YIE`, `T10YIE`), Financial Stress (`STLFSI4`), High Yield OAS Spread (`BAMLH0A0HYM2`). Keyless via `curl_cffi` + optional `FRED_API_KEY`. Consumed by `macro.py`. |
+| **FRED (St. Louis Fed)** | venv (`src/fred.py`) | ✅ working (API with `FRED_API_KEY` in `.env` since 2026-11-13; keyless CSV as the fallback) | Official macro series: Fed Funds (`DFF`), M2 (`M2SL`), 5Y/10Y Breakeven Inflation (`T5YIE`, `T10YIE`), Financial Stress (`STLFSI4`), High Yield OAS Spread (`BAMLH0A0HYM2`). Keyless via `curl_cffi` + optional `FRED_API_KEY`. Consumed by `macro.py`. |
+
+## Free APIs called from code (keys in `.env`, verified 2026-11-13/14)
+
+Preferred over MCP tools where both exist: `make` and the scheduled tasks can use
+them; MCP tools only work inside a conversation.
+
+| Source | Key | Status | Use for |
+|--------|-----|--------|---------|
+| **Alpha Vantage** `ETF_PROFILE` | `ALPHAVANTAGE_API_KEY` (free: 25 calls a day AND one a second) | ✅ working | every holding of a fund with its weight → `src/fund_holdings.py`, cached a month. Weak for funds full of foreign listings (URA: 16 names, 26% of the fund). |
+| **Finnhub** | `FINNHUB_API_KEY` (free: 60 calls a minute) | ⚠️ partial | ✅ `calendar/earnings` (one call returns every company in a ≤30-day window; longer windows are cut to 1,500 rows) → `src/catalysts.py`. ✅ `stock/recommendation` (monthly rating counts, with history; one call a company) → `src/analyst_trends.py`, cached a week, 300 new companies a run. ✅ also free, not used yet: `stock/earnings` (surprises), `stock/metric`. ❌ `etf/holdings`, `stock/eps-estimate` → 403 on the free tier. Do not retry. |
+| **SEC EDGAR** `data.sec.gov`, full-text search | none; `SEC_EDGAR_CONTACT` goes in the User-Agent, as SEC asks | ✅ reachable | N-PORT filings → `src/edgar.py`: fund flows and net assets (`flows.csv`), and every position with CUSIP and weight (the look-through's fallback list). 69 of 74 watchlist funds have one (not URNM, URNJ, SILJ, VIXY, UUP). One to five months old. History back to 2019: `edgar.holdings_history` (each filing fetched once, kept in `data/.cache/edgar/history/`). Also on `data.sec.gov`: XBRL frames `api/xbrl/frames/us-gaap/<concept>/USD/CY2024Q1.json` (one request = one concept for every filer for one period, no filing date in it) → `src/xbrl.py`; `files/company_tickers.json` (ticker → CIK). |
+| **Nasdaq quote API** `api.nasdaq.com/api/quote/{T}/historical?assetclass=etf` | none | ✅ reachable | a second source for daily closes (matched yfinance on IBB and SKYY, 2026-11-12) → `src/price_check.py`: `make review` checks every close it uses. Can be a session behind yfinance; that is reported as `second_source_behind`, not as a mismatch. |
+| **OpenFIGI** `api.openfigi.com/v3/mapping` | none (25 requests a minute, 10 identifiers each); `OPENFIGI_API_KEY` optional (free: 100 each) | ✅ working | CUSIP → US ticker → `src/openfigi.py`, cached for good. No answer for a security without a US listing. |
+| **CFTC COT** `cftc.gov/dea/newcot/deafut.txt` | none | ✅ reachable | futures positioning for gold, copper, oil. Not wired in yet. |
+| Stooq, Global X fund pages, Invesco holdings download | — | ❌ blocked (browser check / 429 / 406) from scripts | — |
 
 ## MCP tools (agent-side)
 

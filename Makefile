@@ -3,7 +3,7 @@ PY := .venv/bin/python
 PIP := .venv/bin/pip
 T ?= URNM
 
-.PHONY: help setup check test lint typecheck fmt brief macro collect fundamentals profile nb nb-clean clean query sync-db app outcomes check-picks holdings watch base-rates edca review snapshot
+.PHONY: help setup check test lint typecheck fmt brief macro collect fundamentals profile nb nb-clean clean query sync-db app outcomes check-picks holdings watch base-rates edca review snapshot signal-test rule-replay business-test
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -53,11 +53,20 @@ check-picks: ## validate every analysis/runs/*/picks.json (offline, no prices)
 outcomes: ## realised returns + level breaches of every analysis/runs/*/picks.json -> data/outcomes.*
 	$(PY) src/outcomes.py $(ARGS)
 
-edca: ## your EDCA amounts this month: make edca PLAN="IBB=35,SKYY=35" BASE=300 STEP=150 (ARGS=--replay)
-	$(PY) src/edca.py --plan "$(PLAN)" --base $(BASE) --step $(STEP) $(ARGS)
+edca: ## this month's EDCA under config/edca.yaml (runs review first) -> data/edca.md + analysis/edca/ledger.csv; BUDGET=6000 caps this month; ARGS=--replay; one-off: PLAN="IBB=35,SKYY=35" BASE=300 STEP=150
+	$(PY) src/edca.py $(if $(PLAN),--plan "$(PLAN)" --base $(BASE) --step $(STEP)) $(if $(BUDGET),--budget $(BUDGET)) $(ARGS)
 
 base-rates: ## outside view: make base-rates WHEN="close_vs_sma200<0,sma50_above_sma200==1"
 	$(PY) src/base_rates.py --when "$(WHEN)" $(ARGS)
+
+signal-test: ## which pack facts ranked forward returns on this watchlist -> data/signal_test.md (ARGS="--as-of 2026-06-30")
+	$(PY) src/signal_test.py $(ARGS)
+
+business-test: ## point-in-time test of the business layer on SEC data (holdings + reported revenue) -> data/business_test.md
+	$(PY) src/business_test.py $(ARGS)
+
+rule-replay: ## what the trend gate of make review did historically vs holding -> data/rule_replay.md (ARGS="--schedule daily")
+	$(PY) src/rule_replay.py $(ARGS)
 
 watch: ## check config/watch.yaml conditions against recent closes -> data/watch.md
 	$(PY) src/watch.py $(ARGS)

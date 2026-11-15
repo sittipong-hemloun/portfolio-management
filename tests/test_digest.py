@@ -178,3 +178,118 @@ def test_expense_ratio_is_percent_points_not_decimal(v, shown):
     """yfinance netExpenseRatio 0.75 means 0.75%/yr; it used to render as +75.0%."""
     assert digest._fmt("expense_ratio", v) == shown
     assert "PERCENT" in digest.METRIC_LEGEND["expense_ratio"]
+
+
+# ------------------------------------------------------------------ today's unfinished bar
+def _collect_at(monkeypatch, now):
+    """Facts for the first watchlist fund from bars whose last one is dated 2026-05-29."""
+    meta = universe_frame()
+    ticker = meta.index[0]
+    extra = set(meta["benchmark"]) | {u for u in meta["underlying"] if isinstance(u, str)}
+    bars = _ohlcv()  # 520 business days from 2024-06-03: the last is Friday 2026-05-29
+    assert f"{bars.index[-1]:%Y-%m-%d}" == "2026-05-29"
+
+    def fake_download(ticks, period, use_cache=True):
+        return {t: bars.copy() for t in sorted(set(ticks) | extra)}
+
+    monkeypatch.setattr(collect, "_download", fake_download)
+    monkeypatch.setattr(collect.yf, "Ticker", lambda _t: _FakeTicker())
+    monkeypatch.setattr(collect, "_now", lambda: now)
+    return collect.collect_watchlist([ticker], rf_annual=0.0, with_fund_facts=False), bars
+
+
+def test_a_pack_built_during_the_session_does_not_call_the_live_price_a_close(monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    df, bars = _collect_at(monkeypatch, datetime(2026, 5, 29, 10, 10, tzinfo=ny))
+    row = df.iloc[0]
+    assert row["quote_date"] == "2026-05-28"  # the last COMPLETED session
+    assert row["close"] == pytest.approx(bars["Close"].iloc[-2], abs=1e-4)
+    assert df.attrs["dropped_unfinished_bar"] == "2026-05-29"
+
+
+def test_after_the_close_and_on_later_days_the_last_bar_stands(monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    after, _ = _collect_at(monkeypatch, datetime(2026, 5, 29, 16, 5, tzinfo=ny))
+    assert (
+        after.iloc[0]["quote_date"] == "2026-05-29"
+        and after.attrs["dropped_unfinished_bar"] is None
+    )
+    weekend, _ = _collect_at(monkeypatch, datetime(2026, 5, 30, 9, 0, tzinfo=ny))
+    assert weekend.iloc[0]["quote_date"] == "2026-05-29"
+
+
+def test_a_point_in_time_run_is_not_touched_by_the_clock(monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    meta = universe_frame()
+    ticker = meta.index[0]
+    extra = set(meta["benchmark"]) | {u for u in meta["underlying"] if isinstance(u, str)}
+    bars = _ohlcv()
+    monkeypatch.setattr(
+        collect,
+        "_download",
+        lambda ticks, period, use_cache=True: {t: bars.copy() for t in sorted(set(ticks) | extra)},
+    )
+    ny = ZoneInfo("America/New_York")
+    monkeypatch.setattr(collect, "_now", lambda: datetime(2026, 5, 29, 10, 10, tzinfo=ny))
+    df = collect.collect_watchlist([ticker], rf_annual=0.0, as_of="2026-05-29")
+    assert df.iloc[0]["quote_date"] == "2026-05-29"  # as-of names the bar; nothing is dropped
+
+
+# ------------------------------------------------------------------ the price cache and the close
+def _cache_file(tmp_path, written):
+    import os
+
+    f = tmp_path / "px.parquet"
+    f.write_text("x")
+    os.utime(f, (written.timestamp(), written.timestamp()))
+    return f
+
+
+def test_a_cache_written_during_the_session_is_stale_once_the_market_has_closed(tmp_path):
+    """Its last bar was a live price; after 16:00 New York the real close exists."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    f = _cache_file(tmp_path, datetime(2026, 11, 13, 10, 10, tzinfo=ny))
+    assert collect._fresh(f, 12, now=datetime(2026, 11, 13, 15, 0, tzinfo=ny)) is True
+    assert collect._fresh(f, 12, now=datetime(2026, 11, 13, 16, 0, tzinfo=ny)) is False
+    assert collect._fresh(f, 12, now=datetime(2026, 11, 13, 19, 36, tzinfo=ny)) is False
+
+
+def test_a_cache_written_after_the_close_serves_until_the_next_close_or_its_ttl(tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    f = _cache_file(tmp_path, datetime(2026, 11, 12, 17, 0, tzinfo=ny))
+    assert collect._fresh(f, 24, now=datetime(2026, 11, 13, 10, 0, tzinfo=ny)) is True
+    assert (
+        collect._fresh(f, 24, now=datetime(2026, 11, 13, 16, 30, tzinfo=ny)) is False
+    )  # a new close
+    assert (
+        collect._fresh(f, 12, now=datetime(2026, 11, 13, 6, 0, tzinfo=ny)) is False
+    )  # 13 hours old
+    assert collect._fresh(tmp_path / "missing.parquet", 12) is False
+
+
+def test_completed_closes_is_the_one_place_other_commands_get_closes_from(monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    bars = _ohlcv()  # last bar Friday 2026-05-29
+    monkeypatch.setattr(collect, "_now", lambda: datetime(2026, 5, 29, 11, 0, tzinfo=ny))
+    live = collect.completed_closes({"AAA": bars}, None)
+    assert f"{live['AAA'].index[-1]:%Y-%m-%d}" == "2026-05-28"  # the open session is left out
+    past = collect.completed_closes({"AAA": bars}, "2026-05-29")
+    assert f"{past['AAA'].index[-1]:%Y-%m-%d}" == "2026-05-29"  # an as-of run names its bar
+    assert collect.completed_closes({"AAA": bars.assign(Close=float("nan"))}, None) == {}

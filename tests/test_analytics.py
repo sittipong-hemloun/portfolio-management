@@ -432,3 +432,57 @@ def test_return_correlation_and_nearest_fund():
     near = ta.nearest_by_correlation(corr)
     assert near.loc["A", "nearest_fund"] == "B" and near.loc["B", "nearest_fund"] == "A"
     assert pd.isna(near.loc["YOUNG", "nearest_fund"])
+
+
+def test_chandelier_stop_is_the_window_high_less_a_multiple_of_atr():
+    idx = pd.bdate_range("2026-01-01", periods=40)
+    close = pd.Series(np.linspace(100, 139, 40), index=idx)
+    high, low = close + 1.0, close - 1.0  # true range is a constant 2 (gapless 1-point steps)
+    assert ta.chandelier_stop(high, low, close, window=22, mult=3.0) == pytest.approx(140 - 3 * 2)
+
+
+def test_chandelier_stop_uses_the_highest_high_of_the_window_only():
+    idx = pd.bdate_range("2026-01-01", periods=60)
+    close = pd.Series(100.0, index=idx)
+    high, low = close + 1.0, close - 1.0
+    high.iloc[5] = 500.0  # a spike older than the 22-bar window
+    assert ta.chandelier_stop(high, low, close, window=22, mult=3.0) < 101.0
+
+
+def test_chandelier_stop_needs_a_full_window():
+    idx = pd.bdate_range("2026-01-01", periods=10)
+    s = pd.Series(100.0, index=idx)
+    assert np.isnan(ta.chandelier_stop(s + 1, s - 1, s, window=22))
+
+
+def test_chandelier_series_ends_at_the_scalar_and_is_blank_before_a_full_window():
+    rng = np.random.default_rng(3)
+    close = pd.Series(
+        100 + rng.normal(0, 1, 60).cumsum(), index=pd.bdate_range("2026-01-01", periods=60)
+    )
+    high, low = close + 0.8, close - 0.7
+    s = ta.chandelier_series(high, low, close, window=22, mult=3.0)
+    assert s.iloc[-1] == pytest.approx(ta.chandelier_stop(high, low, close, window=22, mult=3.0))
+    assert s.iloc[:21].isna().all() and s.iloc[21:].notna().all()
+    # a past day's level does not move when later bars arrive
+    cut = ta.chandelier_series(high.iloc[:40], low.iloc[:40], close.iloc[:40], window=22, mult=3.0)
+    assert s.iloc[39] == pytest.approx(cut.iloc[-1])
+
+
+def test_drop_unfinished_bar_works_on_a_series_and_a_frame():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    s = _series([1.0, 2.0, 3.0], start="2026-05-27")  # Wed, Thu, Fri 2026-05-29
+    open_now = datetime(2026, 5, 29, 12, 0, tzinfo=ny)
+    kept, dropped = ta.drop_unfinished_bar(s, open_now)
+    assert list(kept) == [1.0, 2.0] and dropped == "2026-05-29"
+    frame, dropped = ta.drop_unfinished_bar(s.to_frame("Close"), open_now)
+    assert len(frame) == 2 and dropped == "2026-05-29"
+    same, dropped = ta.drop_unfinished_bar(s, datetime(2026, 5, 29, 16, 0, tzinfo=ny))
+    assert len(same) == 3 and dropped is None
+    # a clock in another timezone is read as New York time: 21:00 Bangkok is 10:00 New York
+    bkk = datetime(2026, 5, 29, 21, 0, tzinfo=ZoneInfo("Asia/Bangkok"))
+    assert ta.drop_unfinished_bar(s, bkk)[1] == "2026-05-29"
+    assert ta.drop_unfinished_bar(s.iloc[:0], open_now)[1] is None

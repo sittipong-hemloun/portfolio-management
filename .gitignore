@@ -18,3 +18,8 @@ data/notebooks/
 .DS_Store
 my-financial/
 
+
+# local secrets: API keys and the SEC contact address. Never commit.
+.env
+.env.*
+!.env.example

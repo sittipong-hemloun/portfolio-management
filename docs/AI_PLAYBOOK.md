@@ -16,8 +16,10 @@ Then read, in this order:
 1. `analysis/runs/<date>/macro.md` — what regime you are in
 2. `analysis/runs/<date>/fundamentals.csv` — **is the business growing?** ← the priority
 3. `analysis/runs/<date>/facts.md` — what price is doing, and whether it contradicts #2
-4. `analysis/runs/<date>/run_meta.json` — when this was pulled, so you can date every claim
-5. `make outcomes` → `data/outcomes.md` — what every past pick actually did (§3b)
+4. `analysis/runs/<date>/prior.md` — where each fund ranks on the price facts that have
+   ordered forward returns here: a prior to argue with, not a pick list (§3c)
+5. `analysis/runs/<date>/run_meta.json` — when this was pulled, so you can date every claim
+6. `make outcomes` → `data/outcomes.md` — what every past pick actually did (§3b)
 
 Then fill the gaps in §4 from the web and MCP tools, and only then form a view.
 
@@ -36,10 +38,14 @@ Then fill the gaps in §4 from the web and MCP tools, and only then form a view.
 | Macro only | `make macro ARGS="--md"` |
 | One fund in depth | `make profile T=GDXJ` |
 | What past picks did since | `make outcomes` (`ARGS="--as-of 2026-10-30"` to cut the window) |
+| Which pack facts ranked forward returns here | `make signal-test` → `data/signal_test.md` (`ARGS="--as-of 2026-06-30"`) |
+| What the owner's sell-on-trend rule did historically | `make rule-replay` → `data/rule_replay.md` (`ARGS="--schedule daily --cost-bps 10"`) |
+| Whether the business layer ranked fund returns (trailing growth, SEC data) | `make business-test` → `data/business_test.md` |
 | Risk of the owner's current mix | `make holdings` (prints; network) |
 | The owner's rules applied to holdings | `make review` → `data/review.md` (`MIX="IBB=50,CASH=50" ARGS="--top 15"`) |
 | Base rate for a situation | `make base-rates WHEN="close_vs_sma200<0,sma50_above_sma200==1"` (`ARGS="--tickers SMH SOXX --period max"`) |
-| EDCA amounts under the owner's rule | `make edca PLAN="IBB=35,SKYY=35" BASE=300 STEP=150` (`ARGS=--replay` for DCA vs EDCA history) |
+| This month's EDCA (the owner's plan, following the review unless `on_blocked: buy`; take profit / buy-back reserve when the owner set levels) | `make edca` → `data/edca.md` + `analysis/edca/ledger.csv` (`ARGS=--replay` for DCA vs EDCA history and the owner's levels replayed from every start month) |
+| One-off EDCA amounts for weights typed in | `make edca PLAN="IBB=35,SKYY=35" BASE=300 STEP=150` |
 | Owner's watch conditions | `make watch` → `data/watch.md` (edit `config/watch.yaml`) |
 | Risk of weights the owner proposes | `make holdings MIX="SMH=30,SKYY=35,IBB=35"`; compare several: `ARGS='--mix "A=1" --mix "B=1,CASH=1"'` |
 | Verify the toolkit | `make check` (lint + typecheck + tests, offline) |
@@ -104,6 +110,16 @@ P/E floor catches large unit errors (KAP.IL: KZT EPS against a USD price gave a
 forward P/E of 0.03) but **not** small ones — a CNY EPS against a USD price is
 off ~7x and can pass. Eyeball a mismatched holding's P/E before leaning on it.
 
+**How much of the fund the numbers describe** changed on 2026-11-14: with
+`ALPHAVANTAGE_API_KEY` set the roll-up reads the heaviest 25 holdings
+(`lookthru_max_holdings`) instead of yfinance's ten. `weight_covered` went from
+34% to 65% for SKYY, 69% to 99% for SMH, 51% to 72% for IBB — and the business
+numbers moved with it: SKYY's consensus growth 23.8% → 14.1%, SMH's 45.8% → 32.8%,
+ARKG's 18.6% → 4.6%, URA's 10.0% → 20.5%. The top ten of a cap-weighted fund are
+its fastest growers. Funds whose full list is not cached yet (25 free calls a day)
+are still read to ten: check `n_holdings` before comparing two funds, and never
+compare these numbers with packs up to 2026-11-12.
+
 ### Three traps, all of which have already bitten
 
 1. **Always quote the median next to the weighted figure.** When they diverge,
@@ -138,15 +154,18 @@ The columns that carry the most information, and why:
 - `dist_from_252d_high`, `close_over_sma200` — extension. `+52%` over the SMA200
   is a very different entry than `+10%`.
 - `rrg_ratio` / `rrg_momentum` / `rrg_quadrant` — relative rotation vs the fund's
-  own benchmark. Quadrant names are geometric, not advice.
+  own benchmark. Quadrant names are geometric, not advice. In `make signal-test`
+  (2026-11-12) neither coordinate ranked 1-month forward returns (|t| < 0.5): use
+  the quadrant to describe, not to rank.
 - `ret_12_1` / `ret_12_1_over_vol` / `fip_id_12_1` — **momentum as the research
   measures it.** `ret_12_1` is the return from 12 months to 1 month ago (the
   latest month is skipped; it tends to reverse). `_over_vol` divides it by the
   window's annualised vol — a ratio, comparable across a 15%-vol and a 60%-vol
   fund. `fip_id_12_1` (Da, Gurun & Warachka 2014) says how the move arrived:
   negative = many small days in its direction (the kind that has persisted),
-  positive = a few big jumps (the kind that has not). External evidence, not yet
-  tested on this watchlist — quote it as context, not as a verdict.
+  positive = a few big jumps (the kind that has not). Tested on this watchlist
+  (`make signal-test`, 2026-11-12: rank IC -0.05 at 1 month, t -3.2, same sign in
+  both halves of the history): lower has been better. A tilt, not a verdict.
 - `nearest_fund_1y` / `nearest_fund_corr_1y` + **`correlation_1y.csv`** — return
   correlation between watchlist funds over 252 bars (a pair needs 126 shared
   days). Use it for the picks' pairwise correlations and their correlation with
@@ -165,6 +184,10 @@ The columns that carry the most information, and why:
   % changes of the yield level and are not comparable.
 - `pivots_below` / `pivots_above` + `atr14` — build entry and stop levels from
   these, not from round numbers.
+- `chandelier_stop` — a trailing reference level: highest high of the last 22 bars
+  minus 3 x ATR(22) (`chandelier` in run.yaml). It rises with new highs, so it shows
+  when a stop typed weeks ago has gone stale. A close below it means the fund gave
+  back 3 ATRs from its recent high. A fact for comparison, never the owner's rule.
 
 ---
 
@@ -192,6 +215,18 @@ The columns that carry the most information, and why:
   new brief and say what it shows — including when a stop you wrote was hit.
   With a dozen overlapping picks over weeks, any hit rate is noise. `horizon_elapsed: False` means the stated holding period has
   not run yet — say so before calling a pick wrong.
+  - `universe_pctile` / `excess_vs_universe` place each pick among the OTHER
+    ranking-universe funds over its own window (0.5 = the middle fund). This is the
+    selection measure: SPY flat while every thematic fund falls is a market effect,
+    a pick at the 10th percentile of its own universe is a selection miss.
+  - `ret_at_first_breach` / `ret_since_first_breach` split a pick at the first level
+    it broke: the second number is what the fund did afterwards (negative = leaving
+    at the level avoided that; positive = it was a whipsaw). Read them before
+    arguing that stops are too tight or too loose.
+  - `entry_prior_tercile` is the evidence prior the pick had on its base date (§3c).
+  - `p_beat_ref` / `p_upside_before_stop` are the probabilities the REPORT stated;
+    `beat_ref_at_horizon` / `upside_before_stop` resolve them, and the Calibration
+    block gives the Brier score (0.25 = what always saying 50% scores).
 - **`make holdings`** prints the owner's positions at the last close, each
   position's `risk_share` (share of the mix's variance; sums to 1), the mix's vol,
   max drawdown and worst 21-day return over the trailing common window, and the
@@ -203,14 +238,103 @@ The columns that carry the most information, and why:
   window. `CASH` is a zero-return slice. `%` or plain numbers; only proportions
   matter. If they ask for your opinion on weights, label it as opinion.
 - **`make review`** → `data/review.md` applies the owner's `config/target.yaml`
-  rules to `config/holdings.yaml`. Read warnings at the top first, especially a
-  stale holdings.yaml. Section 4 lists each position's rule-implied action
+  rules to `config/holdings.yaml`. **This is the portfolio-management page: which
+  position the rules sell, hold, add to, or keep waiting.** Read warnings at the top
+  first, especially a stale holdings.yaml. Then the **decision sheet**
+  (`## สรุป`): one row per position with `action`, `why` (the rule that fired),
+  `flip` (what a failed gate needs), `weight` now → after, `exit` (level and
+  distance), `prior`, `if_unfrozen` (what the gate rules would say about a frozen
+  position: a preview, not a trade) and `replace_with`. Under it: what changed
+  since the previous review (`data/review_history.json`).
+  `replace_with` lists the challengers that pass the owner's `replace_*` rules
+  (growth at least `slow_growth`, prior third, look-through quality, profitable
+  share, revision breadth, a different theme from what stays): Section 2 shows every challenger and the rule
+  it failed. They are named, never bought; no weight is invented. A pack without
+  `prior.csv` qualifies nobody (`prior_unknown`), and a challenger whose correlation
+  with a fund you keep is missing fails as `theme_unknown_vs_X`: a rule that cannot
+  be checked does not pass. `exit_if: {when:
+  close_below_chandelier}` is a trailing exit: the level is recomputed each day.
+  `gate_record` is the evidence behind any `gate_fail_trend` row: what the trend
+  gate did on that fund's own history next to holding it (`make rule-replay`).
+  With `auto_select: true` (the owner's setting since 2026-11-14) review first
+  rewrites target.yaml to the fresh selection: the first line of
+  `### ถ้าคัดใหม่วันนี้` says what moved (`target.yaml เปลี่ยนอัตโนมัติ: SKYY → IGV
+  (35%)`) and where each new level came from, or why it refused (stale pack, blank
+  holdings, old prices). Every swap is a row of `analysis/target_changes.csv`; quote
+  it when asked why the mix changed. A swapped-out fund that is held turns into a SELL.
+  `auto_min_edge` (0.04 since 2026-11-15) is the lead a rival needs over a fund already
+  in `targets`; the `incumbent` column marks who has that head start, and a line
+  `คงไว้ด้วยระยะกันสลับ` names a target that stayed although a rival led it. A target that
+  fails a gate or a `replace_*` rule is replaced whatever the lead.
+- **`make edca`** → `data/edca.md`: the monthly contribution plan. It runs
+  `make review` first, then for each fund of `config/edca.yaml` (or the weighted
+  targets of target.yaml) computes the Dunham-Friesen amount — its share of
+  `base`, plus its share of `step` after a down month, minus it after an up
+  month, from the last COMPLETED calendar month. The owner states the plan as
+  `monthly_range: [least, most]` in their own `currency` (base = the middle, step =
+  half the width, so the month's total stays inside the range); `est_shares` goes
+  through the day's exchange rate. `make edca BUDGET=6000` is a month with less
+  money: a rule total above the budget is scaled down, every fund alike.
+  `invest_now` is the rule's amount only where the review's row is HOLD or ADD;
+  otherwise it is `held_back` with the review's reason (`on_blocked: buy` ignores
+  the review). Read the top line first: `confirmed: false` means the owner has not
+  confirmed the currency and amounts, and nothing is written to the ledger.
+  `ARGS="--as-of 2026-10-31"` is a replay of a past month: it writes
+  `data/edca_asof_<date>.md`, never the ledger, and follows a review only if that
+  review is dated on or before the as-of date. Without an exchange rate `est_shares`
+  is blank, never a guess. `analysis/edca/ledger.csv` holds one block per buy month; the owner
+  records fills in `actual_usd` / `note`, which a rerun keeps. `est_shares` is an
+  estimate at the last completed close, not an order. A monthly scheduled task
+  (`portfolio-monthly-edca`) reruns it; say what it printed, do not add to it.
+  Since 2026-11-15 the plan is ALL IN AIS with `on_blocked: buy` (the page says when it
+  buys against the review). Optional `take_profit` / `deploy` blocks, the owner's
+  numbers, act on the last completed month-end close: a sale goes to a USD reserve in
+  the ledger (`kind`, `reserve_usd`), a deep drawdown spends part of it. Until the owner
+  types levels the page says "ยังไม่ได้ตั้ง"; do not suggest numbers as theirs. The
+  replay of their levels is evidence, not a tuner: quote it with its episode counts.
+- **`make business-test`** → `data/business_test.md`. Each fund's N-PORT holdings from
+  the day they were filed, each holding's reported revenue growth from its filing
+  deadline, against the fund's forward return. On 2026-11-14: 64 funds, 2019-12 to
+  2026-11, about 40 scored a day (13 foreign-heavy or bank funds never are):
+  - ranking: weight-averaged trailing growth had rank IC 0.00 at 1 month (t 0.0),
+    -0.03 at 3 months (t -0.5), -0.05 at 6 months (t -0.6); the two halves disagree in
+    sign. The weighted median and the 6-month change are no better (best t 0.9);
+  - as a gate: funds above `min_growth` (0) did not beat the rest (-0.4% a month,
+    t -0.4); above `slow_growth` (7%) they led by +0.5% a month, +1.1% a quarter, not
+    significant (t 1.0, 0.8).
+  So there is no evidence here that faster TRAILING revenue growth of the holdings
+  ranked these funds. It is not a test of the gate's own input (consensus for next
+  year has no free history), and its figure agrees with the pack's (`rev_growth_wt`,
+  rank correlation 0.65 with `rev_growth_lookthru` on the same day). Say both things
+  when the business metric is used to order funds, as the fresh selection does.
+- **`make rule-replay`** → `data/rule_replay.md`. The trend gate alone (close above
+  SMA200, no fresh death cross), decided weekly, traded one bar later, 5 bp a switch,
+  cash at 0%. On 2026-11-13, 60 funds with 5+ years:
+  - worst drawdown was shallower with the rule in 94% of funds (median 18 points);
+  - return was LOWER in 72% of funds (median -2.4% a year). It added return only in
+    the weakest third by long-run return (funds that went nowhere: URA, FCG, TAN,
+    MSOS); in the other two thirds it cost 2.1% and 4.5% a year and beat holding in
+    1 fund of 10;
+  - a 3-10% band around the SMA200 or a monthly schedule did not change this.
+  So a `gate_fail_trend` SELL or WAIT is drawdown insurance with a measured premium,
+  not a return rule. Say both numbers when quoting one, and say that the business
+  leg — the owner's priority — cannot be replayed at all. `on_trend_fail` /
+  `on_business_fail` in target.yaml let the owner give the two legs different
+  policies; `max_loss_per_position_pp` adds a weight cap from the exit distance
+  (`risk_cap_pct` in the loss-at-exit block). Both are off until the owner sets them. Section 4 lists each position's rule-implied action
   (HOLD / ADD / TRIM / SELL / WAIT / FROZEN, with USD and shares; FROZEN = the
   owner's `freeze: true`, no trade): it is the result of the owner's own rules, not
   advice. WAIT shows the condition it waits for. Options under SELL are listed, not
   chosen. Say so when quoting. When you update `config/holdings.yaml` from a broker
   screenshot, record `cash_usd` (uninvested USD) as well — without it every weight
   is computed as if cash were 0.
+- **Loss-at-exit block** (`make review`, Section 5 `### ถ้าราคาปิดหลุด exit_if`): per
+  position, the distance from the last close to the owner's `exit_if` level and the
+  points of the account lost if it is sold exactly there (`loss_at_exit_pp` at the
+  weight after the listed trades, `loss_at_target_pp` at the full target weight).
+  The lines under it add the bounded losses, and name what no exit rule covers: held
+  positions and targets without an `exit_if`. Arithmetic on the owner's rules; a gap
+  through a level loses more. `trail_ref` is the pack's `chandelier_stop`.
 - **Concentration block** (`make review`, Section 5 `### การกระจุกตัว`): funds with
   1y daily correlation >= `cluster_rho` are one theme; the block lists each theme's
   share of the account and ENB (effective number of independent bets; 1.0 = one bet).
@@ -230,6 +354,38 @@ The columns that carry the most information, and why:
   one. Survivorship-biased and short for thematic funds; it informs, it decides
   nothing.
 
+## 3c. Evidence prior and signal test — what the price facts are worth here
+
+- **`make signal-test`** → `data/signal_test.md`. On days one horizon apart since
+  2006, the ranking universe (watchlist minus leveraged rows and the `hedge` group)
+  is ranked on each price fact as it stood that day, and that rank is compared with
+  the rank of the next 1m / 3m / 6m return. Read `mean_ic`, `t_ic`, `n_periods` and
+  BOTH `ic_*_half` columns. On 2026-11-12:
+  - trend / momentum facts ranked forward returns: `dist_from_252d_high`,
+    `ret_12_1_over_vol`, `close_over_sma200` — IC +0.06 to +0.14, t 2.0 to 3.9,
+    positive in both halves;
+  - `ann_vol_1y` ranked them the WRONG way (IC -0.05 to -0.12, t about -2.5): the
+    most volatile funds returned less, not more;
+  - RRG coordinates carried nothing at 1 month.
+  Re-run before quoting. Survivorship-biased (today's funds), about 45 rows tested
+  at once, and an IC near 0.1 tilts the odds across many picks — it calls no winner.
+  Fundamentals and volume facts are NOT tested (no history).
+- **`prior.md` / `prior.csv`** in each full pack: each fund's percentile on
+  `prior_signals` (config/run.yaml) and its third (`prior_tercile`). The same
+  composite is the `prior` row of the signal test (2026-11-12: IC +0.07 / +0.11 /
+  +0.12 at 1m / 3m / 6m; top third minus bottom third about 1.5 points a quarter,
+  t 1.6). How to use it:
+  1. Business demand still leads — the prior sees price history and nothing else.
+  2. A pick in the **bottom third** says so in the REPORT, names the demand evidence
+     that outweighs it, and carries a lower stated probability.
+  3. Between two candidates equal on demand, prefer the higher prior.
+  4. A top-third rank is not a reason to buy. 12 of the 18 picks recorded up to
+     2026-11-08 were top-third on their base date and, measured on 2026-11-11, had
+     averaged 3.6 points BELOW the universe median: momentum reverses, sometimes
+     for months. Entry levels, stops and size still do their own work.
+- Leveraged long funds show their underlying's rank (`prior_via`); hedges, inverse
+  funds and funds with under a year of history have none (`prior_note`).
+
 ### Macro: watch the per-row `as_of`
 
 `macro.csv` carries an `as_of` column **per proxy**, and they do not always agree —
@@ -245,12 +401,13 @@ This is the important section. Do not silently omit these — state them.
 
 | Gap | Status | How to fill it |
 |---|---|---|
-| **Fund flows** | No source reachable from code. `yfinance.get_shares_full()` returns `None`; Massive `etf-global/fund-flows` returns **403**; FMP `etfAndMutualFunds` is **plan-gated**. | WebSearch for `"<TICKER> ETF net flows"` (etf.com, VettaFi, etfdb). **Direct WebFetch of etf.com and etfdb.com returns HTTP 403** — the numbers surface only through search snippets, which blend providers and as-of dates. Say that when you quote them. |
+| **Fund flows** | In code since 2026-11-14, official but slow: `flows.csv` in the pack (SEC N-PORT, `src/edgar.py`) gives net sales minus redemptions over a quarter in USD and as a share of net assets, with `flow_report_date` one to five months back. 69 of 74 funds. Nothing fresher is reachable: `yfinance.get_shares_full()` returns `None`; Massive `etf-global/fund-flows` → **403**; FMP is plan-gated; etf.com / etfdb.com → 403 on direct fetch. | Quote `flows.csv` with its report date. Read heavy inflows as crowding, not confirmation (Brown, Davies & Ringgenberg 2021). For this month's flows only search snippets exist (they blend providers and dates): say so. |
 | **Vendor ETF multiples** | Not obtainable. | Use `fundamentals.csv` (constituent roll-up) and label it as your own construction. The issuer's own fund page (e.g. globalxetfs.com) often publishes a headline P/E — and it can differ a lot from the constituent roll-up, because methodologies differ on loss-makers. Quote the range, not one number. |
 | **Analyst estimate revisions** | Partly in code since 2026-10-05: `est_*` columns in `fundamentals.csv` (yfinance earningsTrend — consensus today and 90 days ago, 30-day revision counts). Today-only per fetch; a `--as-of` pack has them only from a snapshot that collected them. History is being built: `make snapshot` (weekly) records them, with ETF assets, under `analysis/snapshots/<date>/` — usable as a revision series after ~8–12 weekly snapshots; fewer than that, say so. No price targets or ratings. | `analysis/snapshots/` for the weekly history; FMP `analyst` per constituent, or WebSearch, for anything beyond that. |
 | **Inflation Breakevens / Fed Funds / M2 / Credit Spread** | Resolved via FRED (`src/fred.py`). | Official FRED series are included directly in `make macro` and `macro.csv` (DFF, M2SL, T10YIE, T5YIE, STLFSI4, BAMLH0A0HYM2). **In `--as-of` packs:** observations are held back until their release lag has passed (`fred_release_lag_bdays`), but values are the latest revision, not the vintage known on that date. For headline CPI/PCE point prints and FOMC calendar, use WebSearch or FMP `economics`. |
 | **Real-time / latest quote** | yfinance daily bars can lag a session. | **Massive** `/v2/aggs/ticker/{T}/range/1/day/{from}/{to}` is authoritative and has been a full day ahead of yfinance. Always cross-check the last close before quoting a price. |
-| **Dated catalysts** | None. | WebSearch. Demand a *date* — "strong secular demand" is not a catalyst. |
+| **Dated catalysts** | Earnings dates in code since 2026-11-14: `catalysts.csv` in the pack (Finnhub calendar, `FINNHUB_API_KEY`) gives, per fund, the weight of its holdings reporting within 7 / 14 / 30 days and the first names with dates. Only holdings in `constituents.csv`, US listings; the calendar does not say whether a date is confirmed. Nothing else is covered (FDA dates, FOMC, product events). | `catalysts.csv` for earnings; WebSearch for the rest. Demand a *date* — "strong secular demand" is not a catalyst. |
+| **Analyst rating direction** | `analyst_trends.csv` in the pack (Finnhub `stock/recommendation`): per fund, the weighted change in its holdings' mean rating over about three months (`rec_chg_3m_wt`), the shares upgraded / downgraded, and `rec_cov` (weight described). The cache fills over several runs (300 new companies a run). | Read the change with `rec_cov` beside it; the level (`rec_score_wt`) is not a signal (Womack 1996; Jegadeesh et al. 2004). |
 
 ### MCP tool status (verified 2026-08-29/30 — re-verify if a call fails)
 
@@ -289,6 +446,13 @@ fetches the live 3M bill; set a decimal to pin it).
   concrete failure reasons per pick, each mapped to an invalidation line or a
   watch condition. Evidence for it is modest (it surfaces more reasons and cuts
   overconfidence; Veinott, Klein & Wiggins 2010), and it costs one paragraph.
+- **State two probabilities per pick** and record them in `picks.json`:
+  `p_beat_ref` (beats SPY at the short end of the horizon) and
+  `p_upside_before_stop` (the low end of the upside range is reached before any
+  level breaks). Start from the base rate (`make base-rates`, `share_positive`) and
+  the prior's third, then adjust; a number above 0.6 needs a reason you can name.
+  Without a stated probability the ledger can never say whether the confidence
+  was earned.
 - **Record your picks** in `picks.json` next to the REPORT, with price levels you
   would actually act on — the ledger is how the next brief learns anything.
   `make check-picks` validates every ledger offline (types, ranges, dates, duplicates).

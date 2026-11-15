@@ -948,6 +948,10 @@ def _sample_actions():
 
 @pytest.fixture
 def sample_inputs():
+    return _md_inputs()
+
+
+def _md_inputs():
     gates = pd.DataFrame(
         {"verdict": ["FAIL", "PASS"], "close_vs_sma200": [-0.1, 0.05]},
         index=pd.Index(["URAA", "AIS"], name="ticker"),
@@ -1256,7 +1260,11 @@ def test_main_sell_path_lists_options(cli_env):
     rc, md = _run(tmp_path, t, h)
     assert rc == 0
     text = md.read_text()
-    assert "SELL" in text and "options, not chosen: CHAL" in text
+    # this pack has no prior.csv and no profitable / breadth columns: CHAL passes both
+    # gates but cannot pass the owner's replace_* rules, and the report says which
+    assert "SELL" in text and "HELD: ไม่มีตัวท้าชิงที่ผ่านกฎ replace ของคุณ" in text
+    chal = next(ln for ln in _section(text, 2) if ln.startswith("| CHAL |") and "False" in ln)
+    assert "prior_unknown" in chal and "profitable_unknown" in chal
 
 
 def test_main_mix_only_ticker_is_downloaded(cli_env):
@@ -1382,8 +1390,10 @@ def test_golden_spec_worked_example(golden_md):
     assert uraa["action"] == "SELL"
     assert {"not_in_target", "gate_fail_trend"} <= set(uraa["reasons"].split(", "))
     assert uraa["trade_shares"] == "-113.2021985 (all)" and uraa["to_pct"] == "0.00"
-    opts = [ln for ln in md.splitlines() if ln.startswith("URAA: options, not chosen: ")]
-    assert len(opts) == 1 and "none passing" not in opts[0]
+    # the 11-08 pack predates prior.csv, so no challenger can meet replace_prior_min
+    opts = [ln for ln in md.splitlines() if ln.startswith("URAA: ")]
+    assert opts == ["URAA: ไม่มีตัวท้าชิงที่ผ่านกฎ replace ของคุณ (ดูเหตุผลในข้อ 2)"]
+    assert "prior_unknown" in "\n".join(_section(md, 2))
     assert s4["TTXU"]["action"] == "FROZEN" and s4["AIS"]["action"] == "FROZEN"
     assert s4["IBB"]["action"] == "WAIT"
     assert s4["IBB"]["reasons"] == "waiting: close_below 212.00 (now +0.8%)"
@@ -2039,9 +2049,12 @@ def test_main_theme_cap_end_to_end(cli_env):
     assert float(drift.split("|")[3]) == pytest.approx(45.0)  # 100 - (35 + 20)
     sec5 = "\n".join(_section(text, 5))
     assert "### การกระจุกตัว" in sec5
-    rule_part = sec5.split("**rule-implied**")[1]
+    # the concentration block only: the loss-at-exit block after it lists waiting targets too
+    rule_part = sec5.split("**rule-implied**")[1].split("### ถ้าราคาปิดหลุด exit_if")[0]
     assert "| AAA | 35.0 |" in rule_part and "| CCC | 20.0 |" in rule_part
     assert "BBB" not in rule_part  # waits: weight 0, not in the implied mix
+    exit_part = sec5.split("### ถ้าราคาปิดหลุด exit_if")[1]
+    assert "| BBB | 0.000 | 30.000 |" in exit_part  # waiting: no weight now, its target shown
     assert any(ln.startswith("- **BBB:") and "50%" in ln for ln in text.splitlines())
 
 
@@ -2058,3 +2071,1329 @@ def test_main_theme_cap_warn_mode_keeps_add_and_notes(cli_env):
     assert "รวม ADD AAA, BBB; on_cluster_cap: warn" in note and "ถืออยู่แล้ว" not in note
     sec5 = "\n".join(_section(text, 5))
     assert "| 0 | AAA, BBB | 65.0 |" in sec5.split("**rule-implied**")[1]
+
+
+# ------------------------------------------------------------------ loss at exit
+def _stop_actions():
+    cols = ["target_pct", "to_pct", "action"]
+    rows = {
+        "IBB": [35.0, 35.0, "HOLD"],  # held at target, has a stop
+        "SKYY": [35.0, 0.0, "WAIT"],  # not entered yet, has a stop
+        "SMH": [30.0, 30.0, "HOLD"],  # exit on the SMA200
+        "AIS": [np.nan, 12.0, "FROZEN"],  # held, no exit rule
+        "CASH": [np.nan, 23.0, None],
+    }
+    return pd.DataFrame.from_dict(rows, orient="index", columns=cols).rename_axis("ticker")
+
+
+def _exit(level, when="close_below"):
+    return {"met": False, "distance": None, "level": level, "error": None, "when": when}
+
+
+_STOP_CONDS = {
+    ("IBB", "exit_if"): _exit(196.04),
+    ("IBB", "wait_for"): _exit(212.0),  # an entry condition is not a floor
+    ("SKYY", "exit_if"): _exit(135.23),
+    ("SMH", "exit_if"): _exit(500.0, "close_below_sma200"),
+}
+_STOP_PRICES = {"IBB": 210.0, "SKYY": 146.45, "SMH": 550.0, "AIS": 70.0}
+
+
+def test_stop_risk_is_weight_times_the_distance_to_the_exit_level():
+    t = rv.stop_risk(_stop_actions(), _STOP_CONDS, _STOP_PRICES)
+    assert list(t.index) == ["IBB", "SKYY", "SMH", "AIS"]  # no CASH row
+    assert t.loc["IBB", "dist_to_exit"] == pytest.approx(196.04 / 210 - 1)
+    assert t.loc["IBB", "loss_at_exit_pp"] == pytest.approx(35 * (196.04 / 210 - 1))
+    assert t.loc["SMH", "exit_level"] == 500.0  # the SMA200 level the condition resolved to
+    assert t.loc["SMH", "loss_at_exit_pp"] == pytest.approx(30 * (500 / 550 - 1))
+
+
+def test_a_sleeve_not_entered_yet_risks_nothing_now_but_shows_its_full_size():
+    t = rv.stop_risk(_stop_actions(), _STOP_CONDS, _STOP_PRICES)
+    assert t.loc["SKYY", "loss_at_exit_pp"] == 0.0
+    assert not np.signbit(t.loc["SKYY", "loss_at_exit_pp"])  # never printed as "-0.000"
+    assert t.loc["SKYY", "loss_at_target_pp"] == pytest.approx(35 * (135.23 / 146.45 - 1))
+
+
+def test_a_position_without_an_exit_rule_is_named_not_given_a_loss():
+    t = rv.stop_risk(_stop_actions(), _STOP_CONDS, _STOP_PRICES)
+    assert t.loc["AIS", "note"] == "no_exit_rule"
+    assert pd.isna(t.loc["AIS", "exit_level"]) and pd.isna(t.loc["AIS", "loss_at_exit_pp"])
+
+
+def test_an_exit_level_already_reached_adds_no_further_loss():
+    prices = {**_STOP_PRICES, "IBB": 190.0}  # closed below the 196.04 stop
+    t = rv.stop_risk(_stop_actions(), _STOP_CONDS, prices)
+    assert t.loc["IBB", "loss_at_exit_pp"] == 0.0 and t.loc["IBB", "note"] == "exit_level_reached"
+
+
+@pytest.mark.parametrize("when", ["close_above", "breadth_below"])
+def test_an_exit_that_is_not_a_price_floor_is_not_treated_as_one(when):
+    conds = {**_STOP_CONDS, ("IBB", "exit_if"): _exit(196.04, when)}
+    t = rv.stop_risk(_stop_actions(), conds, _STOP_PRICES)
+    assert t.loc["IBB", "note"] == "exit_not_a_price_floor" and pd.isna(t.loc["IBB", "exit_level"])
+
+
+def test_stop_risk_shows_the_pack_trailing_level_beside_the_owner_exit():
+    t = rv.stop_risk(_stop_actions(), _STOP_CONDS, _STOP_PRICES, trail={"IBB": 201.5})
+    assert t.loc["IBB", "trail_ref"] == 201.5 and pd.isna(t.loc["SKYY", "trail_ref"])
+
+
+def test_stop_risk_totals_split_bounded_and_unbounded_weight():
+    tot = rv.stop_risk_totals(rv.stop_risk(_stop_actions(), _STOP_CONDS, _STOP_PRICES))
+    now = 35 * (196.04 / 210 - 1) + 30 * (500 / 550 - 1)
+    assert tot["loss_at_exit_pp"] == pytest.approx(now)
+    assert tot["loss_at_target_pp"] == pytest.approx(now + 35 * (135.23 / 146.45 - 1))
+    assert tot["bounded_pct"] == pytest.approx(65.0)
+    assert tot["unbounded_pct"] == pytest.approx(12.0) and tot["unbounded"] == ["AIS"]
+    assert tot["targets_without_exit"] == []
+
+
+def test_a_target_without_an_exit_rule_is_named_even_before_it_is_entered():
+    act = _stop_actions()
+    act.loc["SMH", "to_pct"] = 0.0  # targeted at 30%, still waiting
+    conds = {k: v for k, v in _STOP_CONDS.items() if k[0] != "SMH"}
+    table = rv.stop_risk(act, conds, _STOP_PRICES)
+    tot = rv.stop_risk_totals(table)
+    assert tot["targets_without_exit"] == ["SMH (30.0%)"] and tot["unbounded"] == ["AIS"]
+    md = rv.review_md(**_md_inputs(), stop_risk=table)
+    assert "เป้าที่ยังไม่มี exit_if: SMH (30.0%)" in md
+
+
+def test_stop_risk_of_an_all_cash_account_is_empty():
+    act = _stop_actions().loc[["CASH"]]
+    t = rv.stop_risk(act, {}, {})
+    assert t.empty and rv.stop_risk_totals(t)["loss_at_exit_pp"] == 0.0
+
+
+def test_review_md_shows_the_loss_at_exit_block_with_totals(sample_inputs):
+    table = rv.stop_risk(_stop_actions(), _STOP_CONDS, _STOP_PRICES)
+    md = rv.review_md(**sample_inputs, stop_risk=table)
+    assert "### ถ้าราคาปิดหลุด exit_if" in md
+    assert md.index("### ถ้าราคาปิดหลุด exit_if") > md.index("## 5.")
+    assert "ไม่มี exit_if: 12.0% ของบัญชี (AIS)" in md
+    assert "-5.05" in md  # 35 x -6.65% + 30 x -9.09% = -5.05 points of the account
+    assert "### ถ้าราคาปิดหลุด exit_if" not in rv.review_md(**sample_inputs)
+
+
+def test_main_reports_loss_at_exit_for_the_owner_rules(cli_env):
+    tmp_path, root = cli_env
+    t, h = _cli_files(tmp_path)
+    t.write_text(
+        "targets:\n- {ticker: AAA, weight: 60, exit_if: {when: close_below, level: 18.0}}\n"
+    )
+    rc, md = _run(tmp_path, t, h)
+    text = md.read_text()
+    assert rc == 0 and "### ถ้าราคาปิดหลุด exit_if" in text
+    row = next(ln for ln in _section(text, 5) if ln.startswith("| AAA |") and "18.000" in ln)
+    assert "-0.100" in row  # last close 20 -> 18
+
+
+# ------------------------------------------------------------------ trailing exit
+def _flat_bars(tickers, period=None):
+    close = _fake_closes(tickers, period)
+    return close + 0.5, close - 0.5
+
+
+def test_target_accepts_a_trailing_exit_without_a_level(tmp_path):
+    f = tmp_path / "t.yaml"
+    f.write_text("targets:\n- {ticker: AAA, weight: 60, exit_if: {when: close_below_chandelier}}\n")
+    row = rv.load_target(f).rows[0]
+    assert row.exit_if == {
+        "ticker": "AAA", "when": "close_below_chandelier", "level": None, "note": "exit_if"
+    }  # fmt: skip
+
+
+def test_trailing_exit_resolves_to_a_level_and_bounds_the_loss():
+    closes = _fake_closes(["AAA"], None)
+    highs, lows = _flat_bars(["AAA"])
+    row = rv.TargetRow("AAA", 60.0, False, None, {
+        "ticker": "AAA", "when": "close_below_chandelier", "level": None, "note": "exit_if"
+    })  # fmt: skip
+    target = rv.Target(None, rv.Rules(), [row])
+    conds = rv.evaluate_conditions(target, closes, None, None, highs=highs, lows=lows)
+    e = conds[("AAA", "exit_if")]
+    assert e["met"] is False and e["level"] == pytest.approx(17.5)  # 20.5 high - 3 x ATR 1.0
+    act = pd.DataFrame(
+        {"target_pct": [60.0], "to_pct": [60.0]}, index=pd.Index(["AAA"], name="ticker")
+    )
+    risk = rv.stop_risk(act, conds, {"AAA": 20.0})
+    assert risk.loc["AAA", "loss_at_exit_pp"] == pytest.approx(60 * (17.5 / 20 - 1))
+
+
+def test_main_fetches_high_low_only_for_a_trailing_exit(cli_env, monkeypatch):
+    tmp_path, root = cli_env
+    t, h = _cli_files(tmp_path)
+    calls = []
+
+    def fake_high_low(tickers, period):
+        calls.append(list(tickers))
+        return _flat_bars(tickers)
+
+    monkeypatch.setattr(rv, "_download_high_low", fake_high_low)
+    rc, md = _run(tmp_path, t, h)  # no trailing exit in the target file
+    assert rc == 0 and calls == []
+
+    t.write_text("targets:\n- {ticker: AAA, weight: 60, exit_if: {when: close_below_chandelier}}\n")
+    rc, md = _run(tmp_path, t, h)
+    text = md.read_text()
+    assert rc == 0 and calls == [["AAA"]]
+    row = next(ln for ln in _section(text, 5) if ln.startswith("| AAA |") and "17.500" in ln)
+    assert "-0.125" in row
+
+
+# ------------------------------------------------------------------ replacement rule
+def _cands(**rows):  # ticker -> (metric, lookthru_quality, breadth, profitable), best metric first
+    ranked = pd.DataFrame(
+        [{"metric": m, "lookthru_quality": q, "breadth": b} for m, q, b, _ in rows.values()],
+        index=pd.Index(list(rows), name="ticker"),
+    )
+    gates = {t: {"business": {"profitable": p}} for t, (_, _, _, p) in rows.items()}
+    return ranked, gates
+
+
+_GOOD = (0.20, "ok", 0.8, 0.9)
+
+
+def test_a_challenger_meeting_every_replacement_rule_qualifies_in_metric_order():
+    ranked, gates = _cands(AAA=_GOOD, BBB=(0.10, "weak", 0.6, 0.6))
+    corr = _corr({("AAA", "BBB"): 0.2}, ["AAA", "BBB"])
+    out = rv.replacements(ranked, gates, rv.Rules(), {"AAA": "top", "BBB": "middle"}, corr, [])
+    assert list(out.index) == ["AAA", "BBB"] and out["qualifies"].all()
+    assert (out["why_not"] == "").all() and out.loc["BBB", "prior"] == "middle"
+    assert rv.qualified(out) == ["AAA", "BBB"]
+
+
+@pytest.mark.parametrize(
+    "row,prior,reason",
+    [
+        (_GOOD, "bottom", "prior_bottom"),
+        (_GOOD, None, "prior_unknown"),
+        ((0.2, "unreliable", 0.8, 0.9), "top", "lookthru_unreliable"),
+        ((0.2, None, 0.8, 0.9), "top", "lookthru_unknown"),
+        ((0.2, "ok", 0.8, 0.1), "top", "profitable_low"),
+        ((0.2, "ok", 0.8, None), "top", "profitable_unknown"),
+        ((0.2, "ok", 0.2, 0.9), "top", "breadth_low"),
+        ((0.2, "ok", None, 0.9), "top", "breadth_unknown"),
+    ],
+)
+def test_each_replacement_rule_excludes_and_says_why(row, prior, reason):
+    ranked, gates = _cands(AAA=row)
+    priors = {} if prior is None else {"AAA": prior}
+    out = rv.replacements(ranked, gates, rv.Rules(), priors, None, [])
+    assert not out.loc["AAA", "qualifies"] and out.loc["AAA", "why_not"] == reason
+    assert rv.qualified(out) == []
+
+
+def test_every_failed_rule_is_listed():
+    ranked, gates = _cands(AAA=(0.2, "unreliable", 0.1, 0.1))
+    out = rv.replacements(ranked, gates, rv.Rules(), {"AAA": "bottom"}, None, [])
+    assert (
+        out.loc["AAA", "why_not"]
+        == "prior_bottom, lookthru_unreliable, profitable_low, breadth_low"
+    )
+
+
+def test_a_replacement_must_be_a_different_theme_from_what_stays_in_the_mix():
+    ranked, gates = _cands(AAA=_GOOD, BBB=_GOOD)
+    corr = _corr({("AAA", "KEPT"): 0.85, ("BBB", "KEPT"): 0.30}, ["AAA", "BBB", "KEPT"])
+    priors = {"AAA": "top", "BBB": "top"}
+    out = rv.replacements(ranked, gates, rv.Rules(), priors, corr, ["KEPT"])
+    assert out.loc["AAA", "why_not"] == "same_theme_as_KEPT" and rv.qualified(out) == ["BBB"]
+
+
+def test_two_replacements_of_one_theme_count_once_and_a_rejected_fund_blocks_nobody():
+    ranked, gates = _cands(BAD=(0.3, "unreliable", 0.8, 0.9), AAA=_GOOD, BBB=_GOOD, CCC=_GOOD)
+    names = ["BAD", "AAA", "BBB", "CCC"]
+    corr = _corr({("BAD", "AAA"): 0.95, ("AAA", "BBB"): 0.9, ("AAA", "CCC"): 0.1}, names)
+    priors = dict.fromkeys(names, "top")
+    out = rv.replacements(ranked, gates, rv.Rules(), priors, corr, [])
+    assert out.loc["AAA", "qualifies"]  # BAD did not qualify, so it does not hold the theme
+    assert out.loc["BBB", "why_not"] == "same_theme_as_AAA"
+    assert rv.qualified(out) == ["AAA", "CCC"]
+
+
+def test_replacement_rules_can_be_switched_off_one_by_one():
+    ranked, gates = _cands(AAA=(0.2, "unreliable", None, None))
+    corr = _corr({("AAA", "KEPT"): 0.9}, ["AAA", "KEPT"])
+    loose = rv.Rules(
+        replace_prior_min="any",
+        replace_lookthru_min="any",
+        replace_min_profitable=0.0,
+        replace_min_breadth=0.0,
+        replace_other_cluster=False,
+    )
+    out = rv.replacements(ranked, gates, loose, {}, corr, ["KEPT"])
+    assert out.loc["AAA", "qualifies"]
+
+
+def test_prior_min_top_excludes_the_middle_third():
+    ranked, gates = _cands(AAA=_GOOD)
+    out = rv.replacements(
+        ranked, gates, rv.Rules(replace_prior_min="top"), {"AAA": "middle"}, None, []
+    )
+    assert out.loc["AAA", "why_not"] == "prior_middle"
+
+
+def test_no_challengers_gives_an_empty_table_with_its_columns():
+    ranked, gates = _cands()
+    out = rv.replacements(ranked, gates, rv.Rules(), {}, None, [])
+    assert out.empty and list(out.columns) == rv.REPLACEMENT_COLS
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "replace_prior_min: best",
+        "replace_lookthru_min: fine",
+        "replace_min_profitable: 1.5",
+        "replace_min_breadth: -0.1",
+        "replace_other_cluster: maybe",
+    ],
+)
+def test_replacement_rules_are_validated(tmp_path, bad):
+    f = tmp_path / "t.yaml"
+    f.write_text(f"rules:\n  {bad}\ntargets: []\n")
+    with pytest.raises(ValueError):
+        rv.load_target(f)
+
+
+def test_review_md_names_the_rule_qualified_replacements(sample_inputs):
+    ranked, gates = _cands(PHO=_GOOD, IGV=(0.3, "ok", 0.8, 0.9))
+    corr = _corr({("IGV", "SKYY"): 0.91}, ["PHO", "IGV", "SKYY"])
+    table = rv.replacements(ranked, gates, rv.Rules(), {"PHO": "top", "IGV": "top"}, corr, ["SKYY"])
+    md = rv.review_md(**sample_inputs, replacements=table)
+    assert "### ตัวแทนตามกฎ replace ของคุณ" in md and "same_theme_as_SKYY" in md
+    assert "URAA: ตัวแทนตามกฎของคุณ: PHO" in md
+    assert "options, not chosen" not in md  # the rule's list replaces the unfiltered one
+
+
+def test_review_md_says_so_when_no_challenger_meets_the_rule(sample_inputs):
+    ranked, gates = _cands(IGV=(0.3, "unreliable", 0.8, 0.9))
+    table = rv.replacements(ranked, gates, rv.Rules(), {"IGV": "top"}, None, [])
+    md = rv.review_md(**sample_inputs, replacements=table)
+    assert "URAA: ไม่มีตัวท้าชิงที่ผ่านกฎ replace ของคุณ" in md
+
+
+# ------------------------------------------------------------------ frozen preview
+def test_frozen_preview_follows_the_gate_policy_as_if_it_were_a_target():
+    rules = rv.Rules()  # on_gate_fail: cash, on_unknown: keep
+    assert rv.frozen_preview(_gate("pass"), rules) == "HOLD"
+    assert rv.frozen_preview(_gate("fail", ["gate_fail_trend"]), rules) == "SELL: gate_fail_trend"
+    assert rv.frozen_preview(_gate("unknown"), rules) == "HOLD: gate_unknown"
+    assert rv.frozen_preview(None, rules) == "HOLD: gate_unknown"
+
+
+def test_frozen_preview_respects_keep_and_cash_overrides():
+    fail = _gate("fail", ["gate_fail_business", "gate_fail_trend"])
+    keep = rv.Rules(on_gate_fail="keep")
+    assert rv.frozen_preview(fail, keep) == "HOLD: gate_fail_business, gate_fail_trend (keep)"
+    assert rv.frozen_preview(_gate("unknown"), rv.Rules(on_unknown="cash")) == "SELL: gate_unknown"
+    row = rv.TargetRow("X", None, True, on_gate_fail="keep")  # the row's own policy wins
+    assert rv.frozen_preview(fail, rv.Rules(), row).startswith("HOLD")
+
+
+def test_frozen_preview_sells_when_its_exit_is_met():
+    assert rv.frozen_preview(_gate("pass"), rv.Rules(), exit_met=True) == "SELL: stop_hit"
+
+
+# ------------------------------------------------------------------ changes since last review
+def test_action_changes_lists_only_what_moved():
+    prev = {"AAA": "WAIT", "BBB": "HOLD", "CCC": "HOLD", "OLD": "SELL"}
+    now = {"AAA": "ADD", "BBB": "HOLD", "CCC": "SELL", "NEW": "WAIT"}
+    assert rv.action_changes(prev, now) == [
+        "AAA: WAIT → ADD",
+        "CCC: HOLD → SELL",
+        "NEW: (ใหม่) → WAIT",
+        "OLD: SELL → (ไม่อยู่ในตารางแล้ว)",
+    ]
+    assert rv.action_changes(prev, prev) == []
+
+
+def test_history_round_trip_keeps_the_latest_entries(tmp_path):
+    path = tmp_path / "review_history.json"
+    assert rv.load_history(path) == {}
+    hist = {}
+    for day in ("2026-11-01", "2026-11-08", "2026-11-15"):
+        hist = rv.save_history(path, hist, day, {"AAA": "HOLD"}, keep=2)
+    assert list(rv.load_history(path)) == ["2026-11-08", "2026-11-15"]
+
+
+def test_previous_actions_is_the_latest_run_on_an_earlier_price_date():
+    hist = {"2026-11-01": {"AAA": "WAIT"}, "2026-11-08": {"AAA": "ADD"}}
+    assert rv.previous_actions(hist, "2026-11-11") == ("2026-11-08", {"AAA": "ADD"})
+    assert rv.previous_actions(hist, "2026-11-08") == ("2026-11-01", {"AAA": "WAIT"})  # a rerun
+    assert rv.previous_actions(hist, "2026-11-01") == (None, None)
+    assert rv.previous_actions({}, "2026-11-11") == (None, None)
+
+
+def test_an_unreadable_history_file_counts_as_no_history(tmp_path):
+    path = tmp_path / "review_history.json"
+    path.write_text("{not json")
+    assert rv.load_history(path) == {}
+    path.write_text('["a list"]')
+    assert rv.load_history(path) == {}
+
+
+# ------------------------------------------------------------------ decision sheet
+def _decision_inputs():
+    act = _sample_actions()  # URAA SELL, AIS FROZEN, IBB WAIT, CASH
+    target = rv.Target(
+        None,
+        rv.Rules(),
+        [
+            rv.TargetRow("AIS", None, True),
+            rv.TargetRow("IBB", 35.0, False, _WAIT | {"ticker": "IBB"}, _STOP | {"ticker": "IBB"}),
+        ],
+    )
+    gates = {
+        "URAA": {**_gate("fail", ["gate_fail_trend"]), "trend": {"flip": "close > 30.25 (SMA200)"}},
+        "AIS": {**_gate("fail", ["gate_fail_trend"]), "trend": {"flip": "close > 62.45 (SMA200)"}},
+        "IBB": _gate("pass"),
+    }
+    conds = {
+        ("IBB", "wait_for"): {
+            "met": False, "distance": 0.029, "level": 212.0, "error": None, "when": "close_below"
+        },
+        ("IBB", "exit_if"): _exit(196.04),
+    }  # fmt: skip
+    stop = rv.stop_risk(act, conds, {"URAA": 14.13, "AIS": 57.35, "IBB": 218.14})
+    prior = {"URAA": "bottom", "AIS": "middle", "IBB": "top"}
+    return dict(act=act, conds=conds, gates=gates, stop=stop, prior=prior, target=target)
+
+
+def test_decision_sheet_has_one_row_per_position_and_no_cash():
+    sheet = rv.decision_sheet(**_decision_inputs(), replacement_names=["PHO", "IHI"])
+    assert list(sheet.index) == ["URAA", "AIS", "IBB"] and list(sheet.columns) == rv.DECISION_COLS
+    assert list(sheet["action"]) == ["SELL", "FROZEN", "WAIT"]
+
+
+def test_decision_sheet_says_why_and_what_would_change_it():
+    sheet = rv.decision_sheet(**_decision_inputs(), replacement_names=["PHO", "IHI"])
+    assert sheet.loc["URAA", "why"] == "not_in_target, gate_fail_trend"
+    assert sheet.loc["URAA", "flip"] == "close > 30.25 (SMA200)"
+    assert sheet.loc["IBB", "why"] == "waiting: close_below 212.00 (now +2.9%)"
+    assert (
+        sheet.loc["IBB", "flip"] == ""
+    )  # a waiting target that passes its gate has nothing to flip
+
+
+def test_decision_sheet_shows_weights_exit_prior_preview_and_replacement():
+    sheet = rv.decision_sheet(**_decision_inputs(), replacement_names=["PHO", "IHI"])
+    assert sheet.loc["URAA", "weight"] == "20.0 → 0.0"
+    assert sheet.loc["IBB", "weight"] == "0.0 → 0.0 (เป้า 35.0)"
+    assert sheet.loc["IBB", "exit"] == "196.04 (-10.1%)"
+    assert sheet.loc["AIS", "exit"] == "no_exit_rule"
+    assert sheet.loc["URAA", "exit"] == ""  # sold: nothing left to protect
+    assert list(sheet["prior"]) == ["bottom", "middle", "top"]
+    assert sheet.loc["AIS", "if_unfrozen"] == "SELL: gate_fail_trend"
+    assert sheet.loc["URAA", "if_unfrozen"] == "" and sheet.loc["IBB", "if_unfrozen"] == ""
+    assert (
+        sheet.loc["URAA", "replace_with"] == "PHO, IHI" and sheet.loc["IBB", "replace_with"] == ""
+    )
+
+
+def test_decision_sheet_without_a_qualified_replacement_or_a_prior_says_so():
+    inputs = _decision_inputs() | {"prior": None}
+    sheet = rv.decision_sheet(**inputs, replacement_names=[])
+    assert sheet.loc["URAA", "replace_with"] == "ไม่มีตัวผ่านกฎ" and (sheet["prior"] == "").all()
+
+
+def test_review_md_puts_the_decision_sheet_and_changes_before_section_1(sample_inputs):
+    sheet = rv.decision_sheet(**_decision_inputs(), replacement_names=["PHO"])
+    md = rv.review_md(
+        **sample_inputs,
+        decisions=sheet,
+        changes=["IBB: WAIT → ADD"],
+        changes_since="2026-11-06",
+    )
+    top = md.split("## 1.")[0]
+    assert "## สรุป: กฎของคุณให้ผลอะไรกับแต่ละกอง" in top and "| URAA | SELL |" in top
+    assert "เปลี่ยนจากรอบก่อน (ราคา 2026-11-06)" in top and "- IBB: WAIT → ADD" in top
+    assert "## สรุป" not in rv.review_md(**sample_inputs)
+
+
+def test_review_md_says_when_nothing_changed_or_there_is_no_earlier_run(sample_inputs):
+    sheet = rv.decision_sheet(**_decision_inputs(), replacement_names=[])
+    same = rv.review_md(**sample_inputs, decisions=sheet, changes=[], changes_since="2026-11-06")
+    assert "ไม่มีกองใดเปลี่ยนผลจากรอบก่อน (ราคา 2026-11-06)" in same
+    first = rv.review_md(**sample_inputs, decisions=sheet, changes=[], changes_since=None)
+    assert "รอบแรก: ยังไม่มีรอบก่อนให้เทียบ" in first
+
+
+# ------------------------------------------------------------------ decision sheet, end to end
+def _decision_pack(root, date="2026-11-08"):
+    d = root / date
+    d.mkdir(parents=True)
+    (d / "run_meta.json").write_text("{}")
+    names = ["GOOD", "TWIN", "WEAK"]
+    pd.DataFrame(
+        {"ticker": names, "group": "g", "letf_leverage": np.nan, "letf_underlying": None}
+    ).to_csv(d / "facts.csv", index=False)
+    in_matrix = [*names, "AAA", "FRZ"]  # the held funds are in the pack's correlation file too
+    pd.DataFrame(
+        {
+            "etf": names,
+            "est_rev_growth_1y_lookthru": [0.30, 0.25, 0.20],
+            "est_rev_growth_1y_lookthru_cov": 0.9,
+            "weight_covered": 0.9,
+            "profitable_share_of_covered": 0.9,
+            "est_eps_up90_1y_share": 0.8,
+        }
+    ).to_csv(d / "fundamentals.csv", index=False)
+    corr = _corr({("GOOD", "TWIN"): 0.9}, in_matrix)
+    corr.to_csv(d / "correlation_1y.csv")
+    pd.DataFrame({"ticker": names, "prior_tercile": ["top", "top", "bottom"]}).to_csv(
+        d / "prior.csv", index=False
+    )
+
+
+def _decision_files(tmp_path):
+    t = tmp_path / "t.yaml"
+    t.write_text("targets:\n- {ticker: FRZ, freeze: true}\n")
+    h = tmp_path / "h.yaml"
+    h.write_text(
+        'as_of: "2026-10-02"\ncash_usd: 50\nholdings:\n'
+        "- {ticker: AAA, shares: 2, avg_cost_usd: 10}\n"
+        "- {ticker: FRZ, shares: 2, avg_cost_usd: 10}\n"
+    )
+    return t, h
+
+
+def test_main_puts_the_decision_sheet_first_with_rule_named_replacements(cli_env):
+    tmp_path, root = cli_env
+    _decision_pack(root)
+    t, h = _decision_files(tmp_path)
+    rc, md = _run(tmp_path, t, h)
+    text = md.read_text()
+    assert rc == 0
+    top = text.split("## 1.")[0]
+    assert "## สรุป: กฎของคุณให้ผลอะไรกับแต่ละกอง" in top
+    sell = next(ln for ln in top.splitlines() if ln.startswith("| AAA | SELL |"))
+    assert sell.rstrip().endswith("| GOOD |")  # the only challenger its rules allow
+    frozen = next(ln for ln in top.splitlines() if ln.startswith("| FRZ | FROZEN |"))
+    assert "HOLD: gate_unknown" in frozen
+    assert "รอบแรก: ยังไม่มีรอบก่อนให้เทียบ" in top
+    sec2 = "\n".join(_section(text, 2))
+    assert "same_theme_as_GOOD" in sec2 and "prior_bottom" in sec2
+    assert "ผ่านกฎทุกข้อ (1 จาก 3 ตัวท้าชิง): GOOD" in sec2
+    assert "AAA: ตัวแทนตามกฎของคุณ: GOOD" in text
+
+
+def test_main_reports_what_changed_since_the_previous_review(cli_env):
+    import json
+
+    tmp_path, root = cli_env
+    _decision_pack(root)
+    t, h = _decision_files(tmp_path)
+    rc, md = _run(tmp_path, t, h)
+    hist = md.with_name("review_history.json")
+    assert json.loads(hist.read_text()) == {FAKE_LAST: {"AAA": "SELL", "FRZ": "FROZEN"}}
+
+    hist.write_text(json.dumps({"2025-12-01": {"AAA": "HOLD", "FRZ": "FROZEN"}}))
+    rc, md = _run(tmp_path, t, h)
+    top = md.read_text().split("## 1.")[0]
+    assert "**เปลี่ยนจากรอบก่อน (ราคา 2025-12-01):**" in top and "- AAA: HOLD → SELL" in top
+    assert "FRZ:" not in top.split("เปลี่ยนจากรอบก่อน")[1]
+    assert list(json.loads(hist.read_text())) == ["2025-12-01", FAKE_LAST]
+
+
+def test_main_without_a_prior_file_names_no_replacement_and_says_why(cli_env):
+    tmp_path, root = cli_env
+    _decision_pack(root)
+    (root / "2026-11-08" / "prior.csv").unlink()
+    t, h = _decision_files(tmp_path)
+    rc, md = _run(tmp_path, t, h)
+    text = md.read_text()
+    assert rc == 0 and "AAA: ไม่มีตัวท้าชิงที่ผ่านกฎ replace ของคุณ" in text
+    assert "prior_unknown" in "\n".join(_section(text, 2))
+
+
+def test_a_slow_grower_is_not_a_replacement_unless_the_owner_allows_it():
+    ranked, gates = _cands(SLOW=(0.05, "ok", 0.8, 0.9), FAST=(0.08, "ok", 0.8, 0.9))
+    priors = {"SLOW": "top", "FAST": "top"}
+    corr = _corr({("SLOW", "FAST"): 0.1}, ["SLOW", "FAST"])
+    out = rv.replacements(ranked, gates, rv.Rules(), priors, corr, [])  # slow_growth 0.07
+    assert out.loc["SLOW", "why_not"] == "slow_growth" and rv.qualified(out) == ["FAST"]
+    allowed = rv.replacements(ranked, gates, rv.Rules(replace_allow_slow=True), priors, corr, [])
+    assert rv.qualified(allowed) == ["SLOW", "FAST"]
+
+
+def test_replace_allow_slow_must_be_a_boolean(tmp_path):
+    f = tmp_path / "t.yaml"
+    f.write_text("rules:\n  replace_allow_slow: sometimes\ntargets: []\n")
+    with pytest.raises(ValueError):
+        rv.load_target(f)
+
+
+# ------------------------------------------------------------------ gate record beside each action
+def test_gate_record_reads_the_replay_file_into_one_line_per_fund(tmp_path):
+    f = tmp_path / "rule_replay.csv"
+    pd.DataFrame(
+        {
+            "ticker": ["SMH", "URA", "NEW"],
+            "years": [25.6, 15.2, np.nan],
+            "cagr_diff": [-0.028, 0.033, np.nan],
+            "dd_diff": [0.311, 0.214, np.nan],
+            "error": [None, None, "fewer_than_200_bars"],
+        }
+    ).to_csv(f, index=False)
+    rec = rv.load_gate_record(f)
+    assert rec == {"SMH": "-2.8%/ปี, DD +31 จุด (26 ปี)", "URA": "+3.3%/ปี, DD +21 จุด (15 ปี)"}
+    assert rv.load_gate_record(tmp_path / "missing.csv") == {}
+
+
+def test_gate_record_adds_the_figure_with_interest_on_idle_cash_when_the_replay_has_it(tmp_path):
+    f = tmp_path / "rule_replay.csv"
+    pd.DataFrame(
+        {
+            "ticker": ["SMH", "URA"],
+            "years": [25.6, 15.2],
+            "cagr_diff": [-0.028, 0.033],
+            "cagr_diff_cash": [-0.011, np.nan],
+            "dd_diff": [0.311, 0.214],
+        }
+    ).to_csv(f, index=False)
+    assert rv.load_gate_record(f) == {
+        "SMH": "-2.8%/ปี (เงินสดได้ดอกเบี้ย: -1.1%), DD +31 จุด (26 ปี)",
+        "URA": "+3.3%/ปี, DD +21 จุด (15 ปี)",
+    }
+
+
+def test_decision_sheet_puts_the_gate_record_beside_the_action():
+    rec = {"URAA": "+10.1%/ปี, DD +27 จุด (2 ปี)"}
+    sheet = rv.decision_sheet(**_decision_inputs(), replacement_names=[], gate_record=rec)
+    assert sheet.loc["URAA", "gate_record"] == rec["URAA"] and sheet.loc["IBB", "gate_record"] == ""
+    assert "gate_record" in rv.DECISION_COLS
+
+
+def test_main_shows_the_gate_record_when_a_replay_file_is_given(cli_env):
+    tmp_path, root = cli_env
+    _decision_pack(root)
+    t, h = _decision_files(tmp_path)
+    replay = tmp_path / "rule_replay.csv"
+    pd.DataFrame(
+        {
+            "ticker": ["AAA"],
+            "years": [12.0],
+            "cagr_diff": [-0.02],
+            "dd_diff": [0.18],
+            "error": [None],
+        }
+    ).to_csv(replay, index=False)
+    rc, md = _run(tmp_path, t, h, "--replay", str(replay))
+    top = md.read_text().split("## 1.")[0]
+    assert rc == 0 and "-2.0%/ปี, DD +18 จุด (12 ปี)" in top
+
+
+# ------------------------------------------------------------------ fail policy per gate leg
+def test_trend_break_alone_can_be_kept_while_a_business_fail_still_goes_to_cash():
+    rules = rv.Rules(on_gate_fail="cash", on_trend_fail="keep")
+    target = rv.Target(None, rules, [_row()])
+    cur = _held_cur(35.0)
+    trend = rv.effective_targets(cur, target, {"X": _gate("fail", ["gate_fail_trend"])}, {})
+    assert (
+        trend.loc["X", "effective_pct"] == 35.0 and "gate_fail_trend" in trend.loc["X", "reasons"]
+    )
+    business = rv.effective_targets(cur, target, {"X": _gate("fail", ["gate_fail_business"])}, {})
+    assert business.loc["X", "effective_pct"] == 0.0
+    both = _gate("fail", ["gate_fail_business", "gate_fail_trend"])
+    assert rv.effective_targets(cur, target, {"X": both}, {}).loc["X", "effective_pct"] == 0.0
+
+
+def test_leg_policies_default_to_on_gate_fail_and_the_row_policy_still_wins():
+    fail = _gate("fail", ["gate_fail_death_cross"])
+    assert rv.fail_policy(rv.Rules(on_gate_fail="cash"), fail["reasons"]) == "cash"
+    assert rv.fail_policy(rv.Rules(on_gate_fail="keep"), fail["reasons"]) == "keep"
+    assert (
+        rv.fail_policy(rv.Rules(on_business_fail="keep"), fail["reasons"]) == "cash"
+    )  # a trend leg
+    rules = rv.Rules(on_trend_fail="keep")
+    target = rv.Target(None, rules, [_row(on_gate_fail="cash")])  # the row says cash
+    out = rv.effective_targets(_held_cur(35.0), target, {"X": fail}, {})
+    assert out.loc["X", "effective_pct"] == 0.0
+
+
+def test_a_trend_break_never_lets_an_unheld_target_in_whatever_the_policy():
+    rules = rv.Rules(on_trend_fail="keep")
+    target = rv.Target(None, rules, [_row()])
+    out = rv.effective_targets(
+        _held_cur(None), target, {"X": _gate("fail", ["gate_fail_trend"])}, {}
+    )
+    assert out.loc["X", "effective_pct"] == 0.0
+
+
+def test_frozen_preview_uses_the_leg_policy():
+    fail = _gate("fail", ["gate_fail_trend"])
+    assert rv.frozen_preview(fail, rv.Rules(on_trend_fail="keep")) == "HOLD: gate_fail_trend (keep)"
+
+
+@pytest.mark.parametrize("key", ["on_trend_fail", "on_business_fail"])
+def test_leg_policies_are_validated(tmp_path, key):
+    f = tmp_path / "t.yaml"
+    f.write_text(f"rules:\n  {key}: maybe\ntargets: []\n")
+    with pytest.raises(ValueError):
+        rv.load_target(f)
+
+
+# ------------------------------------------------------------------ weight cap from loss at exit
+def test_risk_cap_is_the_weight_that_loses_the_budget_at_the_exit_level():
+    t = rv.stop_risk(_stop_actions(), _STOP_CONDS, _STOP_PRICES, max_loss_pp=3.0)
+    assert t.loc["IBB", "risk_cap_pct"] == pytest.approx(3.0 / (1 - 196.04 / 210))  # 45.1%
+    assert t.loc["SKYY", "risk_cap_pct"] == pytest.approx(3.0 / (1 - 135.23 / 146.45))  # 39.2%
+    assert pd.isna(t.loc["AIS", "risk_cap_pct"])  # no exit level, no cap
+
+
+def test_a_target_above_its_risk_cap_is_named():
+    t = rv.stop_risk(_stop_actions(), _STOP_CONDS, _STOP_PRICES, max_loss_pp=2.0)
+    tot = rv.stop_risk_totals(t)
+    # IBB: 2 / 6.65% = 30.1% < target 35; SKYY: 2 / 7.66% = 26.1% < 35; SMH: 2 / 9.09% = 22.0% < 30
+    assert tot["over_risk_cap"] == [
+        "IBB (35.0% > 30.1%)",
+        "SKYY (35.0% > 26.1%)",
+        "SMH (30.0% > 22.0%)",
+    ]
+    assert (
+        rv.stop_risk_totals(rv.stop_risk(_stop_actions(), _STOP_CONDS, _STOP_PRICES))[
+            "over_risk_cap"
+        ]
+        == []
+    )
+
+
+def test_review_md_lists_positions_above_the_risk_cap(sample_inputs):
+    t = rv.stop_risk(_stop_actions(), _STOP_CONDS, _STOP_PRICES, max_loss_pp=2.0)
+    md = rv.review_md(**sample_inputs, stop_risk=t)
+    assert "เกินเพดานความเสี่ยง (max_loss_per_position_pp): IBB (35.0% > 30.1%)" in md
+
+
+@pytest.mark.parametrize("bad", ["0", "-1", "abc"])
+def test_max_loss_per_position_must_be_positive(tmp_path, bad):
+    f = tmp_path / "t.yaml"
+    f.write_text(f"rules:\n  max_loss_per_position_pp: {bad}\ntargets: []\n")
+    with pytest.raises(ValueError):
+        rv.load_target(f)
+
+
+def test_gate_record_flags_a_history_too_short_to_lean_on(tmp_path):
+    f = tmp_path / "rule_replay.csv"
+    pd.DataFrame(
+        {
+            "ticker": ["TTXU"],
+            "years": [0.29],
+            "cagr_diff": [-0.128],
+            "dd_diff": [0.0],
+            "error": [None],
+        }
+    ).to_csv(f, index=False)
+    assert rv.load_gate_record(f) == {"TTXU": "-12.8%/ปี, DD +0 จุด (0.3 ปี: สั้นเกินจะใช้)"}
+
+
+def test_main_writes_the_decision_sheet_as_json_for_other_tools(cli_env):
+    import json
+
+    tmp_path, root = cli_env
+    _decision_pack(root)
+    t, h = _decision_files(tmp_path)
+    rc, md = _run(tmp_path, t, h)
+    doc = json.loads(md.with_name("review_decisions.json").read_text())
+    assert rc == 0 and doc["price_date"] == FAKE_LAST and doc["pack_date"] == "2026-11-08"
+    assert doc["rows"]["AAA"]["action"] == "SELL" and doc["rows"]["FRZ"]["action"] == "FROZEN"
+    assert set(doc["rows"]["AAA"]) == set(rv.DECISION_COLS)
+
+
+# ------------------------------------------------------------------ found by an independent review
+def test_a_theme_that_cannot_be_checked_does_not_pass_as_a_different_theme():
+    ranked, gates = _cands(AAA=_GOOD, BBB=_GOOD)
+    priors = {"AAA": "top", "BBB": "top"}
+    # no correlation between the candidates and the fund that stays: unknown, not "different"
+    partial = _corr({("AAA", "BBB"): 0.1}, ["AAA", "BBB"])
+    out = rv.replacements(ranked, gates, rv.Rules(), priors, partial, ["KEPT"])
+    assert list(out["why_not"]) == ["theme_unknown_vs_KEPT", "theme_unknown_vs_KEPT"]
+    none_at_all = rv.replacements(ranked, gates, rv.Rules(), priors, None, [])
+    assert rv.qualified(none_at_all) == ["AAA"]  # nothing to compare the first one with
+    assert none_at_all.loc["BBB", "why_not"] == "theme_unknown_vs_AAA"
+    off = rv.replacements(
+        ranked, gates, rv.Rules(replace_other_cluster=False), priors, None, ["KEPT"]
+    )
+    assert rv.qualified(off) == ["AAA", "BBB"]
+
+
+def test_totals_without_any_exit_level_say_so_instead_of_printing_zero(sample_inputs):
+    act = _stop_actions().loc[["AIS", "CASH"]]  # one held fund, no exit rule
+    table = rv.stop_risk(act, {}, {"AIS": 70.0})
+    tot = rv.stop_risk_totals(table)
+    assert tot["any_exit"] is False and tot["unbounded"] == ["AIS"]
+    md = rv.review_md(**sample_inputs, stop_risk=table)
+    assert "ไม่มีกองใดมี exit_if" in md and "ทุกตัวโดนพร้อมกัน: 0.00" not in md
+    assert rv.stop_risk_totals(rv.stop_risk(_stop_actions(), _STOP_CONDS, _STOP_PRICES))["any_exit"]
+
+
+# ------------------------------------------------------------------ second price source, evidence
+def test_price_line_counts_matches_and_names_the_rest():
+    import price_check as pc
+
+    table = pd.DataFrame(
+        {
+            "status": ["match", "mismatch", "second_source_behind", "unavailable"],
+            "diff": [0, 0.02, np.nan, np.nan],
+        },
+        index=pd.Index(["IBB", "SMH", "PHO", "AIS"], name="ticker"),
+    )
+    line, warns = rv.price_check_text(pc.summary(table), table)
+    assert line == (
+        "ราคาแหล่งที่สอง (Nasdaq): ตรง 1/4; ต่างกันเกินเกณฑ์: SMH; Nasdaq ยังไม่มีแท่งวันนั้น: PHO; ตรวจไม่ได้: AIS"
+    )
+    assert warns == ["SMH: ราคาปิดต่างจาก Nasdaq +2.00% — ตรวจราคาก่อนใช้ระดับในรายงานนี้"]
+    all_ok = table.iloc[[0]]
+    assert rv.price_check_text(pc.summary(all_ok), all_ok) == ("ราคาแหล่งที่สอง (Nasdaq): ตรง 1/1", [])
+
+
+def test_review_md_shows_the_price_line_in_the_header(sample_inputs):
+    md = rv.review_md(**sample_inputs, price_line="ราคาแหล่งที่สอง (Nasdaq): ตรง 2/2")
+    assert "- ราคาแหล่งที่สอง (Nasdaq): ตรง 2/2" in md.split("## 1.")[0]
+
+
+def _evidence_pack(d):
+    d.mkdir(parents=True)
+    pd.DataFrame(
+        {"etf": ["IBB"], "flow_report_date": ["2026-06-30"], "net_flow_3m_pct": [-0.005]}
+    ).to_csv(d / "flows.csv", index=False)
+    pd.DataFrame({"etf": ["IBB"], "rec_chg_3m_wt": [0.04], "rec_cov": [0.6]}).to_csv(
+        d / "analyst_trends.csv", index=False
+    )
+    pd.DataFrame(
+        {"etf": ["IBB"], "earn_weight_7d": [0.2], "next_earnings": ["GILD 11-17 amc (8.9%)"]}
+    ).to_csv(d / "catalysts.csv", index=False)
+
+
+def test_evidence_table_gathers_what_the_pack_knows_about_each_position(tmp_path):
+    _evidence_pack(tmp_path / "p")
+    t = rv.evidence_table(["IBB", "AIS"], tmp_path / "p")
+    assert list(t.index) == ["IBB", "AIS"] and list(t.columns) == rv.EVIDENCE_COLS
+    assert (
+        t.loc["IBB", "net_flow_3m_pct"] == -0.005
+        and t.loc["IBB", "flow_report_date"] == "2026-06-30"
+    )
+    assert t.loc["IBB", "rec_chg_3m_wt"] == 0.04 and t.loc["IBB", "earn_weight_7d"] == 0.2
+    assert t.loc["AIS"].isna().all()  # in no file: blank, not zero
+    assert rv.evidence_table(["IBB"], tmp_path / "empty") is None  # a pack without those files
+
+
+def test_review_md_puts_the_evidence_under_the_decision_sheet(sample_inputs, tmp_path):
+    _evidence_pack(tmp_path / "p")
+    sheet = rv.decision_sheet(**_decision_inputs(), replacement_names=[])
+    md = rv.review_md(
+        **sample_inputs, decisions=sheet, changes=[], changes_since=None,
+        evidence=rv.evidence_table(["IBB"], tmp_path / "p"),
+    )  # fmt: skip
+    top = md.split("## 1.")[0]
+    assert "### หลักฐานประกอบจาก pack" in top and "GILD 11-17 amc (8.9%)" in top
+
+
+def test_main_reports_the_second_source_even_when_it_cannot_be_reached(cli_env):
+    tmp_path, root = cli_env
+    t, h = _cli_files(tmp_path)
+    rc, md = _run(tmp_path, t, h)
+    assert rc == 0 and "- ราคาแหล่งที่สอง (Nasdaq): ตรง 0/1; ตรวจไม่ได้: AAA" in md.read_text()
+
+
+# ------------------------------------------------------------------ a fresh selection each run
+def _sel_gate(verdict, metric, reasons=()):
+    g = _g(verdict, metric)
+    g["business"].update(lookthru_quality="ok", breadth=0.8, profitable=0.9)
+    g["reasons"] = list(reasons)
+    return g
+
+
+def _selection_case():
+    names = ["IGV", "SKYY", "IBB", "PHO", "SMH", "URAA", "AIS"]
+    facts = pd.DataFrame(
+        {"group": ["software", "software", "biotech", "water", "semis", "uranium", "semis"]},
+        index=pd.Index(names, name="ticker"),
+    )
+    gates = {
+        "IGV": _sel_gate("pass", 0.18),
+        "SKYY": _sel_gate("pass", 0.14),
+        "IBB": _sel_gate("pass", 0.10),
+        "PHO": _sel_gate("pass", 0.07),
+        "SMH": _sel_gate("fail", 0.33, reasons=["gate_fail_trend"]),
+        "URAA": _sel_gate("pass", 0.50),  # leveraged: outside the ranking universe
+        "AIS": _sel_gate("pass", 0.39),  # held and frozen: not up for re-selection
+    }
+    corr = pd.DataFrame(0.3, index=names, columns=names)
+    corr.loc["IGV", "SKYY"] = corr.loc["SKYY", "IGV"] = 0.9
+    return facts, gates, corr, dict.fromkeys(names, "top"), ["IGV", "SKYY", "IBB", "PHO", "SMH"]
+
+
+def test_fresh_selection_lets_every_passing_fund_compete_and_takes_one_per_theme():
+    facts, gates, corr, prior, universe = _selection_case()
+    table = rv.fresh_selection(facts, gates, rv.Rules(), prior, corr, universe, kept=["AIS"], n=3)
+    # no SMH (fails the gate), no URAA / AIS (not in the universe): current targets compete too
+    assert list(table.index) == ["IGV", "SKYY", "IBB", "PHO"]
+    assert list(table.index[table["selected"]]) == ["IGV", "IBB", "PHO"]
+    assert table.loc["SKYY", "why_not"] == "same_theme_as_IGV"
+
+
+def test_fresh_selection_stops_at_n_and_avoids_the_theme_of_what_is_kept():
+    facts, gates, corr, prior, universe = _selection_case()
+    corr.loc["IGV", "AIS"] = corr.loc["AIS", "IGV"] = 0.85
+    table = rv.fresh_selection(facts, gates, rv.Rules(), prior, corr, universe, kept=["AIS"], n=2)
+    assert list(table.index[table["selected"]]) == ["SKYY", "IBB"]  # IGV shares AIS's theme
+    assert bool(table.loc["PHO", "qualifies"]) and not bool(table.loc["PHO", "selected"])
+
+
+def test_selection_notes_compare_the_pick_with_the_target_list():
+    facts, gates, corr, prior, universe = _selection_case()
+    table = rv.fresh_selection(facts, gates, rv.Rules(), prior, corr, universe, kept=["AIS"], n=2)
+    notes = rv.selection_notes(table, ["IBB", "SKYY", "SMH", "PHO", "URAA"], gates)
+    assert notes == [
+        "คัดได้วันนี้: IGV, IBB",
+        "อยู่ในเป้าและยังถูกคัด: IBB",
+        "อยู่ในเป้าแต่ไม่ถูกคัดวันนี้: SKYY (same_theme_as_IGV); SMH (gate_fail_trend); "
+        "PHO (ผ่านกฎ แต่อันดับต่ำกว่า 2 ตัวแรก); URAA (นอก ranking universe)",
+        "ถูกคัดแต่ไม่อยู่ในเป้า: IGV",
+    ]
+    same = rv.selection_notes(table, ["IGV", "IBB"], gates)
+    assert same == ["คัดได้วันนี้: IGV, IBB", "ตรงกับเป้าใน target.yaml ทุกตัว"]
+
+
+def test_review_md_shows_the_fresh_selection_above_section_one(sample_inputs):
+    facts, gates, corr, prior, universe = _selection_case()
+    table = rv.fresh_selection(facts, gates, rv.Rules(), prior, corr, universe, kept=["AIS"], n=2)
+    notes = rv.selection_notes(table, ["IBB", "SKYY", "SMH"], gates)
+    md = rv.review_md(**sample_inputs, selection=table, selection_lines=notes)
+    top = md.split("## 1.")[0]
+    assert "### ถ้าคัดใหม่วันนี้ด้วยกฎของคุณ" in top and "- คัดได้วันนี้: IGV, IBB" in top
+    assert "| IGV |" in top and "target.yaml" in top
+    assert "ถ้าคัดใหม่วันนี้" not in rv.review_md(**sample_inputs)
+
+
+def test_main_prints_the_fresh_selection_from_the_ranking_universe(cli_env, monkeypatch):
+    import etf_universe
+
+    tmp_path, root = cli_env
+    _decision_pack(root)
+    t, h = _decision_files(tmp_path)
+    monkeypatch.setattr(etf_universe, "ranking_universe", lambda: ["HELD", "CHAL", "AAA"])
+    rc, md = _run(tmp_path, t, h)
+    top = md.read_text().split("## 1.")[0]
+    assert rc == 0 and "### ถ้าคัดใหม่วันนี้ด้วยกฎของคุณ" in top and "- คัดได้วันนี้:" in top
+
+
+# ------------------------------------------------- auto_select: target.yaml follows the selection
+def _auto_table(order, selected, why=None):
+    """A fresh-selection table: rows in rank order, `selected` the picks."""
+    why = why or {}
+    return pd.DataFrame(
+        {
+            "metric": np.linspace(0.3, 0.1, len(order)),
+            "qualifies": [t in selected or not why.get(t) for t in order],
+            "why_not": [why.get(t, "") for t in order],
+            "selected": [t in selected for t in order],
+        },
+        index=pd.Index(order, name="ticker"),
+    )
+
+
+def _auto_corr():
+    names = ["SKYY", "IBB", "SMH", "IGV", "FDN", "XBI"]
+    return _corr(
+        {("SKYY", "IGV"): 0.91, ("SKYY", "FDN"): 0.84, ("IBB", "XBI"): 0.93, ("SMH", "FDN"): 0.45},
+        names,
+    )
+
+
+def test_slot_swaps_pairs_each_outgoing_target_with_a_pick_of_its_theme_first():
+    table = _auto_table(
+        ["IGV", "FDN", "SKYY", "XBI", "IBB"],
+        {"IGV", "FDN", "XBI"},
+        {"SKYY": "same_theme_as_IGV", "IBB": "same_theme_as_XBI"},
+    )
+    slots = {"IBB": 35.0, "SKYY": 35.0, "SMH": 30.0}
+    gates = {"SMH": {"verdict": "fail", "reasons": ["gate_fail_trend"]}}
+    swaps = rv.slot_swaps(table, slots, _auto_corr(), 0.80, gates)
+    assert [(s["out"], s["in"], s["weight"]) for s in swaps] == [
+        ("IBB", "XBI", 35.0),
+        ("SKYY", "IGV", 35.0),  # IGV (0.91) beats FDN (0.84) for SKYY's slot
+        ("SMH", "FDN", 30.0),  # no theme twin left: paired by order
+    ]
+    assert swaps[0]["why"] == "same_theme_as_XBI" and swaps[2]["why"] == "gate_fail_trend"
+
+
+def test_slot_swaps_keeps_a_target_that_is_still_picked_and_one_without_a_replacement():
+    table = _auto_table(["IGV", "IBB", "SKYY"], {"IGV", "IBB"}, {"SKYY": "same_theme_as_IGV"})
+    slots = {"IBB": 35.0, "SKYY": 35.0, "SMH": 30.0}
+    swaps = rv.slot_swaps(table, slots, _auto_corr(), 0.80, {})
+    assert [(s["out"], s["in"]) for s in swaps] == [("SKYY", "IGV")]  # SMH: no pick left for it
+    same = _auto_table(["IBB", "SKYY"], {"IBB", "SKYY"})
+    assert rv.slot_swaps(same, {"IBB": 50.0, "SKYY": 50.0}, _auto_corr(), 0.80, {}) == []
+
+
+def test_slot_swaps_leftovers_go_heaviest_slot_first_to_the_best_ranked_pick():
+    table = _auto_table(["AAA", "BBB"], {"AAA", "BBB"})
+    swaps = rv.slot_swaps(table, {"OLD1": 20.0, "OLD2": 40.0}, None, 0.80, {})
+    # the heavier slot gets the better pick; the list stays in slot (file) order
+    assert [(s["out"], s["in"], s["weight"]) for s in swaps] == [
+        ("OLD1", "BBB", 20.0),
+        ("OLD2", "AAA", 40.0),
+    ]
+    assert swaps[0]["why"] == "นอก ranking universe"
+
+
+def _level_facts(**over):
+    row = {
+        "close": 101.19,
+        "atr14": 2.9419,
+        "pivots_below": "[100.59, 99.72, 98.17]",
+        "pivots_above": "[103.75, 106.75]",
+        "band_low_120d": 84.29,
+    }
+    row.update(over)
+    return pd.DataFrame([row], index=pd.Index(["IGV"], name="ticker"))
+
+
+def test_auto_levels_stop_is_nearest_pivot_below_minus_atr_and_entry_the_pivot_above():
+    lv = rv.auto_levels("IGV", _level_facts(), rv.Rules())
+    assert lv["wait_for"] == {"when": "close_above", "level": 103.75}
+    assert lv["exit_if"] == {"when": "close_below", "level": 94.71}  # 100.59 - 2 x 2.9419
+    assert "100.59" in lv["how"] and "ATR14" in lv["how"]
+
+
+def test_auto_levels_fallbacks_and_switches():
+    no_pivot = rv.auto_levels("IGV", _level_facts(pivots_below="[]", pivots_above="[]"), rv.Rules())
+    assert no_pivot["exit_if"] == {"when": "close_below", "level": 78.41}  # 120d low - 2 ATR
+    assert no_pivot["wait_for"] is None  # nothing above the close: no reclaim to wait for
+    off = rv.auto_levels("IGV", _level_facts(), rv.Rules(auto_entry="none", auto_stop_atr=1.0))
+    assert off["wait_for"] is None and off["exit_if"]["level"] == 97.65
+    blind = rv.auto_levels("IGV", _level_facts(atr14=np.nan), rv.Rules())
+    assert blind["exit_if"] is None and blind["wait_for"] is not None
+    assert rv.auto_levels("ZZZ", _level_facts(), rv.Rules()) == {
+        "wait_for": None,
+        "exit_if": None,
+        "how": "no pack facts for ZZZ: no level",
+    }
+
+
+OWNER_TARGET = """\
+# Your target and your rules. Pure data — edit freely.
+as_of: "2026-11-08"
+note: "path 2 — 30/35/35"
+
+rules:
+  band_pp: 5                 # act only when |current - effective target| > band
+  auto_select: true          # review rewrites the targets below
+
+targets:                     # weights in percent; the remainder to 100 is CASH
+- ticker: IBB
+  weight: 35
+  wait_for: {when: close_below, level: 212.00}   # entry zone top
+  exit_if:  {when: close_below, level: 196.04}   # stop
+- ticker: SKYY
+  weight: 35
+  wait_for: {when: close_above, level: 155.76}   # same vocabulary as watch.yaml
+- ticker: TTXU
+  freeze: true               # undecided: show facts, compute no trade
+"""
+
+
+def test_rewrite_targets_replaces_only_the_swapped_rows_and_keeps_every_comment():
+    swaps = [
+        {
+            "out": "SKYY",
+            "in": "IGV",
+            "weight": 35.0,
+            "why": "same_theme_as_IGV",
+            "wait_for": {"when": "close_above", "level": 103.75},
+            "exit_if": {"when": "close_below", "level": 94.71},
+            "how": "stop = pivot 100.59 - 2 x ATR14 2.94",
+        }
+    ]
+    text = rv.rewrite_targets(OWNER_TARGET, swaps, "2026-11-14")
+    head, _, rows = text.partition("targets:")
+    assert (
+        head.replace('as_of: "2026-11-14"', 'as_of: "2026-11-08"').split("note:")[0]
+        == (OWNER_TARGET.split("note:")[0])
+    )
+    assert "# act only when |current - effective target| > band" in head
+    assert 'note: "auto-selected by review 2026-11-14: SKYY -> IGV"' in head
+    assert "- ticker: IBB\n  weight: 35\n  wait_for: {when: close_below, level: 212.00}" in rows
+    assert "# entry zone top" in rows and "# undecided: show facts" in rows
+    assert "- ticker: SKYY" not in rows
+    igv = rows[rows.index("- ticker: IGV") :].split("- ticker: TTXU")[0]
+    assert "weight: 35\n" in igv and "{when: close_above, level: 103.75}" in igv
+    assert "{when: close_below, level: 94.71}" in igv and "replaces SKYY" in igv
+    assert rows.index("IBB") < rows.index("IGV") < rows.index("TTXU")  # SKYY's place
+    parsed = rv.load_target_text(text)
+    assert [(r.ticker, r.weight) for r in parsed.rows] == [
+        ("IBB", 35.0),
+        ("IGV", 35.0),
+        ("TTXU", None),
+    ]
+    assert parsed.rows[1].exit_if["level"] == 94.71 and parsed.rules.auto_select is True
+
+
+def test_rewrite_targets_handles_flow_rows_and_a_row_without_levels():
+    text = "targets:\n- {ticker: AAA, weight: 60}\n- {ticker: FRZ, freeze: true}\n"
+    swap = {"out": "AAA", "in": "BBB", "weight": 60.0, "why": "x", "how": "no level"}
+    out = rv.rewrite_targets(text, [{**swap, "wait_for": None, "exit_if": None}], "2026-11-14")
+    parsed = rv.load_target_text(out)
+    assert [(r.ticker, r.weight, r.wait_for, r.exit_if) for r in parsed.rows[:1]] == [
+        ("BBB", 60.0, None, None)
+    ]
+    assert "- {ticker: FRZ, freeze: true}" in out
+
+
+def test_auto_select_blockers_name_every_reason_not_to_rewrite():
+    ok = dict(
+        price_date="2026-11-13",
+        today="2026-11-14",
+        pack_date="2026-11-12",
+        fundamentals_ok=True,
+        fundamentals_from=None,
+        blank_holdings_share=0.03,
+        rules=rv.Rules(),
+    )
+    assert rv.auto_select_blockers(**ok) == []
+    bad = rv.auto_select_blockers(
+        **{
+            **ok,
+            "pack_date": "2026-10-01",
+            "fundamentals_from": ("2026-11-12", "2026-10-01"),
+            "blank_holdings_share": 0.19,
+            "today": "2026-11-24",
+        }
+    )
+    assert len(bad) == 4 and any("19%" in b for b in bad)
+    assert rv.auto_select_blockers(**{**ok, "pack_date": None}) == ["ไม่มี evidence pack"]
+    assert rv.auto_select_blockers(**{**ok, "fundamentals_ok": False})
+
+
+def test_rules_validate_the_auto_select_keys():
+    for bad in (
+        {"auto_select": "yes"},
+        {"auto_entry": "dip"},
+        {"auto_stop_atr": 0},
+        {"auto_max_blank_holdings": 2},
+    ):
+        with pytest.raises(ValueError):
+            rv._rules(bad)
+    assert rv.Rules().auto_select is False  # opt-in: off unless target.yaml says so
+
+
+def _auto_pack(root):
+    _decision_pack(root)
+    facts = root / "2026-11-08" / "facts.csv"
+    df = pd.read_csv(facts)
+    df["close"], df["atr14"] = 20.0, 1.0
+    df["pivots_below"], df["pivots_above"] = "[18.5, 17.0]", "[21.0, 22.0]"
+    df["band_low_120d"] = 12.0
+    df.to_csv(facts, index=False)
+
+
+AUTO_TARGET = """\
+# owner's comment
+as_of: "2026-10-01"
+rules:
+  auto_select: true          # follow the selection
+targets:
+- ticker: WEAK
+  weight: 40
+  exit_if: {when: close_below, level: 15.00}   # owner's stop
+- {ticker: FRZ, freeze: true}
+"""
+
+
+def test_main_auto_select_rewrites_target_before_the_decisions_and_logs_the_swap(
+    cli_env, monkeypatch
+):
+    import json
+
+    import etf_universe
+
+    tmp_path, root = cli_env
+    _auto_pack(root)
+    t, h = _decision_files(tmp_path)
+    t.write_text(AUTO_TARGET)
+    monkeypatch.setattr(etf_universe, "ranking_universe", lambda: ["GOOD", "TWIN", "WEAK"])
+    rc, md = _run(tmp_path, t, h)
+    assert rc == 0
+    target = rv.load_target(t)
+    assert [(r.ticker, r.weight) for r in target.rows] == [("GOOD", 40.0), ("FRZ", None)]
+    assert target.rows[0].wait_for["level"] == 21.0 and target.rows[0].exit_if["level"] == 16.5
+    assert t.read_text().startswith("# owner's comment\n")
+    decisions = json.loads(md.with_name("review_decisions.json").read_text())["rows"]
+    assert "GOOD" in decisions and "WEAK" not in decisions  # same run, new targets
+    top = md.read_text().split("## 1.")[0]
+    assert "target.yaml เปลี่ยนอัตโนมัติ: WEAK → GOOD (40%)" in top
+    log = pd.read_csv(t.with_name("target_changes.csv"))
+    assert list(log[["out", "in", "weight"]].itertuples(index=False, name=None)) == [
+        ("WEAK", "GOOD", 40.0)
+    ]
+    assert log.loc[0, "why"] == "prior_bottom" and log.loc[0, "exit_level"] == 16.5
+    # a rerun on the same data finds nothing better: no rewrite, no new log row
+    before = t.read_text()
+    rc, md = _run(tmp_path, t, h)
+    assert rc == 0 and t.read_text() == before
+    assert len(pd.read_csv(t.with_name("target_changes.csv"))) == 1
+
+
+def test_main_auto_select_off_or_blocked_leaves_target_alone(cli_env, monkeypatch):
+    import etf_universe
+
+    tmp_path, root = cli_env
+    _auto_pack(root)
+    t, h = _decision_files(tmp_path)
+    monkeypatch.setattr(etf_universe, "ranking_universe", lambda: ["GOOD", "TWIN", "WEAK"])
+    off = AUTO_TARGET.replace("auto_select: true", "auto_select: false")
+    t.write_text(off)
+    rc, _ = _run(tmp_path, t, h)
+    assert rc == 0 and t.read_text() == off
+    t.write_text(AUTO_TARGET)
+    _clock(monkeypatch, 2026, 3, 30, 20, 0)  # prices a month old: blocked
+    rc, md = _run(tmp_path, t, h)
+    assert rc == 0 and t.read_text() == AUTO_TARGET
+    assert "ไม่เปลี่ยน target.yaml อัตโนมัติ" in md.read_text().split("## 1.")[0]
+    assert not t.with_name("target_changes.csv").exists()
+
+
+def test_auto_levels_measure_from_todays_close_when_the_price_moved_since_the_pack():
+    lv = rv.auto_levels("IGV", _level_facts(), rv.Rules(), close=99.0)
+    # 100.59 and 99.72 were below the pack's close; under today's 99.00 they are overhead
+    assert lv["wait_for"] == {"when": "close_above", "level": 99.72}
+    assert lv["exit_if"] == {"when": "close_below", "level": 92.29}  # 98.17 - 2 x 2.9419
+    assert rv.auto_levels("IGV", _level_facts(), rv.Rules(), close=np.nan) == rv.auto_levels(
+        "IGV", _level_facts(), rv.Rules()
+    )
+
+
+def test_target_row_texts_keep_each_rows_own_comments():
+    rows = rv.target_row_texts(OWNER_TARGET)
+    assert list(rows) == ["IBB", "SKYY", "TTXU"]
+    assert rows["IBB"].endswith("level: 196.04}   # stop\n") and "# entry zone top" in rows["IBB"]
+
+
+def test_main_auto_select_logs_the_replaced_row_and_leads_the_page_with_the_change(
+    cli_env, monkeypatch
+):
+    import etf_universe
+
+    tmp_path, root = cli_env
+    _auto_pack(root)
+    t, h = _decision_files(tmp_path)
+    t.write_text(AUTO_TARGET.replace('as_of: "2026-10-01"', 'as_of: "2026-10-01"\nnote: "mine"'))
+    monkeypatch.setattr(etf_universe, "ranking_universe", lambda: ["GOOD", "TWIN", "WEAK"])
+    rc, md = _run(tmp_path, t, h)
+    assert rc == 0
+    log = pd.read_csv(t.with_name("target_changes.csv"))
+    assert log.loc[0, "out_row"] == (
+        "- ticker: WEAK\n  weight: 40\n  exit_if: {when: close_below, level: 15.00}   # owner's stop\n"
+    )
+    assert log.loc[0, "old_note"] == "mine"
+    head = md.read_text().split("## สรุป")[0]
+    assert "**target.yaml เปลี่ยนอัตโนมัติ: WEAK → GOOD (40%)**" in head
+
+
+# ------------------------------------------------------------------ auto_select: a minimum edge before a swap
+def _edge_selection(min_edge, incumbents=("SKYY", "IBB"), n=3, **changes):
+    facts, gates, corr, prior, universe = _selection_case()
+    prior.update(changes)
+    return rv.fresh_selection(
+        facts,
+        gates,
+        rv.Rules(),
+        prior,
+        corr,
+        universe,
+        kept=["AIS"],
+        n=n,
+        incumbents=list(incumbents),
+        min_edge=min_edge,
+    ), gates
+
+
+def test_an_incumbent_keeps_its_place_unless_a_rival_leads_by_more_than_the_edge():
+    stay, _ = _edge_selection(0.05)  # IGV leads SKYY, same theme, by 4 points
+    assert list(stay.index[stay["selected"]]) == ["SKYY", "IBB", "PHO"]
+    assert stay.loc["IGV", "why_not"] == "same_theme_as_SKYY"
+    assert bool(stay.loc["SKYY", "incumbent"]) and not bool(stay.loc["IGV", "incumbent"])
+    go, _ = _edge_selection(0.03)
+    assert list(go.index[go["selected"]]) == ["IGV", "IBB", "PHO"]
+    assert go.loc["SKYY", "why_not"] == "same_theme_as_IGV"
+
+
+def test_a_rival_that_leads_by_exactly_the_edge_does_not_take_the_place():
+    names = ["NEW", "OLD"]
+    facts = pd.DataFrame({"group": ["x", "x"]}, index=pd.Index(names, name="ticker"))
+    gates = {"NEW": _sel_gate("pass", 0.25), "OLD": _sel_gate("pass", 0.125)}
+    corr = pd.DataFrame(0.9, index=names, columns=names)
+    prior = dict.fromkeys(names, "top")
+    kw = dict(kept=[], n=1, incumbents=["OLD"])
+    tie = rv.fresh_selection(facts, gates, rv.Rules(), prior, corr, names, min_edge=0.125, **kw)
+    assert list(tie.index[tie["selected"]]) == ["OLD"]
+    less = rv.fresh_selection(facts, gates, rv.Rules(), prior, corr, names, min_edge=0.12, **kw)
+    assert list(less.index[less["selected"]]) == ["NEW"]
+
+
+def test_the_edge_does_not_save_an_incumbent_that_fails_a_gate_or_a_rule():
+    table, _ = _edge_selection(0.5, incumbents=("SKYY", "SMH"), SKYY="bottom")
+    assert "SMH" not in table.index  # fails the trend gate: not a candidate at all
+    assert table.loc["SKYY", "why_not"] == "prior_bottom"
+    assert list(table.index[table["selected"]]) == ["IGV", "IBB", "PHO"]
+
+
+def test_the_edge_also_guards_the_last_slot_and_zero_changes_nothing():
+    plain, _ = _edge_selection(0.0, incumbents=("PHO",), n=2)
+    assert list(plain.index[plain["selected"]]) == ["IGV", "IBB"]  # IBB leads PHO by 3 points
+    assert bool(plain.loc["PHO", "incumbent"])  # marked, but no head start
+    kept, _ = _edge_selection(0.05, incumbents=("PHO",), n=2)
+    assert list(kept.index[kept["selected"]]) == ["IGV", "PHO"]
+    assert kept.loc["IBB", "why_not"] == "" and bool(kept.loc["IBB", "qualifies"])
+
+
+def test_selection_notes_name_the_incumbent_the_edge_kept_and_the_lead_it_survived():
+    stay, gates = _edge_selection(0.05)
+    notes = rv.selection_notes(stay, ["SKYY", "IBB", "PHO"], gates, min_edge=0.05)
+    assert notes == [
+        "คัดได้วันนี้: SKYY, IBB, PHO",
+        "ตรงกับเป้าใน target.yaml ทุกตัว",
+        "คงไว้ด้วยระยะกันสลับ 5.0 จุด (auto_min_edge): SKYY (IGV นำ +4.0 จุด)",
+    ]
+    go, gates = _edge_selection(0.03)
+    assert not any("ระยะกันสลับ" in n for n in rv.selection_notes(go, ["SKYY", "IBB"], gates, 0.03))
+
+
+def test_rules_validate_the_minimum_edge():
+    assert (
+        rv.Rules().auto_min_edge == 0.0 and rv._rules({"auto_min_edge": 0.04}).auto_min_edge == 0.04
+    )
+    for bad in (-0.01, "big", True, 1.5):
+        with pytest.raises(ValueError):
+            rv._rules({"auto_min_edge": bad})
+
+
+def test_main_gives_the_selection_its_incumbents_and_edge_only_under_auto_select(
+    cli_env, monkeypatch
+):
+    import etf_universe
+
+    tmp_path, root = cli_env
+    _auto_pack(root)
+    t, h = _decision_files(tmp_path)
+    monkeypatch.setattr(etf_universe, "ranking_universe", lambda: ["GOOD", "TWIN", "WEAK"])
+    seen: dict = {}
+    real = rv.fresh_selection
+
+    def spy(*args, **kw):
+        seen.update(incumbents=list(kw.get("incumbents", ())), min_edge=kw.get("min_edge", 0.0))
+        return real(*args, **kw)
+
+    monkeypatch.setattr(rv, "fresh_selection", spy)
+    on = AUTO_TARGET.replace("auto_select: true", "auto_select: true\n  auto_min_edge: 0.04")
+    t.write_text(on)
+    rc, _ = _run(tmp_path, t, h)
+    assert rc == 0 and seen == {"incumbents": ["WEAK"], "min_edge": 0.04}
+    t.write_text(on.replace("auto_select: true", "auto_select: false"))
+    rc, _ = _run(tmp_path, t, h)
+    # without auto_select the block answers "what would the rules pick with no list": no head start
+    assert rc == 0 and seen == {"incumbents": [], "min_edge": 0.0}

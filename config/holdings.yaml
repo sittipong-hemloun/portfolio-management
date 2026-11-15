@@ -6,48 +6,39 @@
 # last_price_usd / value_usd / pnl_* are the app's display at snapshot time
 # (intraday, not a close) — a fact about that moment, not a current price.
 
-as_of: "2026-10-02"          # app timestamp 2 ต.ค. 69 (BE 2569) 20:33 Thai time
+as_of: "2026-11-13"          # app timestamp 13 พ.ย. 69 (BE 2569) about 22:16–22:17 Thai time
 broker: Dime!
 base_currency: USD
-usd_thb: 33.45               # app FX rate at snapshot
+usd_thb: 33.82               # app FX rate at snapshot
+cash_usd: 1515.46            # Dime! USD $1,514.48 + Dime! FCD $0.98
+cash_thb: 5000.27            # Dime! Save; separate THB balance, not used in USD-only review weights
 
 account_totals:              # US-stocks bucket
-  cost_usd: 3049.34
-  value_usd: 2516.98
-  value_thb: 84192.87
-  unrealized_pnl_usd: -532.37
-  unrealized_pnl_pct: -17.46
+  cost_usd: 594.58
+  value_usd: 477.82
+  value_thb: 16159.87
+  unrealized_pnl_usd: -116.76
+  unrealized_pnl_pct: -19.64
 
 holdings:
-- ticker: URAA
-  name: Direxion Daily Uranium Bull 2X ETF
-  shares: 113.2021985
-  avg_cost_usd: 24.2928
-  cost_usd: 2750.00
-  last_price_usd: 19.60
-  value_usd: 2218.76
-  pnl_usd: -531.24
-  pnl_pct: -19.32
-  weight_pct: 88.15
+- ticker: AIS
+  name: VistaShares Artificial Intelligence Supercycle ETF
+  shares: 6.6526747
+  avg_cost_usd: 66.8272
+  cost_usd: 444.58
+  last_price_usd: 53.84
+  value_usd: 358.18
+  pnl_usd: -86.40
+  pnl_pct: -19.43
+  weight_pct: 74.96
 
 - ticker: TTXU
   name: Direxion Daily Technology Top 5 Bull 2X ETF
   shares: 4.0
   avg_cost_usd: 37.50
   cost_usd: 150.00
-  last_price_usd: 36.50
-  value_usd: 145.99
-  pnl_usd: -4.01
-  pnl_pct: -2.67
-  weight_pct: 5.80
-
-- ticker: AIS
-  name: VistaShares Artificial Intelligence Supercycle ETF
-  shares: 1.9722662
-  avg_cost_usd: 75.72
-  cost_usd: 149.34
-  last_price_usd: 77.18
-  value_usd: 152.22
-  pnl_usd: 2.88
-  pnl_pct: 1.93
-  weight_pct: 6.04
+  last_price_usd: 29.91
+  value_usd: 119.64
+  pnl_usd: -30.36
+  pnl_pct: -20.24
+  weight_pct: 25.04

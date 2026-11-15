@@ -1,10 +1,14 @@
 # Your target and your rules. Pure data — edit freely.
-# `make review` applies them to config/holdings.yaml; it never writes this file.
+# `make review` applies them to config/holdings.yaml. With `auto_select: true` (below) it
+# also REWRITES the `targets:` block to its fresh selection; everything above `targets:`
+# stays as you wrote it. Each swap is logged in analysis/target_changes.csv.
 # Weights are percent; whatever is left to 100 is CASH.
 # wait_for / exit_if use the same kinds as config/watch.yaml
-# (close_above | close_below | close_above_sma200 | close_below_sma200 | breadth_above | breadth_below).
-as_of: "2026-11-08"
-note: "path 2 — 30/35/35 model from REPORT 2026-11-01/11-08"
+# (close_above | close_below | close_above_sma200 | close_below_sma200 | breadth_above | breadth_below),
+# plus close_below_chandelier: a trailing exit with no level to retype, e.g.
+#   exit_if: {when: close_below_chandelier}   # highest high of 22 bars - 3 x ATR(22)
+as_of: "2026-11-15"
+note: "owner 2026-11-15: ALL IN AIS (EDCA plan in config/edca.yaml); auto_select off"
 
 rules:
   band_pp: 5                 # act only when |current - effective target| > band (percentage points)
@@ -19,6 +23,15 @@ rules:
   on_gate_fail: cash         # cash | keep — a HELD target ticker that fails the gate: its sleeve becomes cash, or stays;
                              #   a failing fund that is not held is never entered, whichever you pick
   on_unknown: keep           # keep | cash — gate cannot be evaluated (same: keep only keeps a held sleeve)
+  # Optional, per failed leg (unset = on_gate_fail). Evidence to read first: `make rule-replay`
+  # (the trend leg alone, replayed on each fund's history, next to holding it).
+  on_trend_fail: keep        # a HELD target below its SMA200 / in a fresh death cross: keep, or cash
+                             #   (owner 2026-11-15, ALL IN AIS: keep, so AIS shows WAIT, not SELL)
+  # on_business_fail: cash   # a HELD target whose consensus growth fails min_growth: keep, or cash
+  # Optional: points of the account one position may lose if sold at its exit_if level.
+  # `make review` then shows the weight that loses exactly that (risk_cap_pct) and names
+  # every holding or target above it. It warns; it changes no trade.
+  # max_loss_per_position_pp: 3
   max_pack_age_days: 14      # warn when the latest pack is older
   max_holdings_age_days: 7   # warn when holdings.yaml as_of is older than this vs the price date
   max_price_age_bdays: 3     # warn when the last close is more than this many business days before today (New York)
@@ -27,20 +40,41 @@ rules:
   max_cluster_pct: 50        # a theme above this share of the account stops new ADDs into it
   min_bets: 2.0              # warn when the effective number of independent bets of the rule-implied mix is below this
   on_cluster_cap: wait       # wait | warn — an ADD that would push its theme over the cap becomes WAIT, or only warns
+  # What a challenger must be before `make review` names it beside a SELL (Section 2 shows
+  # every challenger and the rule it failed). It names, it never buys: a replacement enters
+  # your mix only when you add it to `targets` with a weight. Yours to change.
+  replace_allow_slow: false  # false: a replacement's consensus growth must reach slow_growth (above)
+  replace_prior_min: middle  # top | middle | any — lowest evidence-prior third allowed (any = ignore the prior)
+  replace_lookthru_min: weak # ok | weak | any — lowest look-through quality allowed
+  replace_min_profitable: 0.5  # profitable share of the visible holdings must be at least this (0 = off)
+  replace_min_breadth: 0.5   # share of weight with EPS estimates revised up must be at least this (0 = off)
+  replace_other_cluster: true  # must be a different theme (correlation < cluster_rho) from what you keep or target
+  # Auto-selection (you asked 2026-11-14: "change it whenever a better one turns up").
+  # true: every `make review` (and `make edca`, which runs it) re-picks the best fund per
+  # slot with the rules above and rewrites `targets:` before computing anything. A target
+  # still picked keeps its row and levels; one that drops out hands its slot and weight
+  # to the new pick (same theme first). The new row's levels come from the pack:
+  #   wait_for close_above = nearest pivot above the close (auto_entry: none = no wait)
+  #   exit_if  close_below = nearest pivot below - auto_stop_atr x ATR14 (120d low if none)
+  # It refuses (and says why) on a stale pack, fundamentals from an older pack, blank
+  # holdings above auto_max_blank_holdings, or old prices. Frozen rows are never touched.
+  # Switching threshold (you asked 2026-11-15: "เพิ่มกฎกันสลับ"): a fund in `targets` is
+  # replaced only when the rival's consensus growth leads it by MORE than auto_min_edge
+  # (0.04 = 4 points; 0 = any lead, the behaviour before). A fund that fails a gate or a
+  # replace_* rule is replaced whatever the lead. Where 0.04 comes from: between packs a
+  # week apart one fund's own figure moved by 0.6 points at the median, 1.9 at the 75th
+  # percentile and 4.1 at the 90th (122 fund-weeks, packs 2026-10-05..11-14), so a smaller
+  # lead is inside the figure's own noise. A starting value, yours to change.
+  auto_select: false         # owner 2026-11-15: ALL IN AIS — review no longer re-picks targets
+  auto_entry: pivot_above
+  auto_stop_atr: 2
+  auto_max_blank_holdings: 0.05
+  auto_min_edge: 0.04
 
 targets:                     # weights in percent; the remainder to 100 is CASH
-- ticker: IBB
-  weight: 35
-  wait_for: {when: close_below, level: 212.00}   # entry zone top (REPORT 11-08: 206-212)
-  exit_if:  {when: close_below, level: 196.04}   # stop
-- ticker: SKYY
-  weight: 35
-  wait_for: {when: close_above, level: 155.76}   # same vocabulary as watch.yaml
-  exit_if:  {when: close_below, level: 135.23}
-- ticker: SMH
-  weight: 30
-  wait_for: {when: close_above_sma200}
+# owner 2026-11-15: ALL IN AIS. XBI / IGV / FDN (auto 2026-11-13) removed; the auto swaps stay in
+# analysis/target_changes.csv. review shows AIS as WAIT (theme cap, trend) — the EDCA plan buys anyway.
+- ticker: AIS
+  weight: 100
 - ticker: TTXU
   freeze: true               # undecided: show facts, compute no trade
-- ticker: AIS
-  freeze: true

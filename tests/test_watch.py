@@ -73,3 +73,50 @@ def test_load_rejects_bad_files(tmp_path, body):
     p.write_text(body)
     with pytest.raises(ValueError):
         w.load_conditions(p)
+
+
+def _bars(last_close=100.0, n=60):
+    """Flat at 100 with a 2-point daily range, then one final close."""
+    idx = pd.bdate_range("2026-01-01", periods=n)
+    close = pd.Series(100.0, index=idx)
+    close.iloc[-1] = last_close
+    c = pd.DataFrame({"AAA": close})
+    return c, c + 1.0, c - 1.0  # closes, highs, lows
+
+
+def test_close_below_chandelier_compares_the_close_with_that_days_trailing_level():
+    import analytics as ta
+
+    closes, highs, lows = _bars(last_close=94.0)
+    row = w.check([_cond("AAA", "close_below_chandelier")], closes, highs=highs, lows=lows).iloc[0]
+    level = ta.chandelier_stop(highs["AAA"], lows["AAA"], closes["AAA"], window=22, mult=3.0)
+    assert 94.0 < level < 95.0  # 101 high - 3 x an ATR just above 2
+    assert row["level"] == pytest.approx(level, abs=1e-4)
+    assert bool(row["met_latest"]) is True and row["first_met_in_window"] == "2026-03-25"
+    assert row["distance"] == pytest.approx(94.0 / level - 1, abs=1e-5)
+
+
+def test_close_above_the_chandelier_level_is_not_met():
+    closes, highs, lows = _bars(last_close=100.0)
+    row = w.check([_cond("AAA", "close_below_chandelier")], closes, highs=highs, lows=lows).iloc[0]
+    assert bool(row["met_latest"]) is False and row["level"] == pytest.approx(95.0)
+
+
+def test_chandelier_condition_without_high_low_bars_is_an_error_not_a_guess():
+    closes, _, _ = _bars()
+    row = w.check([_cond("AAA", "close_below_chandelier")], closes).iloc[0]
+    assert row["error"] == "no_high_low_data"
+
+
+def test_chandelier_condition_needs_a_full_window():
+    closes, highs, lows = _bars(n=10)
+    row = w.check([_cond("AAA", "close_below_chandelier")], closes, highs=highs, lows=lows).iloc[0]
+    assert row["error"] == "fewer_than_22_bars"
+
+
+def test_chandelier_condition_loads_without_a_level(tmp_path):
+    f = tmp_path / "watch.yaml"
+    f.write_text("conditions:\n- {ticker: ibb, when: close_below_chandelier}\n")
+    assert w.load_conditions(f) == [
+        {"ticker": "IBB", "when": "close_below_chandelier", "level": None, "note": ""}
+    ]

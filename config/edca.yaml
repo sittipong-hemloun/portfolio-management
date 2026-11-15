@@ -1,0 +1,41 @@
+# Your EDCA (enhanced dollar-cost averaging) plan. Pure data — edit freely.
+# `make edca` reads it every month: it runs `make review` first, then writes
+# data/edca.md and one block per month in analysis/edca/ledger.csv.
+# Nothing here is chosen for you.
+#
+# The rule (Dunham & Friesen 2012): every month put in `base`. A fund whose last
+# COMPLETED calendar month was down gets its share of base + step; one that was up
+# gets base - step. Each fund's share of base and step follows its weight.
+# `monthly_range: [least, most]` says the same thing the way you described it: when
+# every fund rose the month invests the least, when every fund fell the most, so
+# base = the middle (7,500) and step = half the width (2,500).
+confirmed: true      # you confirmed on 2026-11-14: 5,000-10,000 baht a month, not fixed.
+                     # false again = the report warns on top and stops writing the ledger.
+currency: THB        # the currency your monthly amounts are in (USD, THB, ...)
+monthly_range: [5000, 10000]   # least and most you put in per month
+# base: 7500         # the other way to say it (do not give both)
+# step: 2500
+floor: 0             # no fund's amount goes below this
+cap_multiple: 2      # no fund's amount goes above this multiple of its base share
+on_blocked: buy      # owner 2026-11-15: ALL IN AIS — buy by the EDCA rule even when make review says WAIT / SELL / FROZEN
+                     # hold | buy — a fund `make review` does not let you buy this month
+                     #   (its row is WAIT, SELL, FROZEN, TRIM, or it is not in the review):
+                     #   hold = that fund's amount stays in cash, listed as held back
+                     #   buy  = buy it anyway (plain EDCA; the review is ignored)
+# A month when you have less than the rule asks for: `make edca BUDGET=6000` scales every
+# fund down by the same factor for that month (it never adds money).
+# funds: leave out to follow the weighted targets of config/target.yaml, or list your own.
+funds:
+- {ticker: AIS, weight: 100}
+# --- Take profit and buy-back reserve (design 2026-11-15). The numbers are yours: until you
+# --- fill them in, nothing is sold and the reserve is not spent. Fractions, not percent.
+# reserve_start_usd:       # USD set aside as the starting reserve
+# take_profit:             # sell part of the fund when the last month-end close is far above its SMA200
+#   when: close_above_sma200_pct
+#   level:                 # 0.5 = more than 50% above SMA200
+#   sell_fraction:         # 0.25 = sell a quarter of the shares held
+# deploy:                  # spend part of the reserve when the fund is far below its 252-day high
+#   when: drawdown_from_high_pct
+#   level:                 # 0.35 = 35% or more below the high
+#   fraction:              # 0.5 = half of what is left, each month the condition holds
+# replay_proxy:            # a longer-history fund to test your levels on, e.g. SOXX

@@ -54,10 +54,64 @@ a Claude session does the analysis.
 - **Owner tools** — `make holdings MIX=...` (what-if risk of weights the owner types)
   and `make watch` (`config/watch.yaml` conditions; weekly scheduled task).
 
+- **Signal test + evidence prior** (2026-11-12) — `src/signal_test.py`: point-in-time
+  rank IC of each price fact against forward 1m / 3m / 6m returns on this watchlist,
+  non-overlapping windows, both halves reported (Grinold & Kahn's information
+  coefficient; Harvey, Liu & Zhu 2016 on testing many signals at once). `src/prior.py`
+  writes each fund's percentile on the configured signals into the pack. The first
+  ranking in the code, at the owner's request; price history only.
+- **Ledger diagnostics + calibration** (2026-11-12) — `outcomes`: a pick's rank inside
+  its own universe (selection vs market), the return after a broken level, the prior
+  on the pick date, and the Brier score of stated probabilities (Tetlock; proposal A2
+  of RESEARCH_2026-11-08).
+- **Loss at exit + chandelier level** (2026-11-12) — `review` adds what the owner's
+  `exit_if` levels bound in points of the account; facts gain `chandelier_stop`
+  (LeBeau's chandelier exit) as a trailing reference.
+
+- **Rule replay** (2026-11-13) — `src/rule_replay.py`: the owner's trend gate replayed
+  per fund against holding, decided weekly, traded a bar later (Faber 2007's
+  10-month-SMA timing result on asset classes: lower drawdown, similar return; here on
+  thematic funds the drawdown result holds and the return result does not). `review`
+  quotes it per position; `on_trend_fail` / `on_business_fail` and
+  `max_loss_per_position_pp` are the owner-side rules it informs. Since 2026-11-14 the
+  replay also pays idle cash the fed funds rate (`*_cash` columns): the 0% figure
+  overstated what the rule cost in high-rate years.
+
+- **Wider look-through** (2026-11-14) — `src/fund_holdings.py`: the business roll-up reads
+  25 holdings instead of ten. Chan, Jegadeesh & Lakonishok (1996) is why the estimate
+  columns matter (revisions in consensus forecasts predict returns for 6-12 months);
+  reading only a fund's ten largest names overstated them for cap-weighted funds.
+- **Dated catalysts** (2026-11-14) — `src/catalysts.py`: weight of a fund's holdings
+  reporting earnings within 7 / 14 / 30 days.
+- **Official fund flows** (2026-11-14) — `src/edgar.py`: sales minus redemptions from each
+  fund's SEC N-PORT → `flows.csv`. Read as a crowding gauge: Brown, Davies &
+  Ringgenberg (2021, Review of Finance) found high-flow ETFs returned less afterwards
+  (non-fundamental demand that reverses). Quarterly and one to five months old here,
+  so weaker than the monthly flows of that study.
+- **Filed holdings for the look-through** (2026-11-14) — the same filing lists every
+  position by CUSIP; `src/openfigi.py` maps CUSIP → ticker, so funds without an Alpha
+  Vantage list are also read past their top ten.
+- **Analyst rating changes** (2026-11-14) — `src/analyst_trends.py`: the change, not the
+  level (Womack 1996; Jegadeesh, Kim, Krische & Lee 2004).
+- **Second price source** (2026-11-14) — `src/price_check.py`: `review` compares each
+  close it uses with Nasdaq's and warns on a mismatch.
+- **Monthly EDCA system** (2026-11-13) — `src/edca.py` on `config/edca.yaml`, following
+  the review, with a ledger (Dunham & Friesen 2012).
+
 ## Considered, deliberately skipped
 
-- **Full backtest engine / walk-forward** — out of scope; `as_of` is enough to
-  reconstruct a past snapshot on demand.
+- **Volatility-managed exposure** (Moreira & Muir 2017) — scaling a position down when
+  recent variance is high looked good in spanning regressions but did not beat the
+  unmanaged version in direct, real-time comparisons (Cederburg, O'Doherty, Wang &
+  Yan 2020, 103 strategies; DeMiguel et al. 2024 on costs). Not added as a rule.
+- **Bands and slower schedules for the trend gate** — tested in a spike on 2026-11-13
+  (3%, 5%, 10% bands; monthly decisions): the return cost stayed at 2-4% a year.
+  Consistent with Kaminski & Lo (2014): a stop rule lowers expected return unless
+  returns trend, and helps only where they do.
+
+- **Full backtest engine / walk-forward** — still out of scope: no trades, costs or
+  position sizing are simulated. `make signal-test` covers the narrow question of
+  whether a fact ranked forward returns; `as_of` reconstructs a past snapshot.
 - **Multi-agent orchestration** (AI-hedge-fund style) — one Claude session with
   this toolkit + MCP covers it; agents would add moving parts, not signal.
 - **RAG over filings** — MCP (`bigdata`, FMP) + WebSearch already cover unstructured.
@@ -69,7 +123,15 @@ a Claude session does the analysis.
 
 - Weighted fund P/E from holdings (needs a batch quote for the constituents —
   FMP `quote` via MCP, then weight by `top_holdings`).
-- Fund-flow history — no clean free source; WebSearch (etf.com / VettaFi), dated.
+- Fund-flow history — N-PORT filings go back to 2019: a quarterly flow series per fund
+  could be built and put through `make signal-test`. Not done.
+- Business-demand history — built 2026-11-14 as `make business-test` (XBRL frames times
+  N-PORT holdings by quarter). It covers trailing reported growth only: consensus has
+  no free history, so the live gate's own input is still untested. First result: rank
+  IC about zero at 1, 3 and 6 months (64 funds, 2019-12 to 2026-11).
+- Fund age — Ben-David, Franzoni, Kim & Moussawi (2023, RFS): specialised ETFs are
+  launched on attention-grabbing, overvalued themes. `fund_profile` reads the
+  inception date; no fact uses it yet.
 - Survivorship: the watchlist is funds that exist today; fine for forward-looking
   work, a caveat for any historical `as_of` study.
 - Research scan 2026-10-31 → [RESEARCH_2026-10-31.md](RESEARCH_2026-10-31.md) §4:

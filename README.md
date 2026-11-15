@@ -30,10 +30,11 @@ is 3.14 with a broken `ensurepip`.
 
 ## Design split
 
-**Code fetches and computes facts. It does not score, rank, or recommend.**
-Every function is deterministic math or a raw fund fact. Interpretation — regime,
-valuation, momentum read, which ETFs and in what order — is the analyst's / Claude's
-job, done from the tables the code produces.
+**Code fetches and computes facts. It does not recommend.** Every function is
+deterministic math or a raw fund fact, with one stated exception: `src/prior.py`
+ranks funds on the price signals that `make signal-test` measured, as a prior to
+argue with. Interpretation — regime, valuation, which ETFs and in what order — is
+the analyst's / Claude's job, done from the tables the code produces.
 
 | path | purpose |
 |------|---------|
@@ -49,15 +50,29 @@ job, done from the tables the code produces.
 | `src/fred.py` | FRED macro series (list in `config/run.yaml` `fred_series`) merged into `macro.snapshot` |
 | `src/dashboard.py` | **web view** (`make app`, Streamlit). Display only: broker positions + the selected evidence pack. Never scores or ranks. |
 | `src/holdings.py` | owner's broker positions from `config/holdings.yaml` + arithmetic on them (value, P&L, weight, risk share, drawdown of the mix). Facts only. |
-| `src/review.py` | `make review`: applies the owner's `config/target.yaml` rules to `config/holdings.yaml` → `data/review.md` (gate, challengers, drift, rule-implied actions, risk). Never invents a weight. |
-| `src/outcomes.py` | realised returns and stop / invalidation breaches of the picks recorded in `analysis/runs/<date>/picks.json` |
+| `src/review.py` | `make review`: **the portfolio-management page.** Applies the owner's `config/target.yaml` rules to `config/holdings.yaml` → `data/review.md`: a decision sheet (sell / hold / add / wait per position, the rule that fired, what would change it), a fresh selection (what the same rules pick today with no target list, beside the names in target.yaml), rule-named replacements for a SELL, what changed since the last review, then gates, challengers, drift, risk and loss at exit. Never invents a weight; with `auto_select: true` in target.yaml it rewrites the targets to the fresh selection (slot weights kept, levels from the pack, log in `analysis/target_changes.csv`). |
+| `src/outcomes.py` | what every pick in `analysis/runs/<date>/picks.json` did: return, rank among the funds it competed with, stop / invalidation breaches and what followed them, its evidence prior on the pick date, and the Brier score of any stated probability |
+| `src/signal_test.py` | `make signal-test`: point-in-time rank IC of each price fact (and the prior composite) against forward 1m / 3m / 6m returns on this watchlist → `data/signal_test.md` |
+| `src/rule_replay.py` | `make rule-replay`: the trend gate of `review` replayed on each fund's history next to holding it (return a year with idle cash at 0% and at the fed funds rate, worst drawdown, time in market, switches) → `data/rule_replay.md`; `review` quotes it as `gate_record` |
+| `src/fund_holdings.py` | every holding of a fund (Alpha Vantage `ETF_PROFILE`, free key), cached a month; `fundamentals` reads the heaviest `lookthru_max_holdings` names instead of yfinance's ten |
+| `src/edgar.py` | SEC N-PORT (free, no key; `SEC_EDGAR_CONTACT` in the User-Agent): official fund flows and net assets → `flows.csv` in the pack, and each fund's filed holdings for the look-through when no current list exists |
+| `src/xbrl.py` | reported revenue by company and quarter from SEC XBRL frames (free, no key), with the date each figure was due: the only free history of company fundamentals |
+| `src/business_test.py` | `make business-test`: each fund's past holdings (N-PORT, from the filing date) and their reported revenue growth (from the filing deadline) against the fund's forward return → `data/business_test.md`. Trailing growth, not consensus |
+| `src/openfigi.py` | CUSIP → US ticker through OpenFIGI's free mapping API, cached; what turns a filing's holdings into symbols |
+| `src/analyst_trends.py` | change in analysts' ratings on each fund's holdings over about three months (Finnhub, free key) → `analyst_trends.csv` in the pack |
+| `src/price_check.py` | a second source for the last close (Nasdaq quote API, no key); `review` prints how many of its closes matched and warns on a mismatch |
+| `src/catalysts.py` | dated catalysts: the weight of each fund's holdings reporting earnings within 7 / 14 / 30 days (Finnhub calendar, free key) → `catalysts.csv` in the pack |
+| `src/prior.py` | the evidence prior: each fund's percentile on `prior_signals` (run.yaml) → `prior.csv` / `prior.md` in every full pack. The only ranking in the code; price history only |
 | `src/runs.py` | discover + load completed `analysis/runs/<date>/` packs; `facts_history()` for one metric across runs. Read-only. |
 | `src/snapshots.py` | `make snapshot` (weekly): today's analyst estimates (`est_*`) and ETF assets → `analysis/snapshots/<New York date>/`. Refuses a week with no estimates (exit 2); flags one without assets (exit 3). |
 | `src/db.py` | DuckDB SQL over the Parquet copy of every live run (`make query`, `make sync-db`) |
 | `src/data_fetcher.py` | generic OHLCV downloader + disk cache; general-purpose |
 | `config/watchlist.yaml` | **editable ETF list** — pure data, `ticker` + your tags. Edit freely. |
 | `config/holdings.yaml` | **what the owner actually holds** — hand-recorded broker positions, dated `as_of`. Read by `src/holdings.py`, `src/review.py` and the dashboard. When updating it from a broker screenshot, also record `cash_usd` (uninvested USD); without it `make review` computes weights as if cash were 0. |
+| `src/edca.py` | `make edca`: the monthly EDCA system — the owner's `config/edca.yaml` plan, the Dunham-Friesen step rule per fund, buys only where `make review` says HOLD or ADD, a monthly ledger in `analysis/edca/ledger.csv`, and a DCA-vs-EDCA replay |
+| `config/edca.yaml` | **the owner's EDCA plan** — monthly base and step, funds (or follow target.yaml), what to do with a fund the review blocks; `confirmed: false` until the owner puts in real amounts |
 | `config/target.yaml` | **the owner's target rules** — target weights and gate / drift / band rules. Read by `src/review.py` only. |
+| `.env` / `.env.example` | free API keys (FRED, Alpha Vantage, Finnhub) and the SEC contact address; `.env` is git-ignored |
 | `config/run.yaml` | run params — periods, windows, RRG, benchmarks, macro proxies, cache TTL |
 | `config/etf_universe.py` | thin YAML loader (`ETF_UNIVERSE`, `RUN_CONFIG`, `universe_tickers()`, …) |
 | `notebooks/` | `demo.ipynb` (data_fetcher), `cio_analysis.ipynb` (evidence pack) |
@@ -70,7 +85,7 @@ job, done from the tables the code produces.
 | `prompts/cio-etf-brief.md` | **reusable analysis prompt** — no dates or findings baked in |
 | `analysis/runs/<date>/` | dated evidence packs, never overwritten |
 | `analysis/snapshots/<date>/` | weekly estimate + ETF-asset history (`fundamentals.csv`, `constituents.csv`, `etf_assets.csv`). Irreplaceable: tracked in git, never overwritten. |
-| `Makefile` | `setup / check / test / lint / typecheck / fmt / brief / macro / collect / fundamentals / profile / nb / nb-clean / check-picks / query / sync-db` |
+| `Makefile` | `make help` lists every target |
 | `data/` | generated output + cache. Git-ignored. |
 
 ## CIO sub-sector ETF workflow
@@ -85,11 +100,15 @@ make profile T=GDXJ                               # deep profile per fund
 jupyter lab notebooks/cio_analysis.ipynb          # charts
 make app                                          # Streamlit dashboard: holdings + evidence pack, localhost:8501
 make outcomes                                     # what every recorded pick (picks.json) did since -> data/outcomes.*
+make signal-test                                  # which pack facts ranked forward returns on this watchlist
+make rule-replay                                  # what the sell-below-SMA200 rule did on each fund vs holding it
+make review                                       # THE portfolio page: sell / hold / add / wait per position, by your rules
 make holdings                                     # risk of the current holdings mix (vol, risk share, drawdown)
 make holdings MIX="SMH=30,SKYY=35,IBB=35"         # what-if: the same facts for weights you choose (CASH allowed)
 make watch                                        # which config/watch.yaml conditions hold on the latest close
 make base-rates WHEN="drawdown_252d<-0.3"         # what happened next, historically, after that condition began
-make edca PLAN="IBB=35,SKYY=35" BASE=300 STEP=150 # your EDCA amounts this month (ARGS=--replay for DCA vs EDCA)
+make edca                                         # this month's EDCA under config/edca.yaml, following make review (ARGS=--replay)
+make edca PLAN="IBB=35,SKYY=35" BASE=300 STEP=150 # one-off EDCA calculator, no config / review / ledger
 ```
 
 Past runs live in `analysis/runs/<date>/` and are never overwritten — don't quote

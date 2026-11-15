@@ -8,6 +8,10 @@ do about it, and it never adds a condition of its own.
 Kinds:
   close_above / close_below            close vs a fixed price `level`
   close_above_sma200 / close_below_sma200  close vs that day's SMA (`sma_window`)
+  close_below_chandelier               close vs that day's trailing level: highest high
+                                       of the last 22 bars - 3 x ATR(22) (`chandelier` in
+                                       run.yaml). No `level`: it moves up with the price,
+                                       so it never needs retyping. Needs high / low bars
   breadth_above / breadth_below        a fund's `est_eps_up90_1y_share` in the latest
                                        evidence pack vs `level` (0-1); pack-dated,
                                        so it has no daily window
@@ -29,12 +33,15 @@ import analytics as ta  # noqa: E402
 import runmeta  # noqa: E402
 import runs  # noqa: E402
 from digest import frame_md  # noqa: E402
+from etf_universe import RUN_CONFIG  # noqa: E402
 
 WATCH_PATH = _ROOT / "config" / "watch.yaml"
 PRICE_KINDS = ("close_above", "close_below")
 SMA_KINDS = ("close_above_sma200", "close_below_sma200")
+CHANDELIER_KINDS = ("close_below_chandelier",)
+COMPUTED_KINDS = SMA_KINDS + CHANDELIER_KINDS  # the level comes from prices, not the file
 BREADTH_KINDS = ("breadth_above", "breadth_below")
-KINDS = PRICE_KINDS + SMA_KINDS + BREADTH_KINDS
+KINDS = PRICE_KINDS + COMPUTED_KINDS + BREADTH_KINDS
 
 
 def load_conditions(path: Path | str | None = None) -> list[dict]:
@@ -47,7 +54,7 @@ def load_conditions(path: Path | str | None = None) -> list[dict]:
         if not ticker or kind not in KINDS:
             raise ValueError(f"condition {i}: need a ticker and `when` in {KINDS}, got {c}")
         level = c.get("level")
-        if kind not in SMA_KINDS:
+        if kind not in COMPUTED_KINDS:
             if level is None:
                 raise ValueError(f"condition {i} ({ticker} {kind}) needs a `level`")
             level = float(level)
@@ -69,6 +76,10 @@ def check(
     breadth_date: str | None = None,
     lookback: int = 5,
     sma_window: int = 200,
+    highs: pd.DataFrame | None = None,
+    lows: pd.DataFrame | None = None,
+    chandelier_window: int | None = None,
+    chandelier_mult: float | None = None,
 ) -> pd.DataFrame:
     """One row per condition, in the file's order. Facts.
 
@@ -76,8 +87,13 @@ def check(
     first for a point-in-time view). `met_latest` compares the last close;
     `first_met_in_window` is the first of the last `lookback` closes that met it.
     A ticker without prices, or without enough bars for the SMA, gets an `error`.
+    A chandelier condition also needs `highs` / `lows` (same shape as `closes`); its
+    window and multiple default to `chandelier` in run.yaml, as the pack fact does.
     """
     breadth = breadth or {}
+    trail_cfg = RUN_CONFIG.get("chandelier", {})
+    window = int(chandelier_window or trail_cfg.get("window", 22))
+    mult = float(chandelier_mult or trail_cfg.get("mult", 3))
     rows = []
     for c in conditions:
         t, kind = c["ticker"], c["when"]
@@ -99,6 +115,19 @@ def check(
             level = ta.sma(px, sma_window)
             if pd.isna(level.iloc[-1]):
                 rows.append({**row, "error": f"fewer_than_{sma_window}_bars"})
+                continue
+        elif kind in CHANDELIER_KINDS:
+            if highs is None or lows is None or t not in highs or t not in lows:
+                rows.append({**row, "error": "no_high_low_data"})
+                continue
+            if len(px) < window:
+                rows.append({**row, "error": f"fewer_than_{window}_bars"})
+                continue
+            level = ta.chandelier_series(
+                highs[t].reindex(px.index), lows[t].reindex(px.index), px, window, mult
+            )
+            if pd.isna(level.iloc[-1]):
+                rows.append({**row, "error": "no_high_low_data"})
                 continue
         else:
             level = pd.Series(c["level"], index=px.index)
@@ -158,11 +187,27 @@ if __name__ == "__main__":
     conds = load_conditions()
     tickers = sorted({c["ticker"] for c in conds if c["when"] not in BREADTH_KINDS})
     raw = yf.download(tickers, period="2y", interval="1d", auto_adjust=False, progress=False)
-    closes = raw["Close"]
-    closes = closes.to_frame(tickers[0]) if isinstance(closes, pd.Series) else closes
-    closes = ta.as_of(closes.dropna(how="all"), args.as_of)
+
+    def wide(field: str) -> pd.DataFrame:
+        frame = raw[field]
+        frame = frame.to_frame(tickers[0]) if isinstance(frame, pd.Series) else frame
+        return ta.as_of(frame.dropna(how="all"), args.as_of)
+
+    closes = wide("Close")
+    if args.as_of is None:  # during US hours today's bar is a live price, not a close
+        from datetime import datetime
+
+        closes, _ = ta.drop_unfinished_bar(closes, datetime.now(ta.NY_TZ))
     breadth, bdate = _breadth(args.as_of)
-    out = check(conds, closes, breadth, breadth_date=bdate, lookback=args.lookback)
+    out = check(
+        conds,
+        closes,
+        breadth,
+        breadth_date=bdate,
+        lookback=args.lookback,
+        highs=wide("High").reindex(closes.index),
+        lows=wide("Low").reindex(closes.index),
+    )
 
     stem = Path(args.stem or _ROOT / "data" / "watch")
     stem.parent.mkdir(parents=True, exist_ok=True)

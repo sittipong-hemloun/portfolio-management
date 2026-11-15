@@ -13,7 +13,16 @@ import holdings as hd
 import runs
 
 _APP = Path(__file__).resolve().parent.parent / "src" / "dashboard.py"
-_TABS = ["Portfolio", "ETF facts", "Fundamentals", "Macro", "History"]
+_TABS = [
+    "Portfolio",
+    "Review",
+    "EDCA",
+    "Outcomes",
+    "ETF facts",
+    "Fundamentals",
+    "Macro",
+    "History",
+]
 
 pytestmark = pytest.mark.skipif(not runs.list_runs(), reason="no evidence pack in analysis/runs")
 
@@ -31,8 +40,15 @@ def test_renders_without_exception(app):
     assert not app.exception, [e.value for e in app.exception]
 
 
-def test_has_the_five_tabs(app):
+def test_has_the_tabs(app):
     assert [t.label for t in app.tabs] == _TABS
+
+
+def test_review_edca_outcomes_subheaders(app):
+    subheaders = [s.value for s in app.subheader]
+    assert "Portfolio review (target.yaml rules)" in subheaders
+    assert "Enhanced Dollar-Cost Averaging (EDCA)" in subheaders
+    assert "Outcomes of recorded picks" in subheaders
 
 
 def test_portfolio_metrics_come_from_holdings_yaml(app):
