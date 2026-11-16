@@ -8,16 +8,19 @@
 # gets base - step. Each fund's share of base and step follows its weight.
 # `monthly_range: [least, most]` says the same thing the way you described it: when
 # every fund rose the month invests the least, when every fund fell the most, so
-# base = the middle (7,500) and step = half the width (2,500).
-confirmed: true      # you confirmed on 2026-11-14: 5,000-10,000 baht a month, not fixed.
-                     # false again = the report warns on top and stops writing the ledger.
+# base = the middle and step = half the width. The same number twice (step 0) is plain
+# DCA: the same amount every month whatever the last month did.
+confirmed: true      # you confirmed on 2026-11-14 (5,000-10,000 baht a month, EDCA) and changed
+                     # it on 2026-11-15 to plain DCA of 7,500 baht a month. A month with less:
+                     # make edca BUDGET=<baht>. false again = the report warns and stops the ledger.
 currency: THB        # the currency your monthly amounts are in (USD, THB, ...)
-monthly_range: [5000, 10000]   # least and most you put in per month
+monthly_range: [7500, 7500]    # owner 2026-11-15: DCA, 7,500 baht every month (was [5000, 10000] EDCA)
 # base: 7500         # the other way to say it (do not give both)
 # step: 2500
 floor: 0             # no fund's amount goes below this
 cap_multiple: 2      # no fund's amount goes above this multiple of its base share
-on_blocked: buy      # owner 2026-11-15: ALL IN AIS — buy by the EDCA rule even when make review says WAIT / SELL / FROZEN
+on_blocked: buy      # owner 2026-11-15: buy by the plan even when make review says WAIT / SELL / FROZEN
+                     #   or the fund is not in the review at all (DRAM is not in target.yaml yet)
                      # hold | buy — a fund `make review` does not let you buy this month
                      #   (its row is WAIT, SELL, FROZEN, TRIM, or it is not in the review):
                      #   hold = that fund's amount stays in cash, listed as held back
@@ -26,7 +29,7 @@ on_blocked: buy      # owner 2026-11-15: ALL IN AIS — buy by the EDCA rule eve
 # fund down by the same factor for that month (it never adds money).
 # funds: leave out to follow the weighted targets of config/target.yaml, or list your own.
 funds:
-- {ticker: AIS, weight: 100}
+- {ticker: DRAM, weight: 100}   # owner 2026-11-15: monthly DCA moves from AIS to DRAM (Roundhill Memory ETF)
 # --- Take profit and buy-back reserve (design 2026-11-15). The numbers are yours: until you
 # --- fill them in, nothing is sold and the reserve is not spent. Fractions, not percent.
 # reserve_start_usd:       # USD set aside as the starting reserve

@@ -100,6 +100,11 @@ watchlist:
   sub_sector: Semiconductors (30-stock)
   group: semis
   benchmark: XLK
+- ticker: DRAM
+  name: Roundhill Memory ETF
+  sub_sector: Memory chips (DRAM / NAND / HBM makers - Samsung, SK hynix, Micron)
+  group: semis
+  benchmark: XLK
 - ticker: IGV
   name: iShares Expanded Tech-Software
   sub_sector: Application + systems software

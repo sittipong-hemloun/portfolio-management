@@ -8,7 +8,7 @@
 # plus close_below_chandelier: a trailing exit with no level to retype, e.g.
 #   exit_if: {when: close_below_chandelier}   # highest high of 22 bars - 3 x ATR(22)
 as_of: "2026-11-15"
-note: "owner 2026-11-15: ALL IN AIS (EDCA plan in config/edca.yaml); auto_select off"
+note: "owner 2026-11-15: target moves to DRAM 100%, AIS frozen (EDCA plan in config/edca.yaml); auto_select off"
 
 rules:
   band_pp: 5                 # act only when |current - effective target| > band (percentage points)
@@ -72,9 +72,11 @@ rules:
   auto_min_edge: 0.04
 
 targets:                     # weights in percent; the remainder to 100 is CASH
-# owner 2026-11-15: ALL IN AIS. XBI / IGV / FDN (auto 2026-11-13) removed; the auto swaps stay in
-# analysis/target_changes.csv. review shows AIS as WAIT (theme cap, trend) — the EDCA plan buys anyway.
-- ticker: AIS
+# owner 2026-11-15: DRAM 100%, AIS frozen (was ALL IN AIS). XBI / IGV / FDN (auto 2026-11-13) removed;
+# the auto swaps stay in analysis/target_changes.csv. The held AIS position is shown, no trade computed.
+- ticker: DRAM
   weight: 100
+- ticker: AIS
+  freeze: true               # owner 2026-11-15: show facts, compute no trade
 - ticker: TTXU
   freeze: true               # undecided: show facts, compute no trade
