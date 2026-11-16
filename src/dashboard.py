@@ -23,6 +23,7 @@ import streamlit as st  # noqa: E402
 import yaml  # noqa: E402
 import yfinance as yf  # noqa: E402
 
+import edca as ed  # noqa: E402
 import holdings as hd  # noqa: E402
 import outcomes as oc  # noqa: E402
 import review as rv  # noqa: E402
@@ -108,6 +109,18 @@ _ADDITIONAL_PCT_COLS = {
     "mean_p",
     "hit_share",
     "entry_prior_pctile",
+    "distance",
+}
+
+_WATCH_LEGEND = {
+    "when": "Condition type: close_above, close_below, close_above_sma200, close_below_chandelier, breadth_above, etc.",
+    "level": "Target threshold level (price or ratio)",
+    "value": "Actual current value of the underlying metric",
+    "distance": "Distance from current value to condition level (value / level - 1)",
+    "met_latest": "True if condition holds on the latest close bar",
+    "first_met_in_window": "First date within the 5-bar lookback window that met the condition",
+    "note": "Analyst note or reason from config/watch.yaml",
+    "status": "Alert state: 🔴 Triggered, 🟡 Near (<3%), ⚪ Normal",
 }
 
 
@@ -140,7 +153,7 @@ def _column_config(df: pd.DataFrame) -> dict:
     """Header tooltips from digest.METRIC_LEGEND and outcomes.OUTCOME_LEGEND plus unit-aware formats."""
     cfg = {}
     for c in df.columns:
-        tip = column_help(c) or oc.OUTCOME_LEGEND.get(c)
+        tip = column_help(c) or oc.OUTCOME_LEGEND.get(c) or _WATCH_LEGEND.get(c)
         if _is_pct(c) and _numeric(df[c]):
             cfg[c] = st.column_config.NumberColumn(help=tip, format="%.1f%%")
         elif c in _BIG_NUMBERS and _numeric(df[c]):
@@ -175,6 +188,15 @@ def _action_colour(v: object) -> str:
     return ""
 
 
+def _watch_status_color(v: object) -> str:
+    s = str(v)
+    if "Triggered" in s:
+        return f"color: {_LOSS}; font-weight: bold"
+    if "Near" in s:
+        return "color: #e69138; font-weight: bold"
+    return "color: #888888"
+
+
 def _legend_for_shown(cols: list[str]) -> None:
     lines = [f"- `{c}` — {column_help(c)}" for c in cols if column_help(c)]
     if lines:
@@ -199,23 +221,101 @@ def _review_doc() -> dict:
 
 
 @st.cache_data(ttl=60)
+def _watch_doc() -> dict:
+    csv_path = _ROOT / "data" / "watch.csv"
+    md_path = _ROOT / "data" / "watch.md"
+    cfg_path = _ROOT / "config" / "watch.yaml"
+    df = pd.DataFrame()
+    md_text = ""
+    cfg = {}
+    if csv_path.exists():
+        with contextlib.suppress(Exception):
+            df = pd.read_csv(csv_path)
+    if md_path.exists():
+        with contextlib.suppress(Exception):
+            md_text = md_path.read_text(encoding="utf-8")
+    if cfg_path.exists():
+        with contextlib.suppress(Exception), open(cfg_path, encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+    return {"df": df, "md": md_text, "config": cfg}
+
+
+@st.cache_data(ttl=60)
 def _edca_doc() -> dict:
     cfg_path = _ROOT / "config" / "edca.yaml"
     ledger_path = _ROOT / "analysis" / "edca" / "ledger.csv"
     md_path = _ROOT / "data" / "edca.md"
     cfg = {}
+    plan, plan_error = None, ""
     ledger = pd.DataFrame()
     md_text = ""
     if cfg_path.exists():
         with contextlib.suppress(Exception), open(cfg_path, encoding="utf-8") as f:
             cfg = yaml.safe_load(f) or {}
+        try:
+            plan = ed.load_plan(cfg_path)
+        except (OSError, ValueError) as exc:
+            plan_error = str(exc)
     if ledger_path.exists():
         with contextlib.suppress(Exception):
-            ledger = pd.read_csv(ledger_path)
+            ledger = ed.read_ledger(ledger_path)  # any ledger version, in LEDGER_COLS
     if md_path.exists():
         with contextlib.suppress(Exception):
             md_text = md_path.read_text(encoding="utf-8")
-    return {"config": cfg, "ledger": ledger, "md": md_text}
+    return {"config": cfg, "plan": plan, "plan_error": plan_error, "ledger": ledger, "md": md_text}
+
+
+def edca_summary(plan: ed.EdcaPlan | None, ledger: pd.DataFrame) -> dict:
+    """The latest buy month's rows, the buy-back reserve after every recorded month,
+    and the funds the plan bought against the review. Facts from the ledger."""
+    out = {"month": None, "this_month": pd.DataFrame(), "against_review": []}
+    start = plan.reserve_start_usd if plan is not None else None
+    out["reserve_usd"], out["unconfirmed"] = ed.reserve_balance(ledger, start)
+    if ledger.empty or "buy_month" not in ledger or ledger["buy_month"].dropna().empty:
+        return out
+    month = str(ledger["buy_month"].dropna().astype(str).max())
+    this = ledger[ledger["buy_month"].astype(str) == month]
+    against = this[this["status"].astype(str).str.contains("review ignored", regex=False)]
+    out.update(month=month, this_month=this, against_review=sorted(set(against["ticker"])))
+    return out
+
+
+def edca_cycle_rules(plan: ed.EdcaPlan | None) -> dict[str, str]:
+    """The owner's take-profit / deploy levels in words, or 'not set'."""
+    tp = plan.take_profit if plan is not None else None
+    dep = plan.deploy if plan is not None else None
+    return {
+        "Take profit": (
+            f"> {tp.level:.0%} above SMA200 → sell {tp.sell_fraction:.0%}" if tp else "not set"
+        ),
+        "Deploy": (
+            f"≥ {dep.level:.0%} below 252-day high → spend {dep.fraction:.0%} of reserve"
+            if dep
+            else "not set"
+        ),
+    }
+
+
+def edca_policy_text(plan: ed.EdcaPlan | None) -> str:
+    """What the plan does with a fund the review blocks, in one sentence."""
+    if plan is not None and plan.on_blocked == "buy":
+        return (
+            "on_blocked: buy — the plan buys by the EDCA rule even when make review says "
+            "WAIT / SELL / FROZEN; rows marked 'review ignored' are bought against the review."
+        )
+    return "on_blocked: hold — the plan buys only funds make review rates HOLD or ADD."
+
+
+_CYCLE_HEADING = "### รอบขายทำกำไร / เงินสำรอง"
+
+
+def edca_cycle_section(md_text: str) -> str:
+    """The take-profit / reserve lines `make edca` wrote under its cycle heading (the
+    levels that would trigger, the reserve before / after, warnings), or ''."""
+    if _CYCLE_HEADING not in md_text:
+        return ""
+    body = md_text.split(_CYCLE_HEADING, 1)[1].lstrip("\n")
+    return body.split("\n\n", 1)[0].strip()
 
 
 @st.cache_data(ttl=60)
@@ -642,9 +742,124 @@ def _tab_review(run: rn.Run) -> None:
             st.markdown(md_text)
 
 
+def _tab_watch(run: rn.Run) -> None:
+    data = _watch_doc()
+    df = data.get("df", pd.DataFrame())
+    md_text = data.get("md", "")
+    cfg = data.get("config", {})
+
+    if df.empty and not md_text and not cfg:
+        st.info(
+            "No watch conditions found under config/watch.yaml or data/watch.csv. Run `make watch` first."
+        )
+        return
+
+    st.subheader("Watch conditions & alerts (config/watch.yaml)")
+    st.caption(
+        "Conditions the owner asked to be told about, checked against recent closes. "
+        "met_latest = holds on the latest close; distance = value / level - 1 (decimal). "
+        "Facts only, no recommendations."
+    )
+
+    if not df.empty:
+
+        def _get_status(r: pd.Series) -> str:
+            if bool(r.get("met_latest")):
+                return "🔴 Triggered"
+            dist = r.get("distance")
+            if pd.notna(dist) and abs(float(dist)) <= 0.03:
+                return "🟡 Near (<3%)"
+            return "⚪ Normal"
+
+        view_df = df.copy()
+        view_df.insert(0, "status", view_df.apply(_get_status, axis=1))
+
+        n_total = len(view_df)
+        n_triggered = int((view_df["status"] == "🔴 Triggered").sum())
+        n_near = int((view_df["status"] == "🟡 Near (<3%)").sum())
+        n_normal = n_total - n_triggered - n_near
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Total watched", str(n_total))
+        c2.metric("Triggered today", str(n_triggered))
+        c3.metric("Near level (<3%)", str(n_near))
+        c4.metric("Normal / Safe", str(n_normal))
+
+        if n_triggered > 0:
+            trig_rows = view_df[view_df["status"] == "🔴 Triggered"]
+            items = [f"**{r['ticker']}** ({r['when']})" for _, r in trig_rows.iterrows()]
+            st.error(f"🔴 **Triggered alert:** {', '.join(items)}")
+        if n_near > 0:
+            near_rows = view_df[view_df["status"] == "🟡 Near (<3%)"]
+            items = [
+                f"**{r['ticker']}** ({r['when']}, distance: {r['distance']:+.1%})"
+                for _, r in near_rows.iterrows()
+                if pd.notna(r.get("distance"))
+            ]
+            st.warning(f"🟡 **Approaching trigger (<3%):** {', '.join(items)}")
+
+        left, mid, right = st.columns([1, 1, 2])
+        all_statuses = ["All", "🔴 Triggered", "🟡 Near (<3%)", "⚪ Normal"]
+        sel_status = left.selectbox("Filter status", all_statuses, index=0)
+        when_kinds = sorted(view_df["when"].dropna().unique()) if "when" in view_df.columns else []
+        sel_when = mid.multiselect("Condition kind", when_kinds, default=[])
+        query = right.text_input("Find ticker / note", "").strip().upper()
+
+        filtered = view_df
+        if sel_status != "All":
+            filtered = filtered[filtered["status"] == sel_status]
+        if sel_when:
+            filtered = filtered[filtered["when"].isin(sel_when)]
+        if query:
+            hit = filtered["ticker"].str.upper().str.contains(query, regex=False)
+            if "note" in filtered.columns:
+                hit = hit | filtered["note"].fillna("").str.upper().str.contains(query, regex=False)
+            filtered = filtered[hit]
+
+        disp_cols = [
+            c
+            for c in [
+                "status",
+                "ticker",
+                "when",
+                "level",
+                "value",
+                "distance",
+                "as_of",
+                "first_met_in_window",
+                "note",
+            ]
+            if c in filtered.columns
+        ]
+        styled = _shown(filtered[disp_cols])
+        styled_df = styled.style.map(_watch_status_color, subset=["status"])
+        if "distance" in styled.columns:
+            styled_df = styled_df.map(_sign_colour, subset=["distance"])
+
+        st.dataframe(
+            styled_df,
+            column_config=_column_config(filtered[disp_cols]),
+            width="stretch",
+            hide_index=True,
+        )
+
+        price_df = view_df.dropna(subset=["distance"]).copy()
+        if not price_df.empty:
+            st.subheader("Distance to condition level (%)")
+            price_df["dist_pct"] = price_df["distance"] * 100
+            chart_labels = price_df["ticker"] + ": " + price_df["when"]
+            chart_series = pd.Series(price_df["dist_pct"].values, index=chart_labels)
+            st.bar_chart(chart_series, y_label="Distance to level (%)", height=240)
+
+    if md_text:
+        with st.expander("Watch report markdown (data/watch.md)", expanded=df.empty):
+            st.markdown(md_text)
+
+
 def _tab_edca(run: rn.Run) -> None:
     data = _edca_doc()
     cfg = data.get("config", {})
+    plan = data.get("plan")
     ledger = data.get("ledger", pd.DataFrame())
     md_text = data.get("md", "")
 
@@ -657,15 +872,34 @@ def _tab_edca(run: rn.Run) -> None:
 
     st.subheader("Enhanced Dollar-Cost Averaging (EDCA)")
     st.caption(
-        "Monthly Dunham-Friesen (2012) step rule: invest base each month; add step if previous month was down, "
-        "subtract step if up. Follows config/edca.yaml and checks make review (buys only HOLD/ADD funds)."
+        "Monthly Dunham-Friesen (2012) step rule: invest base each month; add step if the last "
+        "completed month was down, subtract it if up. " + edca_policy_text(plan) + " "
+        "Take profit sells part of a fund far above its SMA200 into a USD buy-back reserve; "
+        "deploy spends part of that reserve when the fund is far below its 252-day high. "
+        "Levels are the owner's (config/edca.yaml); figures are what make edca wrote."
     )
+    if data.get("plan_error"):
+        st.warning(f"config/edca.yaml does not load: {data['plan_error']}")
+    summary = edca_summary(plan, ledger)
+    _edca_plan_metrics(cfg, summary, plan)
+    if summary["month"] is not None:
+        _edca_month_block(summary, cfg.get("currency", "USD"), md_text)
+        st.subheader("Contribution ledger (analysis/edca/ledger.csv)")
+        st.caption(
+            "Every buy month, one row per fund and kind (buy / to_reserve / take_profit / "
+            "deploy). actual_usd and note are the owner's log; the reserve counts actual_usd first."
+        )
+        _table(ledger.set_index("buy_month"))
 
+    if md_text:
+        with st.expander("Latest EDCA brief (data/edca.md)", expanded=ledger.empty):
+            st.markdown(md_text)
+
+
+def _edca_plan_metrics(cfg: dict, summary: dict, plan: ed.EdcaPlan | None) -> None:
+    """The plan in two rows of metrics: amounts and status, then the reserve and the cycle."""
     m_range = cfg.get("monthly_range")
     currency = cfg.get("currency", "USD")
-    confirmed = cfg.get("confirmed", False)
-    on_blocked = cfg.get("on_blocked", "hold")
-
     c1, c2, c3, c4 = st.columns(4)
     if m_range and len(m_range) == 2:
         c1.metric("Monthly range", f"{m_range[0]:,} - {m_range[1]:,} {currency}")
@@ -673,65 +907,64 @@ def _tab_edca(run: rn.Run) -> None:
         step = (m_range[1] - m_range[0]) / 2
         c2.metric("Base ± Step", f"{base:,.0f} ± {step:,.0f} {currency}")
     elif "base" in cfg:
-        base = cfg.get("base", 0)
-        step = cfg.get("step", 0)
-        c1.metric("Base amount", f"{base:,} {currency}")
-        c2.metric("Step amount", f"±{step:,} {currency}")
+        c1.metric("Base amount", f"{cfg.get('base', 0):,} {currency}")
+        c2.metric("Step amount", f"±{cfg.get('step', 0):,} {currency}")
     else:
         c1.metric("Currency", currency)
         c2.metric("Base / Step", "From target.yaml")
-
+    funds = ", ".join(f"{t} {w:g}" for t, w in plan.funds.items()) if plan and plan.funds else ""
     c3.metric(
-        "On blocked fund", str(on_blocked).upper(), help="hold = keep cash; buy = invest anyway"
+        "On blocked fund",
+        str(cfg.get("on_blocked", "hold")).upper(),
+        help="hold = keep cash; buy = invest anyway" + (f" | funds: {funds}" if funds else ""),
     )
     c4.metric(
         "Plan status",
-        "Confirmed" if confirmed else "Unconfirmed",
+        "Confirmed" if cfg.get("confirmed", False) else "Unconfirmed",
         help="confirmed: true writes to ledger.csv",
     )
+    r1, r2, r3 = st.columns(3)
+    unconfirmed = summary["unconfirmed"]
+    r1.metric(
+        "Reserve (USD)",
+        f"{summary['reserve_usd']:,.2f}",
+        help="reserve_start_usd + take-profit proceeds + buys sent to the reserve − deploys; "
+        + (f"{unconfirmed} row(s) counted from the rule's estimate (no actual_usd)" if unconfirmed
+           else "every row confirmed by actual_usd"),
+    )  # fmt: skip
+    for col, (label, value) in zip((r2, r3), edca_cycle_rules(plan).items(), strict=True):
+        col.metric(label, value, help="set in config/edca.yaml (fractions, not percent)")
 
-    if not ledger.empty and "buy_month" in ledger.columns:
-        latest_month = str(ledger["buy_month"].dropna().iloc[-1])
-        this_month = ledger[ledger["buy_month"] == latest_month]
 
-        st.subheader(f"This month's allocation ({latest_month})")
-        rule_tot = float(this_month["rule_amount"].sum()) if "rule_amount" in this_month else 0.0
-        invest_tot = float(this_month["invest_now"].sum()) if "invest_now" in this_month else 0.0
-        held_tot = float(this_month["held_back"].sum()) if "held_back" in this_month else 0.0
-
-        mc1, mc2, mc3 = st.columns(3)
-        mc1.metric(f"Rule amount ({currency})", f"{rule_tot:,.2f}")
-        mc2.metric(f"Invest now ({currency})", f"{invest_tot:,.2f}")
-        mc3.metric(f"Held back as cash ({currency})", f"{held_tot:,.2f}")
-
-        show_cols = [
-            c
-            for c in [
-                "ticker",
-                "weight",
-                "signal_month",
-                "signal_return",
-                "base",
-                "rule_amount",
-                "status",
-                "invest_now",
-                "held_back",
-                "price",
-                "est_shares",
-            ]
-            if c in this_month.columns
-        ]
-        _table(this_month[show_cols].set_index("ticker"))
-
-        st.subheader("Contribution ledger (analysis/edca/ledger.csv)")
-        st.caption(
-            "Historical record of all buy months. Rows with actual_usd and note reflect the owner's log."
+def _edca_month_block(summary: dict, currency: str, md_text: str) -> None:
+    """The latest buy month: totals, the dissent line, the cycle lines and the rows."""
+    month, this_month = summary["month"], summary["this_month"]
+    st.subheader(f"This month ({month})")
+    if summary["against_review"]:
+        st.warning(
+            f"Bought against the review: {', '.join(summary['against_review'])} "
+            "(make review does not rate it HOLD/ADD; on_blocked: buy buys it anyway)."
         )
-        _table(ledger.set_index("buy_month"))
-
-    if md_text:
-        with st.expander("Latest EDCA brief (data/edca.md)", expanded=ledger.empty):
-            st.markdown(md_text)
+    invest = pd.to_numeric(this_month.get("invest_now"), errors="coerce")
+    held = pd.to_numeric(this_month.get("held_back"), errors="coerce")
+    flow = pd.to_numeric(this_month.get("reserve_flow_usd"), errors="coerce")
+    mc1, mc2, mc3 = st.columns(3)
+    mc1.metric(f"Invest now ({currency})", f"{invest.sum():,.2f}")
+    mc2.metric(f"Held back as cash ({currency})", f"{held.sum():,.2f}")
+    mc3.metric("Into / out of reserve (USD)", f"{flow.sum():+,.2f}")
+    section = edca_cycle_section(md_text)
+    if section:
+        st.markdown(section)
+    show_cols = [
+        c
+        for c in [
+            "ticker", "kind", "status", "signal_month", "signal_return", "rule_amount",
+            "invest_now", "held_back", "price", "est_shares", "reserve_flow_usd", "reserve_usd",
+            "actual_usd",
+        ]
+        if c in this_month.columns
+    ]  # fmt: skip
+    _table(this_month[show_cols].set_index("ticker"))
 
 
 def _tab_outcomes(run: rn.Run) -> None:
@@ -880,6 +1113,7 @@ def main() -> None:
         [
             "Portfolio",
             "Review",
+            "Watch",
             "EDCA",
             "Outcomes",
             "ETF facts",
@@ -893,6 +1127,7 @@ def main() -> None:
         (
             _tab_portfolio,
             _tab_review,
+            _tab_watch,
             _tab_edca,
             _tab_outcomes,
             _tab_facts,
