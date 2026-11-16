@@ -1,0 +1,19 @@
+proxy,desc,last,chg_1w,chg_1m,chg_3m,pct_1m,as_of
+^TNX,US 10Y yield (%),5.154,0.295,0.065,0.43,0.0128,2026-11-13
+^FVX,US 5Y yield (%),4.981,0.333,0.082,0.605,0.0167,2026-11-13
+^IRX,US 13w T-bill yield (%),4.122,0.122,0.034,0.419,0.0083,2026-11-13
+^TYX,US 30Y yield (%),5.481,0.221,0.052,0.172,0.0096,2026-11-13
+DX-Y.NYB,US Dollar Index (DXY),103.41,1.11,1.41,3.77,0.0138,2026-11-13
+^VIX,CBOE Volatility Index,19.3,-6.34,2.84,3.46,0.1725,2026-11-13
+HG=F,Copper front-month future,6.09,-0.128,-0.421,-0.514,-0.0647,2026-11-13
+GC=F,Gold front-month future,3886.3,-188.6,-283.8,-587.4,-0.0681,2026-11-13
+CL=F,WTI crude front-month future,88.56,-2.27,-9.41,4.06,-0.096,2026-11-13
+HYG,iShares HY corporate bond ETF,76.94,-0.29,0.209,-1.477,0.0027,2026-11-13
+LQD,iShares IG corporate bond ETF,102.81,-1.72,-0.293,-1.594,-0.0028,2026-11-13
+TLT,iShares 20+Y Treasury ETF,79.38,-2.54,-0.255,-0.996,-0.0032,2026-11-13
+DFF,Fed Funds Effective Rate (%),3.88,0.0,0.0,0.25,0.0,2026-11-12
+T10YIE,US 10Y Breakeven Inflation Rate (%),2.24,0.01,-0.11,-0.08,-0.0468,2026-11-13
+T5YIE,US 5Y Breakeven Inflation Rate (%),2.3,0.01,-0.08,-0.01,-0.0336,2026-11-13
+BAMLH0A0HYM2,US High Yield Option-Adjusted Spread (%),3.2,-0.22,-0.11,0.51,-0.0332,2026-11-12
+STLFSI4,St. Louis Fed Financial Stress Index,-0.4918,0.0309,0.2285,0.3339,,2026-11-06
+M2SL,US M2 Money Supply ($B),23413.9,,113.0,336.2,0.0048,2026-09-01

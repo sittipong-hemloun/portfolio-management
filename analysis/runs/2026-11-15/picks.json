@@ -1,0 +1,94 @@
+{
+  "run_date": "2026-11-15",
+  "base_date": "2026-11-13",
+  "source": "REPORT.md",
+  "recorded": "2026-11-15, written with REPORT.md",
+  "picks": [
+    {
+      "ticker": "SMH",
+      "rank": 1,
+      "base_close": 486.75,
+      "upside": [
+        0.2,
+        0.33
+      ],
+      "horizon_months": [
+        6,
+        12
+      ],
+      "p_beat_ref": 0.52,
+      "p_upside_before_stop": 0.52,
+      "levels": [
+        {
+          "label": "stop",
+          "price": 397.15,
+          "basis": "close"
+        }
+      ],
+      "note": "Upside = consensus revenue growth at an unchanged forward P/E (median to weighted); old high 671.83 is resistance only. Ranked without the trend veto (owner chose no timing rule 2026-11-15); below SMA200 523.89 counted in the probabilities. The stop is a thesis-wrong level for outcomes, not a sell order. Also invalidated by the 10Y closing above 5.32%. Own-history +20% before -18.4% in 61% of days (2000-2026). Base rate (below SMA200 0-15%, golden cross, 20-40% off high): 6m median +9.5%, 65% positive."
+    },
+    {
+      "ticker": "AIS",
+      "rank": 2,
+      "base_close": 54.41,
+      "upside": [
+        0.2,
+        0.4
+      ],
+      "horizon_months": [
+        6,
+        12
+      ],
+      "p_beat_ref": 0.48,
+      "p_upside_before_stop": 0.5,
+      "levels": [
+        {
+          "label": "stop",
+          "price": 40.98,
+          "basis": "close"
+        }
+      ],
+      "note": "The owner's current holding; same bet as SMH (corr 0.96), the choice between them is cost and risk, not expected return. Upside = consensus growth with room for memory P/E compression. Memory-cycle tilt (~23%). The stop is a thesis-wrong level, not a sell order. Own-history +20% before -24.7% in 74% of days, but 237 bull-run days only. Base rate (>10% below SMA200, golden cross, >30% off high): 6m +33%, but 2020 and 2025 rebounds dominate."
+    },
+    {
+      "ticker": "IGV",
+      "rank": 3,
+      "base_close": 101.19,
+      "upside": [
+        0.14,
+        0.18
+      ],
+      "horizon_months": [
+        6,
+        12
+      ],
+      "p_beat_ref": 0.5,
+      "p_upside_before_stop": 0.42,
+      "levels": [
+        {
+          "label": "stop",
+          "price": 94.71,
+          "basis": "close"
+        }
+      ],
+      "note": "Only growth fund passing both gates; top-third prior 0.70. Upside = consensus growth at unchanged P/E. The stop is a thesis-wrong level, not a sell order. Own-history +14% before -6.4% in 50% of days. Base rate (0-15% above SMA200, within 15% of high, RSI<45): 6m +6.0%, near the all-days +5.4%."
+    }
+  ],
+  "considered": [
+    "SOXQ",
+    "SOXX",
+    "XSD",
+    "IGPT",
+    "QTUM",
+    "WGMI",
+    "SKYY",
+    "BUG",
+    "FDN",
+    "DRAM",
+    "EWY",
+    "PSI",
+    "QQQ",
+    "SOXL",
+    "USD"
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "generated_utc": "2026-11-15T08:19:56+00:00",
+  "as_of": null,
+  "point_in_time": false,
+  "python": "3.13.0",
+  "yfinance": "1.7.0",
+  "pandas": "3.0.5",
+  "git_sha": "48bec21",
+  "git_dirty": true,
+  "argv": "src/brief.py --tickers DRAM PSI EWY QQQ SOXL USD",
+  "run_date": "2026-11-15",
+  "n_etfs": 6,
+  "tickers": [
+    "DRAM",
+    "PSI",
+    "EWY",
+    "QQQ",
+    "SOXL",
+    "USD"
+  ],
+  "with_fundamentals": true,
+  "fundamentals_source": "live",
+  "fundamentals_snapshot_date": null,
+  "holdings_without_data_share": 0.027,
+  "risk_free_annual": "auto",
+  "dropped_unfinished_bar": null
+}
