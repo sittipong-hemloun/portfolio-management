@@ -1,0 +1,48 @@
+{
+  "run_date": "2026-11-28",
+  "base_date": "2026-11-27",
+  "source": "REPORT.md",
+  "recorded": "2026-11-28, written with REPORT.md",
+  "picks": [
+    {
+      "ticker": "SMH",
+      "rank": 1,
+      "base_close": 440.06,
+      "upside": [0.21, 0.35],
+      "horizon_months": [6, 12],
+      "p_beat_ref": 0.5,
+      "p_upside_before_stop": 0.48,
+      "levels": [
+        {"label": "stop", "price": 334.97, "basis": "close"}
+      ],
+      "note": "Upside = consensus revenue growth (median 21% to weighted 35%) at unchanged forward P/E. Stop = 120-day low 393.88 - 2 x ATR14 29.46 (no pivot below price); a thesis-wrong level, not a sell order. Ranked without the trend veto (owner's no-timing choice); 16.3% below SMA200. Own history +21% before -23.9% in 54% of days (2000-2026); beat SPY over 6m in 60% of days. Base rate (10-25% below SMA200, golden cross, >25% off high): only 12 events in 7 months, 6m median -11.8%. Same cluster as the owner's DRAM (corr 0.89-0.90)."
+    },
+    {
+      "ticker": "IGV",
+      "rank": 2,
+      "base_close": 97.53,
+      "upside": [0.14, 0.18],
+      "horizon_months": [6, 12],
+      "p_beat_ref": 0.53,
+      "p_upside_before_stop": 0.55,
+      "levels": [
+        {"label": "stop", "price": 83.56, "basis": "close"}
+      ],
+      "note": "Upside = consensus growth (median 14% to weighted 18%) at unchanged P/E. Stop = pivot 90.23 - 2 x ATR14 3.34; thesis-wrong level, not a sell order. Top-third prior 0.70; fresh selection under the owner's replace_* rules. Own history +14% before -14.3% in 65% of days; beat SPY over 6m in 56%. Base rate (0-8% above SMA200, 10-20% off high, RSI<50; 87 events in 47 months): 6m median +12.6% vs +8.9% all days, 12m +9.7% vs +16.7%."
+    },
+    {
+      "ticker": "IBB",
+      "rank": 3,
+      "base_close": 219.6,
+      "upside": [0.1, 0.13],
+      "horizon_months": [6, 12],
+      "p_beat_ref": 0.47,
+      "p_upside_before_stop": 0.55,
+      "levels": [
+        {"label": "stop", "price": 196.99, "basis": "close"}
+      ],
+      "note": "Upside = consensus growth (weighted 10% to median 13%) at unchanged P/E; 252-day high 222.29 is resistance. Stop = pivot 208.68 - 2 x ATR14 5.85; thesis-wrong level, not a sell order. Independent theme (corr 0.27-0.31 to the owner's holdings), top-third prior 0.99. Own history +10% before -10.3% in 60% of days; beat SPY over 6m in only 45% (33% since 2016). Base rate (>10% above SMA200, within 3% of high; 147 events in 109 months): 6m median +7.9% vs +6.6%."
+    }
+  ],
+  "considered": ["DRAM", "AIS", "SOXX", "SOXQ", "TTXU", "IGPT", "BUG", "CIBR", "SKYY", "WCLD", "XBI", "WGMI"]
+}
