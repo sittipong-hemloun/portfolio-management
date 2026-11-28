@@ -1,44 +1,58 @@
 # What the owner actually holds. Pure data, hand-recorded from the broker app —
 # no code reads this yet. Update by editing; keep older snapshots in git history.
 #
-# Source: Dime! app, "สินทรัพย์ของฉัน" > หุ้นสหรัฐฯ (US stocks) screenshots.
-# shares / avg_cost_usd / cost_usd are the broker's own position record.
-# last_price_usd / value_usd / pnl_* are the app's display at snapshot time
-# (intraday, not a close) — a fact about that moment, not a current price.
+# Source: Dime! app, "My Assets" > US Stock and > My Ports screenshots.
+# 2026-11-28 snapshot: the app showed value, weight and P/L per position, not shares
+# or average cost. cost_usd = value_usd - pnl_usd (app figures). DRAM shares are
+# DERIVED as value_usd / the 2026-11-27 close (37.57), the price the app was showing
+# (AIS 323.05 / 48.56 = 6.6527 and TTXU 97.47 / 24.368 = 4.0 match the recorded
+# share counts exactly); avg_cost_usd = cost_usd / shares. Replace with the
+# broker's own share count when a screenshot shows it.
 
-as_of: "2026-11-13"          # app timestamp 13 พ.ย. 69 (BE 2569) about 22:16–22:17 Thai time
+as_of: "2026-11-28"          # app timestamp 28 Nov 2026 22:29–22:30 Thai time (Saturday; prices = Fri 27 Nov close)
 broker: Dime!
 base_currency: USD
 usd_thb: 33.82               # app FX rate at snapshot
-cash_usd: 1515.46            # Dime! USD $1,514.48 + Dime! FCD $0.98
-cash_thb: 5000.27            # Dime! Save; separate THB balance, not used in USD-only review weights
+cash_usd: 0.98               # INFERRED: app shows only "Cash 5,033.25 THB, 3 assets"; that equals Dime! Save
+cash_thb: 5000.27            # 5,000.27 THB + FCD $0.98 (≈33 THB) to within 0.16 THB, so the USD balance ≈ 0
 
 account_totals:              # US-stocks bucket
-  cost_usd: 594.58
-  value_usd: 477.82
-  value_thb: 16159.87
-  unrealized_pnl_usd: -116.76
-  unrealized_pnl_pct: -19.64
+  cost_usd: 2256.21
+  value_usd: 1978.88
+  value_thb: 66925.58
+  unrealized_pnl_usd: -277.33
+  unrealized_pnl_pct: -12.29
 
 holdings:
+- ticker: DRAM
+  name: Roundhill Memory ETF
+  shares: 41.4786            # derived (see header): 1558.35 / 37.57
+  avg_cost_usd: 40.0600      # derived: 1661.63 / 41.4786
+  cost_usd: 1661.63          # 1558.35 + 103.28
+  last_price_usd: 37.57
+  value_usd: 1558.35
+  pnl_usd: -103.28
+  pnl_pct: -6.22
+  weight_pct: 78.75
+
 - ticker: AIS
   name: VistaShares Artificial Intelligence Supercycle ETF
   shares: 6.6526747
   avg_cost_usd: 66.8272
   cost_usd: 444.58
-  last_price_usd: 53.84
-  value_usd: 358.18
-  pnl_usd: -86.40
-  pnl_pct: -19.43
-  weight_pct: 74.96
+  last_price_usd: 48.56
+  value_usd: 323.05
+  pnl_usd: -121.53
+  pnl_pct: -27.33
+  weight_pct: 16.33
 
 - ticker: TTXU
   name: Direxion Daily Technology Top 5 Bull 2X ETF
   shares: 4.0
   avg_cost_usd: 37.50
   cost_usd: 150.00
-  last_price_usd: 29.91
-  value_usd: 119.64
-  pnl_usd: -30.36
-  pnl_pct: -20.24
-  weight_pct: 25.04
+  last_price_usd: 24.37
+  value_usd: 97.47
+  pnl_usd: -52.53
+  pnl_pct: -35.02
+  weight_pct: 4.92

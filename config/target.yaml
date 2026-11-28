@@ -37,9 +37,9 @@ rules:
   max_price_age_bdays: 3     # warn when the last close is more than this many business days before today (New York)
   dust_usd: 5                # a position worth less than this (USD) counts as not held: wait_for / exit_if apply
   cluster_rho: 0.80          # two funds whose 1y daily-return correlation is >= this are one theme (cluster)
-  max_cluster_pct: 50        # a theme above this share of the account stops new ADDs into it
+  max_cluster_pct: 100       # owner 2026-11-28: theme cap removed (was 50). 100 = never fires; deleting the key would bring back the code default 50
   min_bets: 2.0              # warn when the effective number of independent bets of the rule-implied mix is below this
-  on_cluster_cap: wait       # wait | warn — an ADD that would push its theme over the cap becomes WAIT, or only warns
+  on_cluster_cap: warn       # owner 2026-11-28 (cap removed): warn, so an ADD is never turned into WAIT. wait | warn
   # What a challenger must be before `make review` names it beside a SELL (Section 2 shows
   # every challenger and the rule it failed). It names, it never buys: a replacement enters
   # your mix only when you add it to `targets` with a weight. Yours to change.
