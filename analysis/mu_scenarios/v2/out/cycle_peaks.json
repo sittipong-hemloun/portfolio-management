@@ -1,0 +1,47 @@
+[
+ {
+  "cycle": "2014-15",
+  "price_peak": "2014-12-05",
+  "peak_px": 35.6,
+  "first_dd36": "2015-06-26",
+  "px_at_dd36": 19.2,
+  "fwd12_from_dd36": -0.378,
+  "min_vs_dd36": -0.514,
+  "min_after": 9.3,
+  "min_date": "2016-05-13",
+  "price_peak_to_trough": -0.738,
+  "eps_ttm_peak_q": "2015-03-05",
+  "eps_ttm_peak": 3.26,
+  "months_price_peak_to_eps_peak": 3.0
+ },
+ {
+  "cycle": "2017-19",
+  "price_peak": "2018-05-29",
+  "peak_px": 61.1,
+  "first_dd36": "2018-10-22",
+  "px_at_dd36": 38.8,
+  "fwd12_from_dd36": 0.123,
+  "min_vs_dd36": -0.27,
+  "min_after": 28.3,
+  "min_date": "2018-12-24",
+  "price_peak_to_trough": -0.537,
+  "eps_ttm_peak_q": "2018-11-29",
+  "eps_ttm_peak": 12.14,
+  "months_price_peak_to_eps_peak": 6.1
+ },
+ {
+  "cycle": "2021-23",
+  "price_peak": "2022-01-14",
+  "peak_px": 95.2,
+  "first_dd36": "2022-06-13",
+  "px_at_dd36": 57.6,
+  "fwd12_from_dd36": 0.163,
+  "min_vs_dd36": -0.168,
+  "min_after": 47.9,
+  "min_date": "2022-09-26",
+  "price_peak_to_trough": -0.496,
+  "eps_ttm_peak_q": "2022-06-02",
+  "eps_ttm_peak": 8.77,
+  "months_price_peak_to_eps_peak": 4.6
+ }
+]

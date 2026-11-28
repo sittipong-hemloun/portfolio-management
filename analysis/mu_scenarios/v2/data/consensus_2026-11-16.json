@@ -1,0 +1,195 @@
+{
+ "taken": "2026-11-16T21:45",
+ "earnings_estimate": {
+  "0q": {
+   "avg": 38.29128,
+   "low": 35.85,
+   "high": 40.47,
+   "yearAgoEps": 4.78,
+   "numberOfAnalysts": 30,
+   "growth": 7.0107,
+   "currency": "USD"
+  },
+  "+1q": {
+   "avg": 42.24979,
+   "low": 39.71,
+   "high": 49.79,
+   "yearAgoEps": 12.2,
+   "numberOfAnalysts": 29,
+   "growth": 2.4631,
+   "currency": "USD"
+  },
+  "0y": {
+   "avg": 176.50168,
+   "low": 161.0,
+   "high": 214.7,
+   "yearAgoEps": 75.52,
+   "numberOfAnalysts": 36,
+   "growth": 1.3372,
+   "currency": "USD"
+  },
+  "+1y": {
+   "avg": 207.76048,
+   "low": 136.0,
+   "high": 335.5,
+   "yearAgoEps": 176.50168,
+   "numberOfAnalysts": 36,
+   "growth": 0.17709999,
+   "currency": "USD"
+  }
+ },
+ "revenue_estimate": {
+  "0q": {
+   "avg": 61832643300,
+   "low": 58065000000,
+   "high": 65610000000,
+   "numberOfAnalysts": 35,
+   "yearAgoRevenue": 13643000000,
+   "growth": 3.5322,
+   "currency": "USD"
+  },
+  "+1q": {
+   "avg": 67160016330,
+   "low": 58853000000,
+   "high": 76042000000,
+   "numberOfAnalysts": 33,
+   "yearAgoRevenue": 23860000000,
+   "growth": 1.8147999,
+   "currency": "USD"
+  },
+  "0y": {
+   "avg": 275888402110,
+   "low": 212417000000,
+   "high": 313965000000,
+   "numberOfAnalysts": 43,
+   "yearAgoRevenue": 133188000000,
+   "growth": 1.0714,
+   "currency": "USD"
+  },
+  "+1y": {
+   "avg": 320063699660,
+   "low": 224163000000,
+   "high": 396620000000,
+   "numberOfAnalysts": 42,
+   "yearAgoRevenue": 275888402110,
+   "growth": 0.1601,
+   "currency": "USD"
+  }
+ },
+ "eps_trend": {
+  "0q": {
+   "current": 38.29128,
+   "7daysAgo": 38.27861,
+   "30daysAgo": 35.52375,
+   "60daysAgo": 34.89147,
+   "90daysAgo": 34.87982,
+   "currency": "USD"
+  },
+  "+1q": {
+   "current": 42.24979,
+   "7daysAgo": 42.24048,
+   "30daysAgo": 38.46609,
+   "60daysAgo": 37.76854,
+   "90daysAgo": 37.71849,
+   "currency": "USD"
+  },
+  "0y": {
+   "current": 176.50168,
+   "7daysAgo": 176.58401,
+   "30daysAgo": 176.04149,
+   "60daysAgo": 156.24937,
+   "90daysAgo": 155.79457,
+   "currency": "USD"
+  },
+  "+1y": {
+   "current": 207.76048,
+   "7daysAgo": 207.76048,
+   "30daysAgo": 206.33243,
+   "60daysAgo": 171.02492,
+   "90daysAgo": 169.119,
+   "currency": "USD"
+  }
+ },
+ "eps_revisions": {
+  "0q": {
+   "upLast7days": 26,
+   "upLast30days": 26,
+   "downLast30days": 2,
+   "downLast7Days": 1,
+   "currency": "USD"
+  },
+  "+1q": {
+   "upLast7days": 23,
+   "upLast30days": 25,
+   "downLast30days": 3,
+   "downLast7Days": 4,
+   "currency": "USD"
+  },
+  "0y": {
+   "upLast7days": 0,
+   "upLast30days": 1,
+   "downLast30days": 0,
+   "downLast7Days": 0,
+   "currency": "USD"
+  },
+  "+1y": {
+   "upLast7days": 1,
+   "upLast30days": 3,
+   "downLast30days": 1,
+   "downLast7Days": 1,
+   "currency": "USD"
+  }
+ },
+ "price_targets": {
+  "current": 736.53,
+  "high": 3000.0,
+  "low": 361.0,
+  "mean": 1561.9111,
+  "median": 1550.0
+ },
+ "recommendations": {
+  "0": {
+   "period": "0m",
+   "strongBuy": 9,
+   "buy": 36,
+   "hold": 4,
+   "sell": 0,
+   "strongSell": 0
+  },
+  "1": {
+   "period": "-1m",
+   "strongBuy": 9,
+   "buy": 36,
+   "hold": 3,
+   "sell": 0,
+   "strongSell": 1
+  },
+  "2": {
+   "period": "-2m",
+   "strongBuy": 9,
+   "buy": 36,
+   "hold": 3,
+   "sell": 0,
+   "strongSell": 1
+  },
+  "3": {
+   "period": "-3m",
+   "strongBuy": 9,
+   "buy": 35,
+   "hold": 4,
+   "sell": 0,
+   "strongSell": 0
+  }
+ },
+ "info": {
+  "marketCap": 833327202304,
+  "trailingPE": 9.90892,
+  "forwardPE": 3.545092,
+  "priceToBook": 6.019861,
+  "bookValue": 122.35,
+  "returnOnEquity": 0.8826,
+  "shortPercentOfFloat": 0.0207,
+  "beta": 2.398
+ },
+ "next_earnings_yfinance": "2026-12-23 16:00:00-05:00"
+}

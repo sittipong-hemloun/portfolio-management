@@ -1,0 +1,285 @@
+<title>MU 12-Month Paths</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+  /* Layout: one hero chart, three ranked scenario cards, then the evidence behind the odds. */
+  :root {
+    --bg: #f2f3f5;
+    --surface: #fcfcfb;
+    --ink: #101114;
+    --ink-2: #4c4f57;
+    --ink-3: #6d7079;
+    --rule: #dcdee3;
+    --grid: #e7e8ec;
+    --hist: #7b7f89;
+    --base: #2a78d6;
+    --bear: #eb6834;
+    --bull: #1baf7a;
+    --bull-ink: #0f7a55;
+    --bear-ink: #b8451a;
+    --base-ink: #1c5cab;
+    --font: "IBM Plex Sans Thai", "Thonburi", "Sarabun", system-ui, sans-serif;
+    --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #101011; --surface: #1a1a19; --ink: #f0efec; --ink-2: #c3c2b7; --ink-3: #9c9b92;
+      --rule: #34342f; --grid: #2a2a27; --hist: #8f9199;
+      --base: #3987e5; --bear: #d95926; --bull: #199e70;
+      --bull-ink: #4fd0a2; --bear-ink: #f08a5f; --base-ink: #7db4f2;
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #101011; --surface: #1a1a19; --ink: #f0efec; --ink-2: #c3c2b7; --ink-3: #9c9b92;
+    --rule: #34342f; --grid: #2a2a27; --hist: #8f9199;
+    --base: #3987e5; --bear: #d95926; --bull: #199e70;
+    --bull-ink: #4fd0a2; --bear-ink: #f08a5f; --base-ink: #7db4f2;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  body {
+    background: var(--bg); color: var(--ink); font-family: var(--font); font-size: 15px; line-height: 1.55;
+    padding-block: 28px 56px;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+  }
+  .wrap { max-width: 1040px; margin: 0 auto; display: flex; flex-direction: column; gap: 28px; }
+  h1 { font-size: clamp(24px, 4.6vw, 34px); line-height: 1.2; margin: 0; font-weight: 700; text-wrap: balance; }
+  h2 { font-size: 18px; margin: 0 0 12px; font-weight: 600; text-wrap: balance; }
+  p { margin: 0; }
+  .sub { color: var(--ink-2); margin-top: 8px; max-width: 70ch; }
+  .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .note { font-size: 13px; color: var(--ink-3); }
+  .disclaimer { font-size: 13px; color: var(--ink-2); border-left: 3px solid var(--rule); padding: 4px 0 4px 12px; max-width: 80ch; }
+  section { min-width: 0; }
+  .panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 18px; min-width: 0; }
+
+  /* chart */
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-bottom: 10px; font-size: 13px; color: var(--ink-2); }
+  .legend span { display: inline-flex; align-items: center; gap: 7px; }
+  .legend svg { width: 30px; height: 12px; flex: none; }
+  #chart { position: relative; width: 100%; }
+  #chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+  .tip {
+    position: absolute; pointer-events: none; z-index: 5; min-width: 170px; max-width: 230px;
+    background: var(--surface); color: var(--ink); border: 1px solid var(--rule); border-radius: 8px;
+    padding: 8px 10px; font-size: 12.5px; box-shadow: 0 6px 20px rgba(0, 0, 0, .14);
+  }
+  .tip b { font-weight: 600; }
+  .tip .row { display: flex; justify-content: space-between; gap: 14px; }
+  .tip .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; }
+  .ax { fill: var(--ink-3); font-size: 11.5px; font-family: var(--font); }
+  .lab { font-family: var(--font); font-weight: 600; font-size: 12.5px; }
+
+  /* cards */
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 14px; }
+  .card { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 16px 16px 14px; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+  .card .top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+  .rank { font-size: 12.5px; color: var(--ink-3); font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+  .name { font-size: 17px; font-weight: 700; }
+  .prob { font-family: var(--mono); font-size: 38px; line-height: 1; font-weight: 500; }
+  .bar { height: 8px; border-radius: 4px; background: var(--grid); overflow: hidden; }
+  .bar i { display: block; height: 100%; border-radius: 4px; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; font-size: 13.5px; }
+  .kv dt { color: var(--ink-3); }
+  .kv dd { margin: 0; text-align: right; }
+  .belief { font-size: 13.5px; color: var(--ink-2); }
+  .tag { display: inline-block; font-size: 11.5px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--rule); color: var(--ink-2); }
+
+  /* tables */
+  .tbl { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+  th, td { padding: 7px 10px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--rule); }
+  th:first-child, td:first-child { text-align: left; }
+  th { font-weight: 600; color: var(--ink-2); font-size: 12.5px; }
+  td.l { text-align: left; white-space: normal; }
+  tr.hi td { font-weight: 600; }
+  .two { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
+  ul.src { margin: 0; padding-left: 18px; font-size: 13px; color: var(--ink-2); }
+  ul.src a { color: var(--base-ink); }
+  a:focus-visible { outline: 2px solid var(--base); outline-offset: 2px; }
+</style>
+
+<div class="wrap">
+  <header>
+    <h1>MU: 3 เส้นทางราคา 12 เดือนข้างหน้า</h1>
+    <p class="sub" id="sub"></p>
+  </header>
+  <p class="disclaimer">เพื่อการศึกษาเท่านั้น ไม่ใช่คำแนะนำทางการเงิน ตัวเลขเป็นความน่าจะเป็นจากแบบจำลองและข้อมูลในอดีต ไม่ใช่การรับประกัน ความเห็นของผู้เขียนระบุว่าเป็นความเห็น</p>
+
+  <section class="panel" aria-labelledby="h-chart">
+    <h2 id="h-chart">เส้นทางที่เป็นไปได้ 3 แบบ (เรียงตามความน่าจะเป็น)</h2>
+    <div class="legend" id="legend"></div>
+    <div id="chart" role="img" aria-label="กราฟราคา MU ย้อนหลัง 12 เดือน และ 3 เส้นทางจำลองไปข้างหน้า 12 เดือน ตารางรายเดือนอยู่ด้านล่าง"></div>
+    <p class="note" style="margin-top:10px" id="chart-note"></p>
+  </section>
+
+  <section aria-labelledby="h-rank">
+    <h2 id="h-rank">อันดับและสิ่งที่ต้องเชื่อให้ได้</h2>
+    <div class="cards" id="cards"></div>
+  </section>
+
+  <section class="panel" aria-labelledby="h-month">
+    <h2 id="h-month">ราคารายเดือนของแต่ละเส้นทาง (USD)</h2>
+    <div class="tbl"><table id="month-table"></table></div>
+    <p class="note" style="margin-top:10px">เส้นที่วาดเป็นเส้นทางจำลองเส้นเดียวที่ "ทั่วไป" ของกลุ่มนั้น (ปลายทางอยู่ที่ค่ากลางของกลุ่ม ความแกว่งรายเดือนใกล้ค่ากลาง) ส่วนช่วง 25–75% คือพิสัยของเส้นทางทั้งกลุ่มในแต่ละเดือน ไม่ได้ทำนายว่าเดือนไหนจะขึ้นหรือลง</p>
+  </section>
+
+  <section aria-labelledby="h-ev">
+    <h2 id="h-ev">ความน่าจะเป็นมาจากไหน</h2>
+    <div class="two">
+      <div class="panel"><div class="tbl"><table id="ev-table"></table></div></div>
+      <div class="panel"><div class="tbl"><table id="sens-table"></table></div></div>
+    </div>
+    <p class="note" style="margin-top:10px" id="ev-note"></p>
+  </section>
+
+  <section class="panel" aria-labelledby="h-ctx">
+    <h2 id="h-ctx">ข้อมูลที่ใช้ และข้อควรระวัง</h2>
+    <ul class="src" id="ctx"></ul>
+  </section>
+</div>
+
+<script>
+const D = /*DATA*/;
+const $ = (id) => document.getElementById(id);
+const fmt = (v, d = 0) => Number(v).toLocaleString("en-US", { maximumFractionDigits: d, minimumFractionDigits: d });
+const usd = (v) => "$" + fmt(v);
+const pct = (v, d = 0) => (v * 100).toFixed(d) + "%";
+const NAMES = { base: ["Base", "ทรงตัว / แกว่งในกรอบ"], bear: ["Bear", "วัฏจักรขาลง"], bull: ["Bull", "ซูเปอร์ไซเคิลต่อ"] };
+const ORDER = D.rank; // keys sorted by probability, highest first
+const LINE = { base: "", bear: "7 5", bull: "2 4" };
+
+/* ---------- header, legend ---------- */
+$("sub").textContent = `ราคาปิด ${D.t0} = ${usd(D.s0)} (yfinance, TradingView ตรงกัน) · ตลาด option ตีความผันผวน ${pct(D.atm_iv, 1)}/ปี · เกณฑ์กลุ่มกำหนดไว้ก่อนคำนวณ: Bear ≤ ${usd(D.s0 * 0.75)}, Bull ≥ ${usd(D.s0 * 1.5)}, Base ที่เหลือ`;
+const mark = (k) => k === "base" ? '<circle cx="15" cy="6" r="4.5"/>' : k === "bear" ? '<rect x="10.5" y="1.5" width="9" height="9"/>' : '<path d="M15 1 L20 11 L10 11 Z"/>';
+$("legend").innerHTML =
+  `<span><svg viewBox="0 0 30 12"><path d="M0 6H30" stroke="var(--hist)" stroke-width="2" fill="none"/></svg>ย้อนหลัง (ปิดสิ้นเดือน)</span>` +
+  ORDER.map((k, i) => `<span><svg viewBox="0 0 30 12"><path d="M0 6H30" stroke="var(--${k})" stroke-width="2" fill="none" stroke-dasharray="${LINE[k]}"/><g fill="var(--${k})" stroke="var(--surface)" stroke-width="1.5">${mark(k)}</g></svg>#${i + 1} ${NAMES[k][0]} ${pct(D.scen[k].p)}</span>`).join("") +
+  `<span><svg viewBox="0 0 30 12"><rect x="0" y="1" width="30" height="10" fill="var(--base)" opacity=".2"/></svg>แถบ = ช่วง 25–75% ของกลุ่ม</span>`;
+$("chart-note").textContent = "เส้นประแนวตั้ง: NVDA รายงานงบ 17 พ.ย., MU รายงานงบ 15 ธ.ค. (หลังตลาดปิด) · เลื่อนเมาส์หรือแตะกราฟเพื่อดูค่ารายเดือน";
+
+/* ---------- chart ---------- */
+let tipEl = null;
+function draw() {
+  const host = $("chart");
+  host.innerHTML = "";
+  const W = Math.max(300, host.clientWidth), narrow = W < 560;
+  const H = narrow ? 380 : 470;
+  const m = { l: narrow ? 42 : 58, r: narrow ? 66 : 132, t: 26, b: 34 };
+  const iw = W - m.l - m.r, ih = H - m.t - m.b;
+  const xs = (x) => m.l + ((x + 12) / 24) * iw;
+  const hi = Math.max(...D.hist.map((h) => h.c), ...ORDER.map((k) => Math.max(...D.scen[k].p75)));
+  const step = hi > 3000 ? 1000 : 500;
+  const ymax = Math.ceil((hi * 1.04) / step) * step;
+  const ys = (v) => m.t + ih - (v / ymax) * ih;
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.setAttribute("width", W); svg.setAttribute("height", H);
+  const add = (tag, a, txt) => { const e = document.createElementNS(NS, tag); for (const k in a) e.setAttribute(k, a[k]); if (txt != null) e.textContent = txt; svg.appendChild(e); return e; };
+
+  for (let v = 0; v <= ymax; v += step) {
+    add("line", { x1: m.l, x2: m.l + iw, y1: ys(v), y2: ys(v), stroke: "var(--grid)", "stroke-width": 1 });
+    add("text", { x: m.l - 8, y: ys(v) + 4, "text-anchor": "end", class: "ax" }, usd(v));
+  }
+  const keep = W < 420 ? [-12, 0, 12] : W < 640 ? [-12, -6, 0, 6, 12] : null;
+  D.xticks.filter(([x]) => !keep || keep.includes(x)).forEach(([x, lab]) => {
+    add("text", { x: xs(x), y: H - 12, "text-anchor": "middle", class: "ax" }, lab);
+    add("line", { x1: xs(x), x2: xs(x), y1: m.t + ih, y2: m.t + ih + 4, stroke: "var(--ink-3)", "stroke-width": 1 });
+  });
+  // today divider + S0 reference
+  add("line", { x1: xs(0), x2: xs(0), y1: m.t, y2: m.t + ih, stroke: "var(--ink-3)", "stroke-width": 1 });
+  add("text", { x: xs(0) - 6, y: m.t + 11, "text-anchor": "end", class: "ax" }, "ย้อนหลัง");
+  add("text", { x: xs(0) + 6, y: m.t + 11, class: "ax" }, "ไปข้างหน้า");
+  add("line", { x1: xs(0), x2: m.l + iw, y1: ys(D.s0), y2: ys(D.s0), stroke: "var(--ink-3)", "stroke-width": 1, "stroke-dasharray": "2 4" });
+  // events
+  [[0.15, "NVDA 17 พ.ย.", "end"], [1.0, "MU งบ 15 ธ.ค.", "start"]].forEach(([x, lab, anchor]) => {
+    add("line", { x1: xs(x), x2: xs(x), y1: m.t + 18, y2: m.t + ih, stroke: "var(--ink-3)", "stroke-width": 1, "stroke-dasharray": "3 3", opacity: 0.7 });
+    add("text", { x: xs(x) + (anchor === "end" ? -4 : 4), y: m.t + 30, "text-anchor": anchor, class: "ax" }, lab);
+  });
+  // bands (back), history, then lines in reverse rank so the most likely sits on top
+  [...ORDER].reverse().forEach((k) => {
+    const s = D.scen[k];
+    const up = s.p75.map((v, i) => `${xs(i)},${ys(v)}`);
+    const dn = s.p25.map((v, i) => `${xs(i)},${ys(v)}`).reverse();
+    add("polygon", { points: up.concat(dn).join(" "), fill: `var(--${k})`, opacity: 0.16 });
+  });
+  add("polyline", { points: D.hist.map((h) => `${xs(h.x)},${ys(h.c)}`).join(" "), fill: "none", stroke: "var(--hist)", "stroke-width": 2, "stroke-linejoin": "round" });
+  [...ORDER].reverse().forEach((k) => {
+    const s = D.scen[k];
+    add("polyline", { points: s.path.map((v, i) => `${xs(i)},${ys(v)}`).join(" "), fill: "none", stroke: `var(--${k})`, "stroke-width": 2.25, "stroke-dasharray": LINE[k], "stroke-linejoin": "round" });
+    s.path.forEach((v, i) => {
+      if (i === 0) return;
+      const cx = xs(i), cy = ys(v), a = { fill: `var(--${k})`, stroke: "var(--surface)", "stroke-width": 2 };
+      if (k === "base") add("circle", { cx, cy, r: 4.5, ...a });
+      else if (k === "bear") add("rect", { x: cx - 4.5, y: cy - 4.5, width: 9, height: 9, ...a });
+      else add("path", { d: `M${cx} ${cy - 5.5} L${cx + 5.5} ${cy + 4.5} L${cx - 5.5} ${cy + 4.5} Z`, ...a });
+    });
+  });
+  add("circle", { cx: xs(0), cy: ys(D.s0), r: 5, fill: "var(--ink)", stroke: "var(--surface)", "stroke-width": 2 });
+  // direct labels at line ends (spaced so they cannot collide)
+  const ends = ORDER.map((k, i) => ({ k, i, y: ys(D.scen[k].path[12]) })).sort((a, b) => a.y - b.y);
+  for (let j = 1; j < ends.length; j++) if (ends[j].y - ends[j - 1].y < 34) ends[j].y = ends[j - 1].y + 34;
+  ends.forEach(({ k, i, y }) => {
+    const s = D.scen[k], x = xs(12) + 12;
+    const t = add("text", { x, y: y - 2, class: "lab", fill: `var(--${k}-ink)` }, narrow ? `${NAMES[k][0]} ${pct(s.p)}` : `#${i + 1} ${NAMES[k][0]} ${pct(s.p)}`);
+    add("text", { x, y: y + 13, class: "ax" }, `${usd(s.path[12])}`);
+  });
+  // hover layer
+  const cross = add("line", { y1: m.t, y2: m.t + ih, stroke: "var(--ink-2)", "stroke-width": 1, opacity: 0 });
+  const hit = add("rect", { x: m.l, y: m.t, width: iw, height: ih, fill: "transparent" });
+  host.appendChild(svg);
+  tipEl = document.createElement("div"); tipEl.className = "tip"; tipEl.style.display = "none"; host.appendChild(tipEl);
+  const show = (ev) => {
+    const r = svg.getBoundingClientRect();
+    const px = (ev.touches ? ev.touches[0].clientX : ev.clientX) - r.left;
+    const xm = Math.round(((px - m.l) / iw) * 24 - 12);
+    const x = Math.max(-12, Math.min(12, xm));
+    cross.setAttribute("x1", xs(x)); cross.setAttribute("x2", xs(x)); cross.setAttribute("opacity", 0.6);
+    let html = `<b>${D.mlabel[x + 12]}</b>`;
+    if (x <= 0) { const h = D.hist.find((q) => q.x === x); if (h) html += `<div class="row"><span>ราคาปิด${x === 0 ? " (วันนี้)" : "สิ้นเดือน"}</span><span class="num">${usd(h.c)}</span></div>`; }
+    if (x >= 0) ORDER.forEach((k) => { const s = D.scen[k]; html += `<div class="row"><span><i class="dot" style="background:var(--${k})"></i>${NAMES[k][0]}</span><span class="num">${usd(s.path[x])} <span style="color:var(--ink-3)">(${fmt(s.p25[x])}–${fmt(s.p75[x])})</span></span></div>`; });
+    tipEl.innerHTML = html; tipEl.style.display = "block";
+    const tw = tipEl.offsetWidth, left = Math.min(Math.max(xs(x) + 14, 4), W - tw - 4);
+    tipEl.style.left = (xs(x) > W * 0.62 ? Math.max(4, xs(x) - tw - 14) : left) + "px"; tipEl.style.top = m.t + 28 + "px";
+  };
+  hit.addEventListener("mousemove", show); hit.addEventListener("touchstart", show, { passive: true }); hit.addEventListener("touchmove", show, { passive: true });
+  hit.addEventListener("mouseleave", () => { tipEl.style.display = "none"; cross.setAttribute("opacity", 0); });
+}
+
+/* ---------- cards ---------- */
+$("cards").innerHTML = ORDER.map((k, i) => {
+  const s = D.scen[k];
+  return `<article class="card">
+    <div class="top"><div><div class="rank">อันดับ ${i + 1}</div><div class="name" style="color:var(--${k}-ink)">${NAMES[k][0]} · ${NAMES[k][1]}</div></div><div class="prob" style="color:var(--${k}-ink)">${pct(s.p)}</div></div>
+    <div class="bar" aria-hidden="true"><i style="width:${s.p * 100}%;background:var(--${k})"></i></div>
+    <p class="belief">${s.story}</p>
+    <dl class="kv">
+      <dt>เงื่อนไขเดือนที่ 12</dt><dd class="num">${s.cond}</dd>
+      <dt>ราคากลาง / ช่วง 10–90%</dt><dd class="num">${usd(s.tmed)} / ${fmt(s.t10)}–${fmt(s.t90)}</dd>
+      <dt>แตะ −30% ระหว่างปี</dt><dd class="num">${pct(s.touch_dn)}</dd>
+      <dt>แตะ +50% ระหว่างปี</dt><dd class="num">${pct(s.touch_up)}</dd>
+      <dt>EPS ที่ต้องมี ที่ P/E 5 / 7</dt><dd class="num">$${fmt(s.eps5)} / $${fmt(s.eps7)}</dd>
+    </dl>
+  </article>`;
+}).join("");
+
+/* ---------- tables ---------- */
+$("month-table").innerHTML =
+  `<thead><tr><th>เดือน</th>${ORDER.map((k) => `<th style="color:var(--${k}-ink)">${NAMES[k][0]} ${pct(D.scen[k].p)}</th>`).join("")}<th>ช่วง 25–75% ทุกเส้นทางรวม</th></tr></thead><tbody>` +
+  D.mlabel.slice(13).map((lab, i) => `<tr${i === 11 ? ' class="hi"' : ""}><td>M${i + 1} · ${lab}</td>${ORDER.map((k) => `<td class="num">${usd(D.scen[k].path[i + 1])}</td>`).join("")}<td class="num">${fmt(D.all.p25[i + 1])}–${fmt(D.all.p75[i + 1])}</td></tr>`).join("") + "</tbody>";
+
+$("ev-table").innerHTML =
+  `<thead><tr><th>แหล่ง (น้ำหนัก)</th><th>Bull</th><th>Base</th><th>Bear</th></tr></thead><tbody>` +
+  D.ev.map((r) => `<tr class="${r.hi ? "hi" : ""}"><td class="l">${r.name}</td><td class="num">${pct(r.bull)}</td><td class="num">${pct(r.base)}</td><td class="num">${pct(r.bear)}</td></tr>`).join("") + "</tbody>";
+$("sens-table").innerHTML =
+  `<thead><tr><th>ผลตอบแทนคาดหวัง/ปี (option)</th><th>Bull</th><th>Base</th><th>Bear</th></tr></thead><tbody>` +
+  D.sens.map((r) => `<tr class="${r.hi ? "hi" : ""}"><td class="l">${r.name}</td><td class="num">${pct(r.bull)}</td><td class="num">${pct(r.base)}</td><td class="num">${pct(r.bear)}</td></tr>`).join("") + "</tbody>";
+$("ev-note").innerHTML = D.ev_note;
+$("ctx").innerHTML = D.ctx.map((t) => `<li>${t}</li>`).join("");
+
+draw();
+let rz; new ResizeObserver(() => { clearTimeout(rz); rz = setTimeout(draw, 80); }).observe($("chart"));
+</script>

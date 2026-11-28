@@ -1,0 +1,47 @@
+{
+ "n_brokers": 22,
+ "latest_target_date": "2026-10-22",
+ "median_latest_target": 1510.0,
+ "ratio_at_issue_median": 1.3255307365099016,
+ "ratio_at_issue_mean": 1.4929854181031805,
+ "ratio_at_issue_min": 0.9064240308589744,
+ "ratio_at_issue_max": 2.7573529411764706,
+ "after_oct15": [
+  {
+   "firm": "Needham",
+   "date": "2026-10-22",
+   "target": 1650.0,
+   "px_at": 856.489990234375,
+   "ratio": 1.9264673479120102
+  },
+  {
+   "firm": "Rosenblatt",
+   "date": "2026-10-22",
+   "target": 1900.0,
+   "px_at": 856.489990234375,
+   "ratio": 2.2183563400198905
+  }
+ ],
+ "citi": [
+  {
+   "date": "2026-06-17",
+   "target": 1200.0,
+   "prior": 840.0
+  },
+  {
+   "date": "2026-06-25",
+   "target": 1400.0,
+   "prior": 1200.0
+  },
+  {
+   "date": "2026-08-07",
+   "target": 1150.0,
+   "prior": 1400.0
+  },
+  {
+   "date": "2026-09-23",
+   "target": 1300.0,
+   "prior": 1150.0
+  }
+ ]
+}

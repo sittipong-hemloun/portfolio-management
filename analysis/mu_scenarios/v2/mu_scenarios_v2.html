@@ -1,0 +1,321 @@
+<title>MU 12-Month Paths</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+  /* Layout: answer first (distribution + chart), ranked scenarios, then evidence blocks, then what changed from v1. */
+  :root {
+    --bg: #f2f3f5; --surface: #fcfcfb; --ink: #101114; --ink-2: #4c4f57; --ink-3: #6d7079;
+    --rule: #dcdee3; --grid: #e7e8ec; --hist: #7b7f89;
+    --base: #2a78d6; --bear: #eb6834; --bull: #1baf7a;
+    --bull-ink: #0f7a55; --bear-ink: #b8451a; --base-ink: #1c5cab;
+    --warn-bg: #fff6e0; --warn-rule: #e3b341;
+    --font: "IBM Plex Sans Thai", "Thonburi", "Sarabun", system-ui, sans-serif;
+    --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #101011; --surface: #1a1a19; --ink: #f0efec; --ink-2: #c3c2b7; --ink-3: #9c9b92;
+      --rule: #34342f; --grid: #2a2a27; --hist: #8f9199;
+      --base: #3987e5; --bear: #d95926; --bull: #199e70;
+      --bull-ink: #4fd0a2; --bear-ink: #f08a5f; --base-ink: #7db4f2;
+      --warn-bg: #2b2412; --warn-rule: #8a6d1f; color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #101011; --surface: #1a1a19; --ink: #f0efec; --ink-2: #c3c2b7; --ink-3: #9c9b92;
+    --rule: #34342f; --grid: #2a2a27; --hist: #8f9199;
+    --base: #3987e5; --bear: #d95926; --bull: #199e70;
+    --bull-ink: #4fd0a2; --bear-ink: #f08a5f; --base-ink: #7db4f2;
+    --warn-bg: #2b2412; --warn-rule: #8a6d1f; color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  body {
+    background: var(--bg); color: var(--ink); font-family: var(--font); font-size: 15px; line-height: 1.55;
+    padding-block: 28px 56px;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+  }
+  .wrap { max-width: 1040px; margin: 0 auto; display: flex; flex-direction: column; gap: 26px; }
+  h1 { font-size: clamp(24px, 4.6vw, 34px); line-height: 1.2; margin: 0; font-weight: 700; text-wrap: balance; }
+  h2 { font-size: 18px; margin: 0 0 12px; font-weight: 600; text-wrap: balance; }
+  h3 { font-size: 15px; margin: 0 0 8px; font-weight: 600; }
+  p { margin: 0; }
+  .sub { color: var(--ink-2); margin-top: 8px; max-width: 72ch; }
+  .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .note { font-size: 13px; color: var(--ink-3); }
+  .disclaimer { font-size: 13px; color: var(--ink-2); border-left: 3px solid var(--rule); padding: 4px 0 4px 12px; max-width: 80ch; }
+  .changes { background: var(--warn-bg); border: 1px solid var(--warn-rule); border-radius: 10px; padding: 14px 16px; font-size: 14px; }
+  .changes ul { margin: 8px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+  section { min-width: 0; }
+  .panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 18px; min-width: 0; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-bottom: 10px; font-size: 13px; color: var(--ink-2); }
+  .legend span { display: inline-flex; align-items: center; gap: 7px; }
+  .legend svg { width: 30px; height: 12px; flex: none; }
+  #chart { position: relative; width: 100%; }
+  #chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+  .tip { position: absolute; pointer-events: none; z-index: 5; min-width: 170px; max-width: 240px; background: var(--surface); color: var(--ink); border: 1px solid var(--rule); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; box-shadow: 0 6px 20px rgba(0,0,0,.14); }
+  .tip b { font-weight: 600; }
+  .tip .row { display: flex; justify-content: space-between; gap: 14px; }
+  .tip .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; }
+  .ax { fill: var(--ink-3); font-size: 11.5px; font-family: var(--font); }
+  .lab { font-family: var(--font); font-weight: 600; font-size: 12.5px; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+  .stat { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 12px 14px; min-width: 0; }
+  .stat .v { font-family: var(--mono); font-size: 26px; line-height: 1.1; font-weight: 500; }
+  .stat .k { font-size: 12.5px; color: var(--ink-3); margin-top: 4px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+  .card { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 16px 16px 14px; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+  .card .top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+  .rank { font-size: 12.5px; color: var(--ink-3); font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+  .name { font-size: 17px; font-weight: 700; }
+  .prob { font-family: var(--mono); font-size: 36px; line-height: 1; font-weight: 500; }
+  .bar { height: 8px; border-radius: 4px; background: var(--grid); overflow: hidden; }
+  .bar i { display: block; height: 100%; border-radius: 4px; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; font-size: 13.5px; }
+  .kv dt { color: var(--ink-3); }
+  .kv dd { margin: 0; text-align: right; }
+  .belief { font-size: 13.5px; color: var(--ink-2); }
+  .tbl { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+  th, td { padding: 7px 10px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--rule); }
+  th:first-child, td:first-child { text-align: left; }
+  th { font-weight: 600; color: var(--ink-2); font-size: 12.5px; }
+  td.l { text-align: left; white-space: normal; min-width: 200px; }
+  tr.hi td { font-weight: 600; }
+  .two { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
+  ul.src { margin: 0; padding-left: 18px; font-size: 13.5px; color: var(--ink-2); display: flex; flex-direction: column; gap: 6px; }
+  ul.src a { color: var(--base-ink); }
+  a:focus-visible { outline: 2px solid var(--base); outline-offset: 2px; }
+  .why { display: flex; flex-direction: column; gap: 8px; font-size: 14px; color: var(--ink-2); }
+  .why b { color: var(--ink); }
+</style>
+
+<div class="wrap">
+  <header>
+    <h1>MU: 3 เส้นทางราคา 12 เดือนข้างหน้า (รอบที่ 2)</h1>
+    <p class="sub" id="sub"></p>
+  </header>
+  <p class="disclaimer">เพื่อการศึกษาเท่านั้น ไม่ใช่คำแนะนำทางการเงิน ตัวเลขเป็นความน่าจะเป็นจากแบบจำลองและข้อมูลในอดีต ไม่ใช่การรับประกัน ความเห็นของผู้เขียนระบุว่าเป็นความเห็น</p>
+
+  <section class="changes" aria-labelledby="h-chg">
+    <h3 id="h-chg">สิ่งที่แก้จากรอบแรก</h3>
+    <ul id="changes"></ul>
+  </section>
+
+  <section aria-labelledby="h-dist">
+    <h2 id="h-dist">คำตอบสั้น: ราคาอีก 12 เดือนกระจายอย่างไร</h2>
+    <div class="stats" id="stats"></div>
+    <div class="panel" style="margin-top:14px"><div class="why" id="why"></div></div>
+  </section>
+
+  <section class="panel" aria-labelledby="h-chart">
+    <h2 id="h-chart">3 เส้นทางตัวอย่าง (เรียงตามความน่าจะเป็นของกลุ่ม)</h2>
+    <div class="legend" id="legend"></div>
+    <div id="chart" role="img" aria-label="กราฟราคา MU ย้อนหลัง 12 เดือนและ 3 เส้นทางจำลองไปข้างหน้า ตารางรายเดือนอยู่ด้านล่าง"></div>
+    <p class="note" style="margin-top:10px" id="chart-note"></p>
+  </section>
+
+  <section aria-labelledby="h-rank">
+    <h2 id="h-rank">3 กลุ่ม และสิ่งที่ต้องเชื่อให้ได้</h2>
+    <div class="cards" id="cards"></div>
+  </section>
+
+  <section class="panel" aria-labelledby="h-month">
+    <h2 id="h-month">ราคารายเดือนของเส้นทางตัวอย่าง (USD)</h2>
+    <div class="tbl"><table id="month-table"></table></div>
+    <p class="note" style="margin-top:10px">เส้นทางตัวอย่างคือเส้นทางจำลองที่ "ทั่วไป" ของกลุ่ม (ปลายทางที่ค่ากลาง อยู่ในแถบ 10–90% ทุกเดือน ความแกว่งรายเดือนระดับปกติ) ไม่ใช่การทำนายว่าเดือนไหนจะขึ้นหรือลง คอลัมน์ขวาคือช่วง 25–75% ของทุกเส้นทางรวมกัน</p>
+  </section>
+
+  <section aria-labelledby="h-fund">
+    <h2 id="h-fund">ปัจจัยพื้นฐาน</h2>
+    <div class="two">
+      <div class="panel"><h3>งบและไกด์</h3><div class="tbl"><table id="t-fund1"></table></div></div>
+      <div class="panel"><h3>ประมาณการนักวิเคราะห์ (non-GAAP)</h3><div class="tbl"><table id="t-fund2"></table></div></div>
+      <div class="panel"><h3>มูลค่า: MU เทียบประวัติและคู่เทียบ</h3><div class="tbl"><table id="t-val"></table></div></div>
+      <div class="panel"><h3>วัฏจักรครั้งก่อนของ MU</h3><div class="tbl"><table id="t-cycle"></table></div><p class="note" style="margin-top:8px" id="cycle-note"></p></div>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-tech">
+    <h2 id="h-tech">เทคนิค (ตัวคัดค้านและจับจังหวะ ไม่ใช่ตัวขับ)</h2>
+    <div class="two">
+      <div class="panel"><h3>สถานะ ณ 13 พ.ย. 2026</h3><div class="tbl"><table id="t-tech"></table></div></div>
+      <div class="panel"><h3>ระดับราคาที่ต้องจับตา</h3><div class="tbl"><table id="t-levels"></table></div><p class="note" style="margin-top:8px" id="tech-note"></p></div>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-an">
+    <h2 id="h-an">นักวิเคราะห์</h2>
+    <div class="two">
+      <div class="panel"><div class="why" id="analyst-text"></div></div>
+      <div class="panel"><div class="tbl"><table id="t-targets"></table></div><p class="note" style="margin-top:8px" id="tgt-note"></p></div>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-req">
+    <h2 id="h-req">ถ้านักวิเคราะห์ถูก ต้องเชื่ออะไร</h2>
+    <div class="two">
+      <div class="panel"><h3>เป้า $1,562 ต้องการอะไร</h3><div class="tbl"><table id="t-req"></table></div></div>
+      <div class="panel"><h3>เป้านี้อยู่ตรงไหนของผลที่คำนวณ</h3><div class="tbl"><table id="t-reqpos"></table></div></div>
+    </div>
+    <div class="panel" style="margin-top:14px"><div class="why" id="req-text"></div></div>
+  </section>
+
+  <section aria-labelledby="h-model">
+    <h2 id="h-model">ความน่าจะเป็นมาจากไหน และไวต่ออะไร</h2>
+    <div class="two">
+      <div class="panel"><div class="tbl"><table id="t-src"></table></div></div>
+      <div class="panel"><div class="tbl"><table id="t-sens"></table></div></div>
+    </div>
+    <div class="panel" style="margin-top:14px"><div class="why" id="method"></div></div>
+  </section>
+
+  <section class="panel" aria-labelledby="h-ctx">
+    <h2 id="h-ctx">ข้อมูล แหล่งที่มา และข้อจำกัด</h2>
+    <ul class="src" id="ctx"></ul>
+  </section>
+</div>
+
+<script>
+const D = {"s0": 778.31, "t0": "2026-11-13", "atm_iv": 0.605, "rank": ["base", "bull", "bear"], "scen": {"bull": {"p": 0.3170275, "path": [778.31, 873.0999755859375, 1005.2000122070312, 1006.5, 858.2000122070312, 1041.800048828125, 1296.5999755859375, 1074.300048828125, 1136.800048828125, 1146.5, 1116.5999755859375, 1438.199951171875, 1442.300048828125], "p25": [778.31, 741.5, 755.6, 779.1, 810.8, 850.6, 891.3, 940.8, 997.2, 1053.4, 1117.7, 1190.9, 1247.8], "p75": [778.31, 919.0, 1012.6, 1111.4, 1208.7, 1296.0, 1393.0, 1487.8, 1575.1, 1664.9, 1743.2, 1818.4, 1896.4], "tmed": 1470.3006591796875, "t10": 1146.027587890625, "t90": 2531.854736328125, "touch_dn": 0.10635029924262486, "touch_up": 0.9813569196546793, "pe_at_cons": 7.076902494544138, "eps_at_pe": 345.23840539034, "pb": 4.74290535219254, "story": "ซูเปอร์ไซเคิลยืดยาว: ราคา HBM ปี 2027 ขึ้นราว +121% (TrendForce) กำไร FY28 เกิน consensus และตลาดยอมจ่ายสูงขึ้นเป็น 6–8 เท่า (EPS $208 × P/E 7 ≈ $1,450)", "cond": "≥ $1,090 (≥ +40%)"}, "base": {"p": 0.433655, "path": [778.31, 705.2999877929688, 709.7999877929688, 630.0, 720.5999755859375, 722.7000122070312, 710.5, 824.5999755859375, 948.5999755859375, 930.0999755859375, 802.9000244140625, 637.7000122070312, 782.7000122070312], "p25": [778.31, 703.5, 675.3, 656.2, 647.2, 641.3, 637.4, 639.5, 640.3, 644.8, 652.7, 664.9, 671.9], "p75": [778.31, 864.8, 898.1, 921.6, 940.9, 953.7, 962.4, 964.1, 956.4, 951.4, 940.5, 932.9, 927.6], "tmed": 792.6986083984375, "t10": 603.658447265625, "t90": 1021.6583251953125, "touch_dn": 0.4659623511333077, "touch_up": 0.3787168651555897, "pe_at_cons": 3.8154446331585175, "eps_at_pe": 186.1320008326083, "pb": 2.55709228515625, "story": "ผลงานปีงบ FY27 เป็นไปตามที่บริษัทบอก (ไกด์ Q1 $61.5B, ผลผลิต FY27 ถูกจองเกิน 75%) แต่ตลาดยังจ่ายแค่ราว 4 เท่าของกำไร เพราะกลัวว่าเป็นยอดวัฏจักร ราคาแกว่งแรงตามข่าว AI และ DRAM/HBM แต่ปลายปีหน้าอยู่ในกรอบกว้าง", "cond": "$556–$1,090"}, "bear": {"p": 0.2493175, "path": [778.31, 717.2999877929688, 719.0999755859375, 712.0, 740.2999877929688, 678.7000122070312, 485.0, 493.8999938964844, 442.29998779296875, 450.3999938964844, 468.1000061035156, 350.3999938964844, 420.20001220703125], "p25": [778.31, 661.5, 596.9, 547.7, 500.4, 467.8, 438.9, 411.3, 384.9, 365.7, 346.1, 333.3, 318.2], "p75": [778.31, 816.8, 807.3, 780.7, 752.7, 722.8, 686.2, 649.5, 615.0, 576.7, 543.0, 509.3, 485.6], "tmed": 409.555908203125, "t10": 236.24948120117188, "t90": 528.3921508789062, "touch_dn": 0.9973490622307641, "touch_up": 0.06945456955397972, "pe_at_cons": 1.9712888043150698, "eps_at_pe": 96.1670171222846, "pb": 1.3211480909778226, "story": "วัฏจักรหักหัวเร็วกว่าที่ตลาดคาด: ราคา DRAM/HBM ชะลอ กำลังผลิตใหม่ของ Samsung/Hynix เข้า เงินลงทุน AI ถูกตัด margin ลดจาก 87% ในอดีตหุ้นลงก่อนกำไรทุกรอบ (2018: ราคา −54% จากยอดถึงต่ำสุด ขณะที่ EPS ยังขึ้นถึงไตรมาสสุดท้ายของปีนั้น)", "cond": "≤ $556 (≤ −29%)"}}, "hist": [{"x": -12, "c": 236.2}, {"x": -11, "c": 285.2}, {"x": -10, "c": 414.6}, {"x": -9, "c": 412.1}, {"x": -8, "c": 337.7}, {"x": -7, "c": 517.0}, {"x": -6, "c": 970.7}, {"x": -5, "c": 1153.9}, {"x": -4, "c": 822.9}, {"x": -3, "c": 958.6}, {"x": -2, "c": 1064.9}, {"x": -1, "c": 884.7}, {"x": 0, "c": 778.31}], "xticks": [[-12, "Nov 25"], [-9, "Feb 26"], [-6, "May 26"], [-3, "Aug 26"], [0, "Nov 26"], [3, "Feb 27"], [6, "May 27"], [9, "Aug 27"], [12, "Nov 27"]], "mlabel": ["Nov 25", "Dec 25", "Jan 26", "Feb 26", "Mar 26", "Apr 26", "May 26", "Jun 26", "Jul 26", "Aug 26", "Sep 26", "Oct 26", "Nov 26", "Dec 26", "Jan 27", "Feb 27", "Mar 27", "Apr 27", "May 27", "Jun 27", "Jul 27", "Aug 27", "Sep 27", "Oct 27", "Nov 27"], "all": {"p25": [778.31, 702.0, 672.0, 649.7, 632.4, 619.8, 606.0, 595.4, 585.4, 575.9, 569.0, 560.5, 554.5], "p75": [778.31, 872.3, 917.3, 956.9, 994.1, 1026.5, 1056.7, 1088.4, 1114.2, 1144.2, 1167.0, 1194.6, 1214.9]}, "sub": "ปิด 13 พ.ย. 2026 = $778.31 (yfinance และ TradingView รายวันตรงกัน) · เกณฑ์กลุ่มกำหนดไว้ก่อนรัน: Bull ≥ +40% (≥ $1,090), Bear ≤ −29% (≤ $556) · วิเคราะห์ 16–17 พ.ย. 2026", "changes": ["<b>ข้อมูลผิดที่แก้:</b> รอบแรกผมอ่านผิดว่า EPS ล่วงหน้า \"$169 ขัดกับ $208\" ความจริงคือ $169 เป็นค่า FY28 เมื่อ 90 วันก่อน ปัจจุบัน $207.76 ไม่ได้ขัดกัน ที่ $778 MU เทรดที่ P/E 4.4 เท่าของ FY27 ($176.5) และ 3.7 เท่าของ FY28 (ไม่ใช่ 4.6 เท่า)", "<b>วันงบ MU ยังไม่ยืนยัน:</b> รอบแรกระบุ 15 ธ.ค. ตอนนี้มี 15 ธ.ค. (Finnhub), 16 ธ.ค. (ประมาณการ), 23–24 ธ.ค. (yfinance) ปีก่อนคือ 17 ธ.ค. จึงระบุ \"กลาง–ปลาย ธ.ค.\"", "<b>\"ประมาณการถูกปรับขึ้นต่อเนื่อง\" ไม่ถูก:</b> กระโดดครั้งเดียวหลังงบ 30 ก.ย. แล้วนิ่ง 30 วัน (FY27 +0.3%, FY28 +0.7%) มีแค่ไตรมาสปัจจุบันที่ยังปรับขึ้น", "<b>ดีไซน์:</b> รอบแรกความน่าจะเป็นมาจากราคา option เป็นหลักแล้วตั้ง drift ตามตลาด จึงเถียงกับตลาดไม่ได้ รอบนี้เพิ่มชุดที่ประมาณความสัมพันธ์ราคา–กำไรจากข้อมูล MU เอง เปลี่ยนเกณฑ์กลุ่มให้สมมาตร (±ล็อก) เปลี่ยนชื่อ \"ทรงตัว\" เป็น \"ปานกลาง\" ซึ่งกว้าง −29% ถึง +40% และขึ้นต้นด้วยการกระจายทั้งหมดก่อน", "<b>ตัวเลขอื่น:</b> ผลตอบแทน 12 เดือนคือ +228% (1 ปีปฏิทิน) หรือ +218% (252 วันทำการ) สูงสุดระหว่างวัน $1,255 (ปิด $1,213.56) ไกด์ Q1 ×4 ที่เคยเขียน $153 คือ consensus ไม่ใช่ไกด์ (ไกด์บริษัท $38.15 ×4 = $152.6)", "<b>ราคาสด 16 พ.ย.:</b> ขณะวิเคราะห์ ตลาดสหรัฐเพิ่งเปิด (09:45 น. เวลานิวยอร์ก) MU อยู่ราว $735 (−5.6% จากปิดศุกร์) ผมไม่ใช้ราคานี้เป็นจุดเริ่ม เพราะแท่งยังไม่ปิด (กฎของโปรเจกต์) ถ้าปิดต่ำใกล้นี้ ความน่าจะเป็นของกลุ่มจะเลื่อนไปทาง Bull เล็กน้อย (เกณฑ์ Bear ห่างราคาปัจจุบันมากขึ้น)"], "stats": [{"v": "55%", "k": "โอกาสที่ราคาสูงกว่าวันนี้ (ช่วง 42%–69% ตามสมมติฐาน)"}, {"v": "$832", "k": "ราคากลางเดือนที่ 12 (ค่าเฉลี่ย $1,015)"}, {"v": "28%", "k": "โอกาสที่ราคา ≥ +50% (≥ $1,168)"}, {"v": "14%", "k": "โอกาสที่ราคาถึงเป้าเฉลี่ยนักวิเคราะห์ $1,562 (≈ +101%) (ช่วง 7%–23%)"}, {"v": "11%", "k": "โอกาสที่ราคา ≤ −50% (≤ $389)"}, {"v": "$375–$1,749", "k": "ช่วง 10–90% ของราคาเดือนที่ 12"}], "why": ["<b>คำตอบตรง ๆ ต่อข้อสงสัยว่านักวิเคราะห์เชียร์แต่ผลไม่พุ่ง:</b> ผลรอบนี้เอียงขึ้นกว่าตลาด (ราคา option: โอกาสขึ้น 48%, ค่ากลาง $755) เพราะอีกชุดที่ใช้ประวัติของ MU เอง ให้ค่ากลาง $831–$1,008 แต่ <b>แม้เอียงขึ้น โอกาสถึงเป้า $1,562 ก็ราว 14%</b> (ช่วง 7%–23%) และโอกาสร่วงเกิน −29% ยังราว 25% การกระจายเบ้ขวา ค่าเฉลี่ย $1,015 สูงกว่าค่ากลาง $832 แต่กว้างมาก", "<b>หลักฐานประกอบ (ไม่ได้เป็นตัวป้อนโมเดล):</b> (1) ประมาณการกำไรกระโดดหลังงบ 30 ก.ย. แล้วนิ่ง 30 วัน แต่ราคาลง 36% จากยอด คือตลาดลดตัวคูณ ไม่ได้ปฏิเสธตัวกำไร (2) กลุ่ม DRAM/NAND เทรดที่ P/E ล่วงหน้า 2–4 เท่า (Hynix 2.1, Samsung 2.5, SanDisk 3.1, MU 3.7) ส่วนฮาร์ดดิสก์ (WDC 7.3, STX 8.1) สูงกว่า (3) ใน 3 วัฏจักรก่อนหน้า ราคา MU ขึ้นสุดก่อน EPS สูงสุด 3–6 เดือน และหลังลงมา −36% 12 เดือนข้างหน้าเป็น −38%, +12%, +16% (บวก 2 จาก 3) แต่ยังลงต่ออีก 17–51% ต่างจากตอนนี้ตรงที่ ณ จุดนั้น EPS สูงสุดไปแล้ว ส่วนตอนนี้ consensus ยังเห็น EPS เพิ่มต่อ", "<b>ข้อสรุปที่ซื่อสัตย์:</b> ผลไวต่อสมมติฐานมาก ชุดประวัติของ MU ให้ผลต่างกันมากตามการตัดตัวอย่าง (β 0.13 กับ 0.33, Bull 28% กับ 45%) ทั้งสองไม่ใช่ขอบบนหรือล่างของกันและกัน ตัวอย่างซ้อนทับกันจึงมีข้อมูลอิสระราว 8 ชุด และชุด F ไม่ใช่ \"ปัจจัยพื้นฐาน\" ล้วน (ความสัมพันธ์ราคา–กำไรในอดีต + consensus) ลำดับ Bull กับ Bear สลับได้ จึงควรอ่านเป็นช่วง ไม่ใช่ตัวเลขเดียว"], "chart_note": "เส้นประแนวตั้ง: NVDA รายงานงบ 17 พ.ย. · *MU รายงานงบ Q1 FY27 (วันที่ยังไม่ยืนยัน: กลาง–ปลาย ธ.ค.) · อันดับ 2 กับ 3 สลับกันได้ (Bull > Bear ใน 49% ของ 81 กรณีสมมติฐาน) · เลื่อนเมาส์หรือแตะกราฟเพื่อดูค่ารายเดือน", "fund1": [["ไตรมาส 4 FY26 (จบ 3 ก.ย. 2026) รายได้", "$54.2B (+379% YoY)"], ["Gross margin", "86.8% GAAP · 87.0% non-GAAP"], ["EPS ไตรมาส", "$32.87 GAAP · $33.42 non-GAAP"], ["FCF ไตรมาส / 4 ไตรมาสย้อนหลัง", "$32.9B / $59.0B"], ["เงินสด + เงินลงทุน · หนี้ · สินค้าคงคลัง", "$73.5B (สด $38.4B + ระยะสั้น $5.1B + ระยะยาว $30.0B) · $5.2B · $10.4B → เงินสดสุทธิ ~$68B (แถลงข่าวบริษัท)"], ["สินค้าคงคลังเทียบต้นทุนขาย", "131 วัน (ยอดรอบก่อน ~94–100, ช่วงตกต่ำ 134–238) ค่านี้บวมเพราะ margin 87% ทำให้ต้นทุนต่ำ"], ["สินค้าคงคลังเทียบรายได้", "17 วัน (ยอดรอบก่อน 39–46, ช่วงตกต่ำ ~190) ไม่เห็นสัญญาณล้นสต็อก"], ["ไกด์ Q1 FY27 (บริษัท)", "รายได้ $61.5B ± 1.5B · EPS non-GAAP $38.15 ± 1.00 · GM ~86.25% (บริษัทเรียกว่า \"ต่ำสุดของปี\")"], ["Commitment (จากสรุปคอล MarketBeat / ทรานสคริปต์ Motley Fool ไม่ใช่แถลงข่าว)", "ผลผลิต FY27 ถูกจัดสรร/ทำสัญญาแล้ว >75% · ราคา HBM ปี 2027 ปรับขึ้นมาก · สัญญาลูกค้ายุทธศาสตร์ 26 ฉบับ แบบ take-or-pay ถึงปี 2030 (>35% ของรายได้หรือ bit ตามสองแหล่งที่ต่างกัน) · ภาระผูกพันลูกค้า $32B ส่วนใหญ่เป็นเงินมัดจำ (งบกระแสเงินสด FY26: มัดจำสัญญาลูกค้า $12.7B) · กรอบราคาส่วนใหญ่มีทั้งพื้นและเพดาน"], ["Capex และกำลังผลิตใหม่ (จากคอล)", "~$25B ครึ่งแรก FY27 · fab ไอดาโฮ ID1 วาเฟอร์แรกกลางปี 2027 กำลังผลิตเพิ่มตามมาอีกสองสามไตรมาส · DRAM ทั้งอุตสาหกรรม bit โตต่ำ ๆ 20% ปี 2027–28 · ผู้บริหาร: \"ไม่เห็นเส้นขอบฟ้า\" ว่าอุปสงค์/อุปทานจะสมดุลเมื่อใด · หน่วยขายมือถือ/พีซีลดสองไตรมาสติด"]], "fund2": [["EPS เฉลี่ย (ช่วงต่ำ–สูง)", "$176.50 (161–215)", "$207.76 (136–336)"], ["รายได้เฉลี่ย (ช่วง)", "$275.9B (212–314B)", "$320.1B (224–397B)"], ["จำนวนนักวิเคราะห์ (EPS / รายได้)", "36 / 43", "36 / 42"], ["EPS 90 → 60 → 30 วันก่อน → ปัจจุบัน", "155.8 → 156.2 → 176.0 → 176.5", "169.1 → 171.0 → 206.3 → 207.8"], ["เปลี่ยนใน 30 วันล่าสุด", "0.3%", "0.7%"], ["P/E ที่ $778", "4.4 เท่า", "3.7 เท่า (NTM ≈ 4.3)"], ["ไตรมาสปัจจุบัน (Q1 FY27)", "$38.29 · ปรับขึ้น 26 / ลง 2 ราย ใน 30 วัน", ""]], "val": [["P/E ล่วงหน้า NTM", "4.3 เท่า", "ถ้าราคาคงที่และ EPS = consensus FY28 → 3.7 เท่า"], ["P/E ย้อนหลัง (GAAP)", "10.5 เท่า", "ล้าหลังเพราะกำไรโตเร็ว"], ["P/B", "6.4 เท่า", "ประวัติ MU 2010–2025: 1.1–4.0 (กลาง 2.4) · 13.8 ตอนราคายอด มิ.ย. 2026"], ["ROE", "~88%", "ส่วนผู้ถือหุ้นจะเพิ่มเร็ว: ที่ EPS ตาม consensus BVPS ปลายปีหน้า ≈ $310 (สมมติ)"], ["P/E ล่วงหน้า คู่เทียบ", "Hynix 2.1 · Samsung 2.5 · SanDisk 3.1", "WDC 7.3 · STX 8.1 (ฮาร์ดดิสก์) · NVDA 10.3"], ["Short interest", "2.1% ของ float", "ต่ำ ไม่ใช่เรื่องยืมหุ้นตึง"], ["ราคา DRAM/NAND (TrendForce)", "DRAM +10–15% QoQ ใน 4Q26 (บางรายงาน ~+20%), NAND +15–20%", "HBM ASP 2027 +121% YoY · Citi (7 ส.ค.): ราคาหน่วยความจำขึ้นสุดปี 2027"]], "cycle": [["2014-15", "2014-12-05 ($35.6)", "2015-03-05 (3 เดือนหลังราคา)", "2015-06-26 ($19.2)", "-38%", "-51%"], ["2017-19", "2018-05-29 ($61.1)", "2018-11-29 (6 เดือนหลังราคา)", "2018-10-22 ($38.8)", "12%", "-27%"], ["2021-23", "2022-01-14 ($95.2)", "2022-06-02 (5 เดือนหลังราคา)", "2022-06-13 ($57.6)", "16%", "-17%"], ["ตอนนี้", "2026-06-25 ($1,213)", "ยังไม่ถึง (EPS ยังเพิ่ม)", "2026-11-13 ($778)", "?", "?"]], "cycle_note": "ในทั้ง 3 รอบ ราคาขึ้นสุดก่อน EPS สูงสุด 3–6 เดือน และหลังราคาลง −36% 12 เดือนข้างหน้าเป็น −38%, +12%, +16% (n = 3 ไม่ใช่การพิสูจน์) ราคาปรับปันผล EPS จาก SEC ต่างจากตอนนี้ตรงที่ในอดีต ณ จุด −36% EPS สูงสุดไปแล้ว", "tech": [["ปิดเทียบ SMA20 / 50 / 100 / 200", "838 / 944 / 943 / 766", "ต่ำกว่า 3 เส้น เหนือ SMA200 แค่ +1.7%"], ["RSI14", "42", "อ่อน ยังไม่ oversold"], ["MACD / สัญญาณ", "-55 / -54", "ใต้ศูนย์ ฮิสโตแกรมเกือบแบน"], ["ADX14", "34", "มีแนวโน้มชัด (ทิศลง)"], ["ATR14", "$59 (7.6%)", "แกว่งวันละ ~7.6%"], ["ความผันผวน 21 / 63 / 252 วัน", "103% / 72% / 84%", "ราคา option ตีไว้ 60.5%"], ["ห่างจุดสูงสุด (ปิด / ระหว่างวัน)", "-36% / -38%", ""], ["ผลตอบแทน 1 / 3 / 6 / 12 เดือน", "-16% / -23% / 7% / +218%", "12 เดือน = 252 วันทำการ (1 ปีปฏิทิน +228%)"], ["ปริมาณ 20 วัน เทียบ 100 วัน", "0.89", "เบาลง"], ["เทียบกลุ่ม 63 วัน", "MU −23% · SMH −18% · SOXX −20% · QQQ −7%", "WDC −45% · STX −47% · SNDK −50% (MU ย่อน้อยกว่าสตอเรจ)"], ["สหสัมพันธ์ / beta กับ SMH (63 วัน)", "0.87 / 1.37", "เคลื่อนไปกับกลุ่มเซมิ"]], "levels": [["แนวต้าน", "$944", "SMA50 (SMA100 $943)"], ["แนวต้าน", "$838–849", "SMA20 $838 · Fib 0.382 $849"], ["ราคาปิด 13 พ.ย.", "$778", "(สด 16 พ.ย. ~$735 ยังไม่ปิด)"], ["แนวรับ", "$724–766", "SMA200 $766 · Fib 0.5 $724 · ปิด 10 พ.ย. $725"], ["แนวรับ", "$650", "ต่ำสุดระหว่างวัน 5 พ.ย."], ["แนวรับ", "$598 / $420", "Fib 0.618 / 0.786 ของขา $192.6 → $1,255"], ["สูงสุด 52 สัปดาห์", "$1,255 / $1,213.56", "ระหว่างวัน / ปิด (25 มิ.ย.)"]], "tech_note": "ความเห็น: ภาพเทคนิคเป็นกลางถึงอ่อน (ต่ำกว่า SMA20/50/100 MACD ติดลบ) ราคายืนบนโซนแนวรับ $724–766 ถ้าปิดต่ำกว่า $724 แนวถัดไป $650 และ $598 ใช้เป็นตัวระวังระยะ 1–3 เดือน ไม่ใช้ทำนาย 12 เดือน", "analyst_text": ["นักวิเคราะห์เชียร์จริง: 92% ให้ Buy ขึ้นไป ไม่มีใครให้ Sell และประมาณการกำไรถูกปรับขึ้นแรงหลังงบ 30 ก.ย.", "ต้องแยกสองอย่าง: (ก) ประมาณการกำไร ใช้ได้ ผมใส่เป็น consensus ในชุด F (ข) ราคาเป้าหมาย ไม่ใช่การพยากรณ์ความน่าจะเป็น ส่วนใหญ่ออกตอนราคา $1,050–1,200 (พรีเมียมมัธยฐาน 1.33 เท่า) และข้อมูลที่ดึงได้ยังไม่มีการปรับเป้าหลัง 5 พ.ย. (ล่าสุด 22 ต.ค.) ตัวที่ออกหลังตกไปแล้วยังให้พรีเมียม 1.9–2.2 เท่า ถ้าใช้พรีเมียมมัธยฐาน 1.33 กับราคา $778 เป้าจะเป็นราว $1,035 (เลขคำนวณประกอบ ไม่ใช่การคาด)", "ผมจึงไม่ให้เป้าราคามีน้ำหนักในโมเดล ถ้าอยากดูมุมมองที่ \"เชื่อเป้า\": $1,562 ÷ EPS FY28 $208 = P/E 7.5 เท่า เกือบสองเท่าของ P/E ปัจจุบัน (4.3) และสูงกว่า Hynix (2.1) / Samsung (2.5) มาก"], "req_tbl": [["EPS FY28 = consensus $208", "P/E 7.5 เท่า", "ปัจจุบัน NTM 4.3 · Hynix 2.1 · Samsung 2.5 · SanDisk 3.1"], ["EPS FY28 = ค่าสูงสุดที่นักวิเคราะห์ให้ $336", "P/E 4.7 เท่า", "ต้องเชื่อฝั่งกำไรสูงสุดของนักวิเคราะห์เองทั้งหมด"], ["EPS FY28 = ค่าต่ำสุด $136", "P/E 11.5 เท่า", "แทบเป็นไปไม่ได้ในวัฏจักรหน่วยความจำ"], ["P/E คงที่ 4.3", "EPS $363", "สูงกว่าค่าสูงสุดของนักวิเคราะห์รายใด ($336) และ +75% จาก consensus"], ["P/E 5 / 6", "EPS $312 / $260", "+50% / +25% จาก consensus FY28"]], "req_pos": [["เป้าเฉลี่ย $1,562 อยู่ที่เปอร์เซ็นไทล์", "86 ของผลสุดท้าย (เป้ากลาง $1,510 = 85)"], ["โบรกเกอร์ที่ตั้งเป้า ≥ $1,562 (22 ราย)", "36% · เป้าต่ำสุด $1,100 (Goldman), Morgan Stanley $1,200, Citi $1,300 ยังสูงกว่าราคา 41–67%"], ["ตลาดจ่ายเงินจริง (ราคา option) ให้โอกาสถึง $1,562 ที่ปลายปี", "11%"], ["โมเดลรวม: ≥ $1,562 ที่ปลายปี / แตะได้ทุกเมื่อใน 12 เดือน", "13% / 24%  (ช่วงปลายปีตามสมมติฐาน 7%–23%)"], ["ถ้าเชื่อสัญญาลูกค้า (consensus 100%, F 50–80%)", "ขึ้น 59–66% · ≥ +40% 36–41% · ≥ $1,562 ที่ปลายปี 16–19% · Bear 16–21%"], ["กรณีเอื้อนักวิเคราะห์สุดภายในโมเดล (consensus 100%, F 100%, fit ไม่ตัด)", "ขึ้น 79% · ≥ +40% 56% · ≥ $1,562 ที่ปลายปี 29% · Bear 9%"]], "req_text": ["<b>ผมไม่ได้บอกว่านักวิเคราะห์ผิด และไม่มีหลักฐานว่าใครหลอก</b> ราคาเป้าหมายคือมูลค่าที่นักวิเคราะห์แต่ละคนเห็นภายใต้สมมติฐานของเขา ไม่ใช่ค่าเฉลี่ยถ่วงน้ำหนักด้วยความน่าจะเป็นของทุกผลที่เป็นไปได้ และเป้าอาจถูกก็ได้: โมเดลให้ Bull (≥ +40%) 32% ความต่างอยู่ที่ว่าเป้า $1,562 ต้องมี P/E เกือบสองเท่าของที่ตลาดจ่ายตอนนี้ หรือ EPS สูงกว่าที่นักวิเคราะห์รายใดประมาณไว้", "<b>หลักฐานที่หนุนมุมมองของนักวิเคราะห์ (ใหม่ จากคอลงบ 30 ก.ย. ผ่านสรุป MarketBeat และทรานสคริปต์ Motley Fool; ไม่ใช่แถลงข่าว):</b> สัญญาลูกค้ายุทธศาสตร์ 26 ฉบับแบบ take-or-pay ถึงปี 2030, ภาระผูกพันลูกค้า $32B ส่วนใหญ่เป็นเงินมัดจำ, ผลผลิต FY27 ถูกจัดสรร >75%, ราคา HBM ปี 2027 ปรับขึ้นมาก, ทั้งอุตสาหกรรม bit DRAM โตต่ำ ๆ 20% ปี 2027–28 นี่ต่างจากวัฏจักรเก่าที่ขายตามราคาตลาดรายไตรมาส แต่มีด้านตรงข้ามด้วย: กรอบราคาส่วนใหญ่มีเพดาน (จำกัดขาขึ้น), fab ไอดาโฮ ID1 ออกวาเฟอร์แรกกลางปี 2027, หน่วยขายมือถือ/พีซีลดสองไตรมาสติด และผู้บริหารบอกเองว่า \"ไม่เห็นเส้นขอบฟ้า\" ว่าตลาดจะสมดุลเมื่อใด", "<b>ทำไมผมไม่ปรับผลหลักตามหลักฐานนี้:</b> สัญญาและเงินมัดจำเป็นข้อมูลสาธารณะ ตลาดเห็นหมดแล้วและยังตีราคาที่ P/E ~4 การถดถอยของผมใช้ EPS จริงย้อนหลังจึงแยกส่วนที่ตลาดคาดไว้แล้วออกจากส่วนที่เหนือคาดไม่ได้ การเอา \"EPS ปีหน้าเกือบแน่นอน\" มาบวกเป็นผลตอบแทนคือนับซ้ำ จึงแสดงเป็น \"ถ้าเชื่อว่าสัญญาทำให้รอบนี้ต่างจากเดิม\" ในตารางบน ไม่ใช่การอัปเดตผลหลัก (ผลหลักขยับมาแล้ว 2 ครั้งในวันนี้ ไม่ควรขยับครั้งที่สามเพราะแรงกดดัน)", "<b>ข้อมูลเก่าของ MU แยกตามระดับ margin ได้ผลตรงข้ามกัน:</b> ใน 10 ไตรมาสที่ EPS 4 ไตรมาสข้างหน้าเป็น 1.8–3.1 เท่าของ 4 ไตรมาสล่าสุด (เหมือน FY27 ที่ ~2.3 เท่า) ราคา 12 เดือนต่อมาเฉลี่ย +38% (มัธยฐาน +28%, ช่วง −33% ถึง +185%, ขึ้น 7 จาก 10) แต่ถ้า gross margin ≥ 42% (3 ครั้ง: 2017-08, 2017-11, 2021-06) ได้ +4%, −32%, −33% ส่วน margin < 40% (7 ครั้ง) เฉลี่ย +63% (ช่วง −14% ถึง +185%) วันนี้ margin 87% ข้อมูลบอกไม่ได้ว่าอยู่กลุ่มไหน (n เล็กมาก)", "<b>รอบปี 2018 (ตัวอย่างเดียว):</b> 13 มิ.ย. 2018 ราคา $58.5 ใกล้ยอด (ยอด $61 เมื่อ 29 พ.ค.) เป้าเฉลี่ยตามผู้เขียน Seeking Alpha รายหนึ่งราว $78 (ประมาณ ไม่ใช่ consensus ทางการ) = 1.33 เท่าของราคา เท่ากับพรีเมียมมัธยฐานตอนออกเป้าของ MU วันนี้พอดี 12 เดือนต่อมาราคา $32.5 (−44%) ส่วนจุดที่เทียบกับวันนี้ได้ใกล้กว่าคือหลังราคาลง −36% (ต.ค. 2018) ซึ่งตามมาด้วย +12% ใน 12 เดือน (แต่ลงต่ออีก 27% ก่อน)", "<b>ความแม่นของราคาเป้าหมายในงานวิจัย:</b> ผลต่างกันตามนิยาม: ราคาถึงเป้าเมื่อครบ 12 เดือน 56% (Asquith et al. 2005 ตามที่ Kerl สรุป), 63% (อินเดีย), 70–79% (Larocque 2017) ส่วน LeCompte (ผ่าน CXO Advisory) ได้ 26% ที่ครบปี และ 35% ที่แตะได้ระหว่างปี และการศึกษาที่ค้นเจอพบว่ายิ่งเป้าสูงกว่าราคามาก โอกาสถึงเป้ายิ่งต่ำ เป้า $1,562 สูงกว่าราคา 101% เทียบพรีเมียมปกติ 33% ตอนออกเป้า ผมไม่ได้ทดสอบกับข้อมูลเป้าของ MU (ไม่มีข้อมูลย้อนหลังในเครื่องมือที่มี)", "<b>ข้อสังเกตเรื่องโครงสร้าง (ทั่วไป ไม่ได้ทดสอบกับ MU):</b> เป้าส่วนใหญ่ออกตอนราคา $1,050–1,200 และยังไม่เห็นการปรับหลัง 5 พ.ย. ในข้อมูลที่ดึงได้, EPS ที่แต่ละรายใช้ต่างกันมาก ($136–336) และเป้าคือมูลค่าตามสมมติฐานของรายนั้น อธิบายส่วนต่างได้โดยไม่ต้องมีเจตนาไม่ดี"], "targets": [["นักวิเคราะห์ (49 ราย)", "Strong Buy 9 · Buy 36 · Hold 4 · Sell 0"], ["เป้าเฉลี่ย / มัธยฐาน / ช่วง", "$1,562 / $1,550 / $361–3,000"], ["เป้าล่าสุดของแต่ละโบรกเกอร์ (22 ราย, ตั้งแต่ มิ.ย.)", "มัธยฐาน $1,510 (= 1.94 เท่าของราคาปิด 13 พ.ย.)"], ["เป้า ÷ ราคา ณ วันที่ออกเป้า", "มัธยฐาน 1.33 · เฉลี่ย 1.49 · ช่วง 0.91–2.76"], ["ข้อมูลล่าสุดที่มี", "เป้าล่าสุดลงวันที่ 2026-10-22 (ยังไม่เห็นการปรับเป้าหลัง 5 พ.ย.)"], ["เป้าที่ออกหลังตก (22 ต.ค. ราคา $856)", "Needham $1,650 (1.93 เท่า) · Rosenblatt $1,900 (2.22 เท่า)"], ["Citi", "23 ก.ย.: $1,300 (จาก $1,150) · 7 ส.ค.: ลดเป็น $1,150 พร้อมเตือนว่าราคาหน่วยความจำขึ้นสุดปี 2027"]], "tgt_note": "คำนวณจาก upgrades_downgrades ของ yfinance (เป้าล่าสุดต่อโบรกเกอร์ ตั้งแต่ 1 มิ.ย. 2026) กับราคาปิดวันที่ออกเป้า (out/targets.json)", "src": [["ราคา option ของ MU (ตลาด)", "27%", "42%", "31%", "48%", "$755"], ["F: ประวัติราคา–กำไรของ MU, fit ตัดช่วง R", "28%", "52%", "20%", "56%", "$831"], ["F: ประวัติราคา–กำไรของ MU, fit ไม่ตัด", "45%", "37%", "18%", "66%", "$1,008"], ["ผลสุดท้าย: M 50% + F (ทั้งสอง fit) 50%, ไม่ tilt", "31.7%", "43.4%", "24.9%", "55%", "$832"]], "src_hi": 3, "sens": [["ตั้งต้น (F 50%, consensus 50%, ใช้ทั้งสอง fit, ไม่ tilt)", "31.7%", "24.9%", "55%"], ["fit แบบตัดช่วง R (β 0.13) อย่างเดียว", "27.4%", "25.3%", "52%"], ["fit แบบไม่ตัด (β 0.33) อย่างเดียว", "35.8%", "24.4%", "57%"], ["น้ำหนัก F = 20%", "29.0%", "28.5%", "51%"], ["น้ำหนัก F = 80%", "34.5%", "21.4%", "58%"], ["เชื่อ consensus 80% (ที่เหลือประวัติวัฏจักรเก่า)", "34.0%", "22.9%", "57%"], ["เชื่อประวัติวัฏจักรเก่า 80%", "29.7%", "26.9%", "52%"], ["tilt สถิติราคา −4.5 จุด (เฉลี่ย 3 วิธีถ่วง)", "29.0%", "27.3%", "51%"], ["tilt −10 จุด (episode เดียว)", "25.6%", "30.3%", "48%"], ["เอื้อ Bear สุดในตาราง (F 20%, fit แคบ, tilt −10)", "21.8%", "34.6%", "43%"], ["เอื้อ Bull สุดในตาราง (F 80%, fit กว้าง, ไม่ tilt)", "41.2%", "20.5%", "63%"], ["ช่วงทั้งตาราง (81 กรณี; Bull > Bear ใน 49%, ใกล้กันภายใน 5 จุด 41%)", "20%–47%", "16%–35%", "42%–69%"]], "method": ["<b>M (ตลาด):</b> อ่านการกระจายของราคาเดือนที่ 12 จากสัญญา option 17 ก.ย. และ 17 ธ.ค. 2027 (ราคาล่วงหน้าจาก put-call parity, ความผันผวน ATM 60.5%) แล้วปรับเป็นโลกจริงที่ผลตอบแทนคาดหวัง 14.3%/ปี ค่า P(ขึ้น) ของ M ขึ้นกับสมมติฐานนี้: ถ้า drift เท่าดอกเบี้ย 4.7% จะเป็น 42% (ความผันผวนเดียวกันใช้กับความน่าจะเป็นแตะ ±30%/50% ระหว่างปี ซึ่งต่ำกว่าความผันผวนจริงรอบ 1 ปี 84%)", "<b>F (ประวัติของ MU):</b> ln(ราคา₁₂/ราคา₀) = α + β·ln(R) + ε โดย R = EPS 4 ไตรมาสข้างหน้า ÷ 4 ไตรมาสล่าสุด (นิยามเดียวกันทั้งตอนประมาณและตอนใช้) ประมาณจากไตรมาสของ MU ตั้งแต่ 2013 ด้วย EPS จริงย้อนหลัง สองแบบวางคู่กัน: ตัดช่วง R 0.1–4 (n=29, α 0.02, β 0.13 [-0.06, 0.34], σ 0.53, R² 0.06) และไม่ตัด (n=36, α 0.13, β 0.33 [0.11, 0.56], σ 0.61, R² 0.32) แบบไม่ตัดรวมไตรมาสที่ EPS พุ่งช่วงต้นวัฏจักร (2016–17, 2024–25) ผลหลักใช้ทั้งสองอย่างละครึ่ง R วันนี้ผสม: 50% ตาม consensus (FY27E $176.5 ÷ FY26 จริง $75.5 = 2.34) กับ 50% สุ่มจาก 11 ไตรมาสช่วงยอดวัฏจักรจริงของ MU ซึ่ง 36% ตามด้วย EPS ที่ตกต่ำกว่า 0.7 เท่า", "<b>tilt จากสถิติราคา:</b> ใช้ก็ต่อเมื่อ median ของสถานะคล้าย MU (ห่างยอด −25% ถึง −50% หลังวิ่ง +100%) เทียบกับ median ทั่วไป (+15.6%) มีเครื่องหมายตรงกันทั้ง 3 วิธีถ่วงน้ำหนัก ผลคือไม่ตรง (−10.7%, −1.5%, +31.8%) จึงตั้ง tilt = 0 ส่วน −4.5 และ −10 จุดอยู่ในตารางความไว (ผลรันครั้งแรกใช้ −10 โดยทางลัด แล้วผมเปลี่ยนเป็น −4.5 หลังเห็นผล ก่อนที่ Opus จะชี้ว่าเครื่องหมายไม่คงที่)", "<b>เส้นทาง:</b> bootstrap 80,000 เส้นจากผลตอบแทนรายวันของ MU 10 ปี ถ่วงน้ำหนักให้ปลายทางตรงกับผลรวม (ESS 97%) เกณฑ์กลุ่มตั้งไว้ในแผนก่อนรัน: Bull ≥ +40%, Bear ≤ −28.6% (สมมาตรในสเกลล็อก) ที่เหลือคือ Moderate เส้นที่วาดเป็นภาพประกอบ ไม่ใช่การพยากรณ์", "<b>สิ่งที่กำหนดในแผน (PLAN_v2.md) กับสิ่งที่เลือกตอนทำ:</b> แผนระบุให้ F สร้างจาก EPS × P/E แบบส่วนผสมของสภาพวัฏจักร แต่ P/E ปลายทางประมาณจากข้อมูลไม่ได้ ผมจึงเปลี่ยนเป็นการถดถอยราคา–EPS ข้างบน การเลือกต่อไปนี้ทำหลังเขียนแผน: ช่วง R ที่ตัด, เริ่มปี 2013, น้ำหนัก 50/50, W_consensus 50%, กฎ 11 ไตรมาสช่วงยอด, กฎของ tilt ทุกอย่างมีตัวอื่นในตารางความไว บันทึกการเบี่ยงเบนอยู่ท้าย PLAN_v2.md", "<b>Opus รีวิว 2 รอบ:</b> รอบแรกรีวิวแผน รอบสองรีวิวผล พบนิยาม R ในชุด F ไม่ตรงกัน (ผมแก้แล้วก่อนเผยแพร่ ทำให้ผลเอียงขึ้น: โอกาสขึ้นจาก 46% เป็น 55%), เสนอให้ตั้ง tilt เป็น 0, ให้แสดงสอง fit คู่กัน, และแก้ข้อเท็จจริงหลายจุดในรายงาน (สินค้าคงคลัง, วันที่เป้านักวิเคราะห์, Citi, P/E คู่เทียบ) ทุกข้อแก้แล้ว ยังไม่ได้ทำ: backtest แบบจำลองเต็มที่ปี 2018/2022 และ make business-test (ผลเดิมของ repo: ไม่มีอำนาจจัดอันดับ)"], "ctx": ["<b>ราคา:</b> yfinance/TradingView ปิด 13 พ.ย. $778.31 / $778.06 (4 ชม.) ข้อมูล option ดึง 16 พ.ย. ก่อนตลาดเปิด (ราคาศุกร์) ราคาสดวันที่ 16 พ.ย. (~$735) ไม่ใช้", "<b>ประมาณการ:</b> yfinance 16 พ.ย. (non-GAAP; snapshot เก็บใน data/consensus_*.json) เทียบกับข่าวงบ <a href=\"https://quartr.com/events/micron-technology-mu-q4-2026_3Yxg2NZC\">Quartr</a>: รายได้ FY26 $133.2B, ไตรมาส 4 $54.2B, GM 87%, ไกด์ Q1 FY27 $61.5B (เทียบกับ <a href=\"https://investors.micron.com/news/press-release/2026/Micron-Technology-Inc--Reports-Record-Fiscal-Fourth-Quarter-and-Full-Year-2026-Results/\">แถลงข่าวต้นฉบับ</a> แล้ว ตัวเลขงบตรงกัน)", "<b>ประวัติงบ MU 2008–2026</b> จาก SEC XBRL (companyfacts) ผูกกับวันที่ยื่นเอกสาร ราคา ณ วันนั้น EPS ไตรมาสที่ 4 ได้จากการลบ ซึ่งเป็นค่าประมาณ ข้อมูลช่วง 2010–2012 บางไตรมาสมีวันที่ยื่นคลาดเคลื่อน จึงใช้ข้อมูลตั้งแต่ ส.ค. 2013", "<b>ซัพพลาย:</b> TrendForce: <a href=\"https://iconnect007.com/article/151778/hbm-supply-constraints-persist-2027-prices-seen-rising-121-yoy/151775/aep\">HBM ASP 2027 +121%</a>, 4Q26 DRAM contract +10–15% (<a href=\"https://www.trendforce.com/presscenter/news/20260930-13258.html\">TrendForce</a>; รายงานอื่น ~+20%) · Citi 7 ส.ค.: <a href=\"https://www.tipranks.com/news/memory-prices-will-peak-next-year-warns-citi-as-it-cuts-micron-mu-price-target-by-18\">ราคาหน่วยความจำขึ้นสุดปี 2027</a>", "<b>5 พ.ย.:</b> MU −17.5%, SMH −11.2%, SPY −4.4% (yfinance) <a href=\"https://www.trefis.com/stock/mu/articles/623345/what-sent-micron-stock-lower/2026-11-06\">Trefis</a> · พันธบัตร 10 ปี 5.15% · กราฟรายวันของ TradingView ตรงกับ yfinance ใน 5 แท่งล่าสุดและค่าสูง/ต่ำของ 252 แท่ง ส่วนตัวชี้วัด LuxAlgo บนกราฟของคุณอ่านค่าไม่ได้ผ่านเครื่องมือ จึงคำนวณตัวชี้วัดมาตรฐานเองใน Python", "<b>ข้อจำกัด:</b> ตัวอย่างวัฏจักรหน่วยความจำมี 3–4 รอบ ความสัมพันธ์ราคา–EPS ประมาณจากไตรมาสที่ซ้อนทับกัน (ข้อมูลอิสระราว 8 ชุด) ไม่ได้แยกตามช่วงของวัฏจักร ไม่มีประมาณการย้อนหลังของนักวิเคราะห์ในเครื่องมือฟรี จึงทดสอบความแม่นของเป้าไม่ได้ เหตุการณ์ในอดีตของหุ้นชิปเอนไปทางผู้รอดและกระจุกบางปี", "<b>* P/B:</b> ใช้ BVPS ปลายปีหน้า ≈ $310 (ปัจจุบัน $122.35 + 90% ของ EPS FY27 ตาม consensus + ไตรมาสแรก FY28) เป็นสมมติฐาน ถ้ากำไรจริงต่ำกว่านี้ P/B สูงขึ้น"]};
+const $ = (id) => document.getElementById(id);
+const fmt = (v, d = 0) => Number(v).toLocaleString("en-US", { maximumFractionDigits: d, minimumFractionDigits: d });
+const usd = (v) => "$" + fmt(v);
+const pct = (v, d = 0) => (v * 100).toFixed(d) + "%";
+const NAMES = { base: ["Moderate", "ปานกลาง"], bear: ["Bear", "ขาลง"], bull: ["Bull", "ขาขึ้นแรง"] };
+const ORDER = D.rank;
+const LINE = { base: "", bear: "7 5", bull: "2 4" };
+const tbl = (id, head, rows, hiRow) => {
+  $(id).innerHTML = `<thead><tr>${head.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>` +
+    rows.map((r, i) => `<tr class="${hiRow === i ? "hi" : ""}">${r.map((c, j) => `<td class="${j === 0 || (typeof c === "string" && c.length > 28) ? "l" : "num"}">${c}</td>`).join("")}</tr>`).join("") + "</tbody>";
+};
+
+$("sub").textContent = D.sub;
+$("changes").innerHTML = D.changes.map((t) => `<li>${t}</li>`).join("");
+$("stats").innerHTML = D.stats.map((s) => `<div class="stat"><div class="v">${s.v}</div><div class="k">${s.k}</div></div>`).join("");
+$("why").innerHTML = D.why.map((t) => `<p>${t}</p>`).join("");
+$("chart-note").textContent = D.chart_note;
+
+const mark = (k) => k === "base" ? '<circle cx="15" cy="6" r="4.5"/>' : k === "bear" ? '<rect x="10.5" y="1.5" width="9" height="9"/>' : '<path d="M15 1 L20 11 L10 11 Z"/>';
+$("legend").innerHTML =
+  `<span><svg viewBox="0 0 30 12"><path d="M0 6H30" stroke="var(--hist)" stroke-width="2" fill="none"/></svg>ย้อนหลัง (ปิดสิ้นเดือน)</span>` +
+  ORDER.map((k, i) => `<span><svg viewBox="0 0 30 12"><path d="M0 6H30" stroke="var(--${k})" stroke-width="2" fill="none" stroke-dasharray="${LINE[k]}"/><g fill="var(--${k})" stroke="var(--surface)" stroke-width="1.5">${mark(k)}</g></svg>#${i + 1} ${NAMES[k][0]} ${pct(D.scen[k].p, 1)}</span>`).join("") +
+  `<span><svg viewBox="0 0 30 12"><rect x="0" y="1" width="30" height="10" fill="var(--base)" opacity=".2"/></svg>แถบ = ช่วง 25–75% ของกลุ่ม</span>`;
+
+function draw() {
+  const host = $("chart"); host.innerHTML = "";
+  const W = Math.max(300, host.clientWidth), narrow = W < 560, H = narrow ? 380 : 470;
+  const m = { l: narrow ? 42 : 58, r: narrow ? 66 : 132, t: 26, b: 34 };
+  const iw = W - m.l - m.r, ih = H - m.t - m.b;
+  const xs = (x) => m.l + ((x + 12) / 24) * iw;
+  const hi = Math.max(...D.hist.map((h) => h.c), ...ORDER.map((k) => Math.max(...D.scen[k].p75)));
+  const step = hi > 3000 ? 1000 : 500, ymax = Math.ceil((hi * 1.04) / step) * step;
+  const ys = (v) => m.t + ih - (v / ymax) * ih;
+  const NS = "http://www.w3.org/2000/svg", svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.setAttribute("width", W); svg.setAttribute("height", H);
+  const add = (tag, a, txt) => { const e = document.createElementNS(NS, tag); for (const k in a) e.setAttribute(k, a[k]); if (txt != null) e.textContent = txt; svg.appendChild(e); return e; };
+  for (let v = 0; v <= ymax; v += step) {
+    add("line", { x1: m.l, x2: m.l + iw, y1: ys(v), y2: ys(v), stroke: "var(--grid)", "stroke-width": 1 });
+    add("text", { x: m.l - 8, y: ys(v) + 4, "text-anchor": "end", class: "ax" }, usd(v));
+  }
+  const keep = W < 420 ? [-12, 0, 12] : W < 640 ? [-12, -6, 0, 6, 12] : null;
+  D.xticks.filter(([x]) => !keep || keep.includes(x)).forEach(([x, lab]) => {
+    add("text", { x: xs(x), y: H - 12, "text-anchor": "middle", class: "ax" }, lab);
+    add("line", { x1: xs(x), x2: xs(x), y1: m.t + ih, y2: m.t + ih + 4, stroke: "var(--ink-3)", "stroke-width": 1 });
+  });
+  add("line", { x1: xs(0), x2: xs(0), y1: m.t, y2: m.t + ih, stroke: "var(--ink-3)", "stroke-width": 1 });
+  add("text", { x: xs(0) - 6, y: m.t + 11, "text-anchor": "end", class: "ax" }, "ย้อนหลัง");
+  add("text", { x: xs(0) + 6, y: m.t + 11, class: "ax" }, "ไปข้างหน้า");
+  add("line", { x1: xs(0), x2: m.l + iw, y1: ys(D.s0), y2: ys(D.s0), stroke: "var(--ink-3)", "stroke-width": 1, "stroke-dasharray": "2 4" });
+  [[0.15, "NVDA 17 พ.ย.", "end"], [1.1, "MU งบ ธ.ค.*", "start"]].forEach(([x, lab, anchor]) => {
+    add("line", { x1: xs(x), x2: xs(x), y1: m.t + 18, y2: m.t + ih, stroke: "var(--ink-3)", "stroke-width": 1, "stroke-dasharray": "3 3", opacity: 0.7 });
+    add("text", { x: xs(x) + (anchor === "end" ? -4 : 4), y: m.t + 30, "text-anchor": anchor, class: "ax" }, lab);
+  });
+  [...ORDER].reverse().forEach((k) => {
+    const s = D.scen[k];
+    const up = s.p75.map((v, i) => `${xs(i)},${ys(v)}`), dn = s.p25.map((v, i) => `${xs(i)},${ys(v)}`).reverse();
+    add("polygon", { points: up.concat(dn).join(" "), fill: `var(--${k})`, opacity: 0.16 });
+  });
+  add("polyline", { points: D.hist.map((h) => `${xs(h.x)},${ys(h.c)}`).join(" "), fill: "none", stroke: "var(--hist)", "stroke-width": 2, "stroke-linejoin": "round" });
+  [...ORDER].reverse().forEach((k) => {
+    const s = D.scen[k];
+    add("polyline", { points: s.path.map((v, i) => `${xs(i)},${ys(v)}`).join(" "), fill: "none", stroke: `var(--${k})`, "stroke-width": 2.25, "stroke-dasharray": LINE[k], "stroke-linejoin": "round" });
+    s.path.forEach((v, i) => {
+      if (i === 0) return;
+      const cx = xs(i), cy = ys(v), a = { fill: `var(--${k})`, stroke: "var(--surface)", "stroke-width": 2 };
+      if (k === "base") add("circle", { cx, cy, r: 4.5, ...a });
+      else if (k === "bear") add("rect", { x: cx - 4.5, y: cy - 4.5, width: 9, height: 9, ...a });
+      else add("path", { d: `M${cx} ${cy - 5.5} L${cx + 5.5} ${cy + 4.5} L${cx - 5.5} ${cy + 4.5} Z`, ...a });
+    });
+  });
+  add("circle", { cx: xs(0), cy: ys(D.s0), r: 5, fill: "var(--ink)", stroke: "var(--surface)", "stroke-width": 2 });
+  const ends = ORDER.map((k, i) => ({ k, i, y: ys(D.scen[k].path[12]) })).sort((a, b) => a.y - b.y);
+  for (let j = 1; j < ends.length; j++) if (ends[j].y - ends[j - 1].y < 34) ends[j].y = ends[j - 1].y + 34;
+  ends.forEach(({ k, i, y }) => {
+    const s = D.scen[k], x = xs(12) + 12;
+    add("text", { x, y: y - 2, class: "lab", fill: `var(--${k}-ink)` }, narrow ? `${NAMES[k][0]} ${pct(s.p)}` : `#${i + 1} ${NAMES[k][0]} ${pct(s.p)}`);
+    add("text", { x, y: y + 13, class: "ax" }, usd(s.path[12]));
+  });
+  const cross = add("line", { y1: m.t, y2: m.t + ih, stroke: "var(--ink-2)", "stroke-width": 1, opacity: 0 });
+  const hit = add("rect", { x: m.l, y: m.t, width: iw, height: ih, fill: "transparent" });
+  host.appendChild(svg);
+  const tipEl = document.createElement("div"); tipEl.className = "tip"; tipEl.style.display = "none"; host.appendChild(tipEl);
+  const show = (ev) => {
+    const r = svg.getBoundingClientRect(), px = (ev.touches ? ev.touches[0].clientX : ev.clientX) - r.left;
+    const x = Math.max(-12, Math.min(12, Math.round(((px - m.l) / iw) * 24 - 12)));
+    cross.setAttribute("x1", xs(x)); cross.setAttribute("x2", xs(x)); cross.setAttribute("opacity", 0.6);
+    let html = `<b>${D.mlabel[x + 12]}</b>`;
+    if (x <= 0) { const h = D.hist.find((q) => q.x === x); if (h) html += `<div class="row"><span>ปิด${x === 0 ? " (วันนี้)" : "สิ้นเดือน"}</span><span class="num">${usd(h.c)}</span></div>`; }
+    if (x >= 0) ORDER.forEach((k) => { const s = D.scen[k]; html += `<div class="row"><span><i class="dot" style="background:var(--${k})"></i>${NAMES[k][0]}</span><span class="num">${usd(s.path[x])} <span style="color:var(--ink-3)">(${fmt(s.p25[x])}–${fmt(s.p75[x])})</span></span></div>`; });
+    tipEl.innerHTML = html; tipEl.style.display = "block";
+    const tw = tipEl.offsetWidth;
+    tipEl.style.left = (xs(x) > W * 0.62 ? Math.max(4, xs(x) - tw - 14) : Math.min(Math.max(xs(x) + 14, 4), W - tw - 4)) + "px"; tipEl.style.top = m.t + 28 + "px";
+  };
+  hit.addEventListener("mousemove", show); hit.addEventListener("touchstart", show, { passive: true }); hit.addEventListener("touchmove", show, { passive: true });
+  hit.addEventListener("mouseleave", () => { tipEl.style.display = "none"; cross.setAttribute("opacity", 0); });
+}
+
+$("cards").innerHTML = ORDER.map((k, i) => {
+  const s = D.scen[k];
+  return `<article class="card">
+    <div class="top"><div><div class="rank">อันดับ ${i + 1}</div><div class="name" style="color:var(--${k}-ink)">${NAMES[k][0]} · ${NAMES[k][1]}</div></div><div class="prob" style="color:var(--${k}-ink)">${pct(s.p, 1)}</div></div>
+    <div class="bar" aria-hidden="true"><i style="width:${s.p * 100}%;background:var(--${k})"></i></div>
+    <p class="belief">${s.story}</p>
+    <dl class="kv">
+      <dt>เงื่อนไขเดือนที่ 12</dt><dd class="num">${s.cond}</dd>
+      <dt>ราคากลาง / ช่วง 10–90%</dt><dd class="num">${usd(s.tmed)} / ${fmt(s.t10)}–${fmt(s.t90)}</dd>
+      <dt>แตะ −30% ระหว่างปี</dt><dd class="num">${pct(s.touch_dn)}</dd>
+      <dt>แตะ +50% ระหว่างปี</dt><dd class="num">${pct(s.touch_up)}</dd>
+      <dt>P/E ถ้า EPS = consensus $208</dt><dd class="num">${s.pe_at_cons.toFixed(1)} เท่า</dd>
+      <dt>EPS ที่ต้องมี ถ้า P/E = 4.3</dt><dd class="num">$${fmt(s.eps_at_pe)}</dd>
+      <dt>P/B ที่ราคากลาง*</dt><dd class="num">${s.pb.toFixed(1)} เท่า</dd>
+    </dl>
+  </article>`;
+}).join("");
+
+$("month-table").innerHTML =
+  `<thead><tr><th>เดือน</th>${ORDER.map((k) => `<th style="color:var(--${k}-ink)">${NAMES[k][0]} ${pct(D.scen[k].p, 1)}</th>`).join("")}<th>ช่วง 25–75% รวม</th></tr></thead><tbody>` +
+  D.mlabel.slice(13).map((lab, i) => `<tr${i === 11 ? ' class="hi"' : ""}><td>M${i + 1} · ${lab}</td>${ORDER.map((k) => `<td class="num">${usd(D.scen[k].path[i + 1])}</td>`).join("")}<td class="num">${fmt(D.all.p25[i + 1])}–${fmt(D.all.p75[i + 1])}</td></tr>`).join("") + "</tbody>";
+
+tbl("t-fund1", ["รายการ", "ค่า"], D.fund1);
+tbl("t-fund2", ["รายการ", "FY27 (→ ก.ย. 2027)", "FY28 (→ ก.ย. 2028)"], D.fund2);
+tbl("t-val", ["รายการ", "ค่า", "เทียบ"], D.val);
+tbl("t-cycle", ["วัฏจักร", "ราคาสูงสุด", "EPS สูงสุด (4 ไตรมาส)", "ราคา −36% จากยอด", "12 เดือนหลังจากนั้น", "ลงต่ออีกสุด"], D.cycle);
+$("cycle-note").textContent = D.cycle_note;
+tbl("t-tech", ["ตัวชี้วัด", "ค่า", "อ่านว่า"], D.tech);
+tbl("t-levels", ["ระดับ", "ราคา", "ที่มา"], D.levels);
+$("tech-note").textContent = D.tech_note;
+$("analyst-text").innerHTML = D.analyst_text.map((t) => `<p>${t}</p>`).join("");
+tbl("t-targets", ["รายการ", "ค่า"], D.targets);
+$("tgt-note").textContent = D.tgt_note;
+tbl("t-req", ["สมมติฐาน", "สิ่งที่ $1,562 ต้องการ", "เทียบ"], D.req_tbl);
+tbl("t-reqpos", ["รายการ", "ค่า"], D.req_pos);
+$("req-text").innerHTML = D.req_text.map((x) => `<p>${x}</p>`).join("");
+tbl("t-src", ["แหล่ง", "Bull", "Moderate", "Bear", "P(ขึ้น)", "ราคากลาง"], D.src, D.src_hi);
+tbl("t-sens", ["สมมติฐานที่เปลี่ยน", "Bull", "Bear", "P(ขึ้น)"], D.sens);
+$("method").innerHTML = D.method.map((t) => `<p>${t}</p>`).join("");
+$("ctx").innerHTML = D.ctx.map((t) => `<li>${t}</li>`).join("");
+
+draw();
+let rz; new ResizeObserver(() => { clearTimeout(rz); rz = setTimeout(draw, 80); }).observe($("chart"));
+</script>
