@@ -330,7 +330,9 @@ The columns that carry the most information, and why:
   - caveat: XBI's `cons_growth_wt` sits near 1.3 because pre-revenue holdings hit the
     3.0 clip (median signal not affected); one of ~47 funds ranked a day.
   So consensus next-year sales growth did not rank these funds in 2021-2026 any better
-  than trailing growth did. Say so whenever the business metric is used to order funds.
+  than trailing growth did. At t -0.3 over 21 periods the +-2 standard-error range of the
+  3-month IC is about -0.18 to +0.14, which still contains the 0.08-0.13 of the repo's
+  best price signals: "no evidence" is not "consensus does not matter". Say so whenever the business metric is used to order funds.
 - **`make rule-replay`** → `data/rule_replay.md`. The trend gate alone (close above
   SMA200, no fresh death cross), decided weekly, traded one bar later, 5 bp a switch,
   cash at 0%. On 2026-11-13, 60 funds with 5+ years:

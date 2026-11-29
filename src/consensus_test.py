@@ -18,7 +18,7 @@ Locked verdict for the primary (`verdict`): "evidence" if mean IC > 0, t >= 2 an
 half-sample ICs > 0; "no evidence" if t < 1 or the halves have opposite signs; otherwise
 "inconclusive"; fewer than two periods: "not tested".
 
-Limits the report must state: the history is short (about 4.5 years, few independent
+Limits the report must state: the history is short (about 5.5 years, few independent
 3-month periods, and overlapping windows); holdings are the top `TOP_N` names of a
 filing one to five months old; snapshots are weekly and a missing Sunday falls back at
 most `MAX_BACK_WEEKS` weeks; consensus is per company, not per share class (matched on
@@ -265,9 +265,11 @@ def _table(frame: pd.DataFrame, key: str, empty: str) -> list[str]:
     return [frame_md(frame.set_index(key), digits=3), ""]
 
 
-def _verdict_lines(res: dict) -> list[str]:
+def _verdict_lines(res: dict, info: Mapping) -> list[str]:
     row = _row(res["summary"], *PRIMARY)
     lines = ["## Verdict", "", f"**{verdict(row)}** for `{PRIMARY[0]}` at {PRIMARY[1]}."]
+    if info.get("probe_failed") or info.get("failed_symbols"):
+        lines += ["", "Partial data \u2014 re-run before quoting."]
     if row:
         nums = [
             f"{k} {row[k]:.3f}" if np.isfinite(row.get(k, np.nan)) else f"{k} n/a"
@@ -297,9 +299,9 @@ def _coverage_lines(info: Mapping) -> list[str]:
         "",
         f"- holdings with a consensus growth figure: {pct('with_figure')}",
         f"- median weight covered where a fund is scored: {pct('cov_median')}",
-        f"- share of EPS answers on the nearer year (fiscal roll): {pct('nearer_median')}",
+        f"- median, over scored fund-days, of the weight share of EPS answers that used the nearer fiscal year: {pct('nearer_median')}",
         f"- snapshots used: {info.get('snapshots_used', 0)}",
-        f"- month-ends with no snapshot (no growth signal): {dates('no_snapshot')}",
+        f"- month-ends with no snapshot of their own (may carry an older one within {STALE_DAYS} days): {dates('no_snapshot')}",
         f"- month-ends with no EPS comparison (no snapshot a quarter earlier): {dates('no_eps')}",
         f"- snapshot checks that failed after retries (counted as missing): {dates('probe_failed')}",
         f"- symbols that failed, by snapshot date (count): {failed_txt}",
@@ -310,7 +312,7 @@ def _coverage_lines(info: Mapping) -> list[str]:
 _LIMITS = [
     "## What this does not show",
     "",
-    "- The history starts 2021-05 (about 4.5 years): few independent 3-month periods, "
+    "- The history starts 2021-05 (about 5.5 years): few independent 3-month periods, "
     "overlapping windows, one universe and one regime.",
     "- 12 months cannot be tested: a 12-month forward return leaves too few independent "
     "periods, so only 1, 3 and 6 months are read.",
@@ -330,6 +332,9 @@ _LIMITS = [
     "only when enough of its weight has a figure.",
     "- The DoltHub upstream is undisclosed (CC BY-SA; source and analyst set not "
     "disclosed); quality was not audited beyond an 8-company spot check.",
+    "- Values are read from today's DoltHub master; the point-in-time claim rests on each "
+    "weekly snapshot being committed about a day after its date and not edited later "
+    "(checked for commit timing, not for later edits).",
     "- Several signals and horizons were tried: a result, not a law.",
 ]
 
@@ -352,8 +357,14 @@ def consensus_test_md(res: dict, matched_res: dict, info: Mapping) -> str:
         "`t_ic` above about 2 is unlikely to be chance; the two halves should agree",
         "",
     ]
-    lines += _verdict_lines(res)
-    lines += ["## 1. Does it rank funds?", ""]
+    lines += _verdict_lines(res, info)
+    lines += [
+        "## 1. Does it rank funds?",
+        "",
+        f"Only the primary row (`{PRIMARY[0]}`, {PRIMARY[1]}) is judged by the locked rule; "
+        "the other rows are several tests at once - exploratory.",
+        "",
+    ]
     lines += _table(res["summary"], "signal", "No day had enough funds with a figure.")
     lines += [
         "## 1b. Matched fund-days",
@@ -460,6 +471,17 @@ def _require_snapshots(plan: Mapping, prober: _Prober) -> None:
         return
     why = prober.first_error or "none of the probed Sundays holds a snapshot"
     sys.exit(f"no DoltHub snapshot could be read (first error: {why})")
+
+
+def _require_data(sales_rows: pd.DataFrame, failed: Mapping) -> None:
+    """Exit when the snapshots gave no consensus rows at all (every fetch failed)."""
+    if len(sales_rows):
+        return
+    first = f"{min(failed):%Y-%m-%d}" if failed else "none recorded"
+    sys.exit(
+        f"no consensus rows loaded: {len(failed)} snapshot date(s) had failed symbols "
+        f"(first: {first}); re-run to retry"
+    )
 
 
 def _held_spellings(
@@ -618,6 +640,7 @@ def main(argv: list[str] | None = None) -> None:
     plan = _plan_snapshots(dates, prober)
     _require_snapshots(plan, prober)
     sales, revisions, failed = _fetch_snapshots(histories, sym_of, spelling_root, plan, args.pause)
+    _require_data(sales, failed)
     panel, table = _panels(
         histories, sym_of, cik_of, trailing, sales, revisions, dates, rules.min_coverage
     )

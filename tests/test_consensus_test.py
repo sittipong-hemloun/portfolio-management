@@ -377,6 +377,26 @@ def test_no_readable_snapshot_exits_with_the_first_probe_error(monkeypatch):
     assert "CERTIFICATE_VERIFY_FAILED" in str(e.value)
 
 
+def test_empty_consensus_rows_exit_and_quote_the_failed_dates():
+    with pytest.raises(SystemExit) as e:
+        ct._require_data(pd.DataFrame(), {D("2022-01-02"): ["A"], D("2022-01-09"): ["B"]})
+    assert "2 snapshot date" in str(e.value) and "2022-01-02" in str(e.value)
+    ct._require_data(pd.DataFrame({"x": [1]}), {})
+
+
+def test_partial_data_warning_sits_under_the_verdict_and_limits_are_stated():
+    res = {"summary": _summary(), "gate": pd.DataFrame()}
+    ok = ct.consensus_test_md(res, {"summary": _summary()}, {"funds": 1})
+    assert "Partial data" not in ok
+    bad = ct.consensus_test_md(res, {"summary": _summary()}, {"probe_failed": [D("2022-01-02")]})
+    assert bad.index("Partial data") < bad.index("## 1.")
+    assert "Partial data" in ct.consensus_test_md(
+        res, {"summary": _summary()}, {"failed_symbols": {D("2022-01-02"): ["A"]}}
+    )
+    assert "exploratory" in ok and "not edited later" in ok
+    assert "5.5 years" in ok and "4.5" not in ok
+
+
 def test_cli_refuses_an_as_of_before_the_window():
     with pytest.raises(SystemExit) as e:
         ct.main(["--as-of", "2021-05-15"])
