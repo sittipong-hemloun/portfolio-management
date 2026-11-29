@@ -142,3 +142,51 @@ def test_business_test_scores_every_signal_and_threshold_at_every_horizon():
     assert gate["rule"] == "min_growth" and gate["mean_diff"] > 0 and gate["n_periods"] == 4
     md = bt.business_test_md(res, {"funds": 6, "first": "2024-01-02", "last": "2024-12-31"})
     assert "consensus" in md and "survivorship" in md.lower() and "| growth_wt |" in md
+
+
+def test_growth_on_accepts_a_symbol_key_and_a_shorter_staleness():
+    table = pd.DataFrame(
+        [
+            {"key": "NVDA", "end": D("2024-04-28"), "growth": 0.7, "available": D("2024-04-30")},
+            {"key": "MU", "end": D("2024-03-10"), "growth": 0.4, "available": D("2024-03-12")},
+        ]
+    )
+    assert bt.growth_on(table, D("2024-04-30"), stale_days=35, key="key") == {"NVDA": 0.7}
+
+
+def test_metric_panel_passes_staleness_and_key_through():
+    hist = {"F": [{"filed": "2024-01-15", "report_date": "2023-12-31", "holdings": _HELD}]}
+    table = pd.DataFrame(
+        [{"key": "A", "end": D("2024-03-03"), "growth": 0.2, "available": D("2024-03-05")}]
+    )
+    sym = {"AAA": "A", "BBB": "A"}
+    dates = pd.DatetimeIndex([D("2024-03-31"), D("2024-05-31")])
+    p = bt.metric_panel(hist, sym, table, dates, stale_days=35, key="key")
+    assert p["growth_wt"].loc[D("2024-03-31"), "F"] == pytest.approx(0.2)
+    assert np.isnan(p["growth_wt"].loc[D("2024-05-31"), "F"])  # 89 days old > 35
+
+
+def test_business_test_runs_on_named_signals_and_gate():
+    n_funds, n_days = 20, 300
+    days = pd.bdate_range("2024-01-02", periods=n_days)
+    value = {f"F{i}": i / 20 - 0.5 for i in range(n_funds)}
+    rng = np.random.default_rng(0)
+    closes = pd.DataFrame(
+        {
+            f: 100 * np.cumprod(1 + 0.002 * v + rng.normal(0, 0.0005, n_days))
+            for f, v in value.items()
+        },
+        index=days,
+    )
+    sig = pd.DataFrame({f: v for f, v in value.items()}, index=days)
+    res = bt.business_test(
+        {"cons_growth_wt": sig},
+        closes,
+        signals=("cons_growth_wt",),
+        gate_signal="cons_growth_wt",
+        thresholds={"min_growth": 0.0},
+    )
+    assert set(res["summary"]["signal"]) == {"cons_growth_wt"}
+    assert set(res["gate"]["rule"]) == {"min_growth"}
+    three = res["summary"].set_index("horizon").loc["3m"]
+    assert three["mean_ic"] > 0

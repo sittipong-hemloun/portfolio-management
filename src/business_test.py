@@ -34,6 +34,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -109,12 +110,16 @@ def fund_growth(
     return out
 
 
-def growth_on(table: pd.DataFrame, day: pd.Timestamp, stale_days: int = STALE_DAYS) -> dict:
-    """{cik: growth} as it could be known on `day`: each company's latest quarter already
-    due (`available` <= day) and not older than `stale_days`."""
+def growth_on(
+    table: pd.DataFrame, day: pd.Timestamp, stale_days: int = STALE_DAYS, key: str = "cik"
+) -> dict:
+    """{key value: growth} as it could be known on `day`: each company's latest quarter
+    already due (`available` <= day) and not older than `stale_days`. `key` names the
+    company column (`cik` for SEC data, cast to int; anything else is kept as is)."""
     ok = table[(table["available"] <= day) & (table["end"] >= day - pd.Timedelta(days=stale_days))]
-    last = ok.sort_values("end").drop_duplicates("cik", keep="last")
-    return dict(zip(last["cik"].astype(int), last["growth"].astype(float), strict=True))
+    last = ok.sort_values("end").drop_duplicates(key, keep="last")
+    keys = last[key].astype(int) if key == "cik" else last[key]
+    return dict(zip(keys, last["growth"].astype(float), strict=True))
 
 
 def holdings_on(
@@ -137,21 +142,24 @@ def growth_change(growth_wt: pd.DataFrame, months: int = CHANGE_MONTHS) -> pd.Da
 
 def metric_panel(
     histories: Mapping[str, list[dict] | None],
-    cik_of: Mapping[str, int | None],
+    cik_of: Mapping[str, Any],
     growth: pd.DataFrame,
     dates: pd.DatetimeIndex,
     top_n: int = TOP_N,
     min_cov: float = MIN_COV,
+    stale_days: int = STALE_DAYS,
+    key: str = "cik",
 ) -> dict[str, pd.DataFrame]:
     """growth_wt, growth_med, growth_chg, cov and n as frames of dates x funds, point-in-time.
 
     On each date a fund is described by its latest filing already made and each
     holding by its latest revenue already due. A fund with no usable filing is NaN.
+    `cik_of` maps a CUSIP to the company key named by `key` (a CIK, or a ticker symbol).
     """
     funds = list(histories)
     cells: dict[str, dict] = {k: {} for k in ("growth_wt", "growth_med", "cov", "n")}
     for day in dates:
-        known = growth_on(growth, day)
+        known = growth_on(growth, day, stale_days, key)
         for fund in funds:
             held = holdings_on(histories[fund], day)
             if held is None:
@@ -167,6 +175,25 @@ def metric_panel(
         panel[k] = frame
     panel["growth_chg"] = growth_change(panel["growth_wt"])
     return panel
+
+
+def trailing_inputs(
+    histories: Mapping[str, list[dict]], cusips: list[str]
+) -> tuple[dict[str, str | None], dict[str, int | None], pd.DataFrame]:
+    """(tickers, cik_of, growth): CUSIP -> ticker (OpenFIGI), CUSIP -> CIK, and the XBRL
+    year-on-year growth table. The network steps `make business-test` runs, in a function
+    so `consensus_test` can reuse them. `histories` is accepted for the caller's symmetry
+    and not read."""
+    import edgar
+    import openfigi
+    import xbrl
+
+    tickers = openfigi.lookup([("cusip", c) for c in cusips])
+    symbols = cik_by_symbol(edgar.company_tickers() or {})
+    cik_of = {c: symbols.get(root(t)) for c, t in tickers.items() if t}
+    wanted = {c for c in cik_of.values() if c is not None}
+    growth = xbrl.yoy_growth(xbrl.quarterly_revenue(xbrl.load_frames(), ciks=wanted))
+    return tickers, cik_of, growth
 
 
 def gate_split(
@@ -210,6 +237,8 @@ def business_test(
     horizons: Mapping[str, int] | None = None,
     min_funds: int = 15,
     thresholds: Mapping[str, float] | None = None,
+    signals: tuple[str, ...] = SIGNALS,
+    gate_signal: str = GATE_SIGNAL,
 ) -> dict:
     """Rank IC of each signal and the above / below split of each threshold, per horizon.
 
@@ -221,7 +250,7 @@ def business_test(
     daily = {
         k: v.sort_index().reindex(closes.index, method="ffill")
         for k, v in panel.items()
-        if k in SIGNALS
+        if k in signals
     }
     summary, periods, gate, gate_periods = [], [], [], []
     for label, bars in horizons.items():
@@ -232,9 +261,9 @@ def business_test(
             summary.append({"signal": name, "horizon": label, **st.summarise(per)})
             periods.append(per.assign(signal=name, horizon=label))
         for rule, level in (thresholds or {}).items():
-            if GATE_SIGNAL not in daily:
+            if gate_signal not in daily:
                 continue
-            per = gate_split(daily[GATE_SIGNAL], closes, bars, level)
+            per = gate_split(daily[gate_signal], closes, bars, level)
             if per.empty:
                 continue
             diff = per["diff"].astype(float)
@@ -337,10 +366,8 @@ if __name__ == "__main__":
     import analytics as ta
     import collect
     import edgar
-    import openfigi
     import review
     import runmeta
-    import xbrl
     from etf_universe import ranking_universe
 
     p = argparse.ArgumentParser(description="Point-in-time test of the business layer (SEC data).")
@@ -359,11 +386,7 @@ if __name__ == "__main__":
     cusips = sorted(
         {x["cusip"] for h in used.values() for f in h for x in f["holdings"][:TOP_N] if x["cusip"]}
     )
-    tickers = openfigi.lookup([("cusip", c) for c in cusips])
-    symbols = cik_by_symbol(edgar.company_tickers() or {})
-    cik_of = {c: symbols.get(root(t)) for c, t in tickers.items() if t}
-    wanted = {c for c in cik_of.values() if c is not None}
-    growth = xbrl.yoy_growth(xbrl.quarterly_revenue(xbrl.load_frames(), ciks=wanted))
+    _, cik_of, growth = trailing_inputs(used, cusips)
     with_history = set(growth["cik"])
 
     first = min(pd.Timestamp(h[0]["filed"]) for h in used.values())
