@@ -279,3 +279,68 @@ def test_eps_up_skips_missing_consensus_and_survives_empty_frames():
     for a, b in ((pd.DataFrame(), then), (now, pd.DataFrame()), (pd.DataFrame(), pd.DataFrame())):
         out = ct.eps_up(a, b)
         assert out.empty and list(out.columns) == ["key", "up", "nearer"]
+
+
+def test_matched_keeps_only_cells_both_signals_have():
+    a = pd.DataFrame({"F": [0.1, np.nan, 0.3], "G": [0.2, 0.1, np.nan]})
+    b = pd.DataFrame({"F": [0.0, 0.5, np.nan], "G": [np.nan, 0.4, 0.2]})
+    ma, mb = ct.matched(a, b)
+    assert ma.notna().sum().sum() == 2 and (ma.notna() == mb.notna()).all().all()
+
+
+def _synthetic(shuffle: bool, seed: int = 7):
+    rng = np.random.default_rng(seed)
+    n = 20
+    g = np.arange(n) / n - 0.25
+    days = pd.bdate_range("2021-06-30", "2026-12-31")
+    drift = 0.0004 * (1 + 4 * g)
+    closes = pd.DataFrame(
+        100 * np.exp(np.cumsum(drift + rng.normal(0, 0.01, (len(days), n)), axis=0)),
+        index=days,
+        columns=[f"F{i}" for i in range(n)],
+    )
+    if shuffle:
+        g = rng.permutation(g)
+    dates = pd.date_range("2021-06-30", "2026-06-30", freq="ME")
+    panel = pd.DataFrame(np.tile(g, (len(dates), 1)), index=dates, columns=closes.columns)
+    return panel, closes
+
+
+def test_end_to_end_growth_that_drives_returns_ranks_positive_and_noise_does_not():
+    import business_test as bt
+
+    panel, closes = _synthetic(shuffle=False)
+    res = bt.business_test(
+        {"cons_growth_wt": panel}, closes, signals=("cons_growth_wt",), gate_signal="cons_growth_wt"
+    )
+    row = res["summary"].query("signal == 'cons_growth_wt' and horizon == '3m'").iloc[0].to_dict()
+    assert row["mean_ic"] > 0.2 and ct.verdict(row) == "evidence"
+    # One permutation of 20 funds can line up with the drifts by chance (single-draw IC
+    # about +-0.17), so the noise case averages the IC over several independent shuffles.
+    ics = []
+    for seed in range(10):
+        panel, closes = _synthetic(shuffle=True, seed=seed)
+        res = bt.business_test({"cons_growth_wt": panel}, closes, signals=("cons_growth_wt",))
+        ics.append(res["summary"].query("horizon == '3m'").iloc[0]["mean_ic"])
+    assert abs(float(np.mean(ics))) < 0.15
+
+
+def _summary(**kw):
+    base = {"signal": "cons_growth_wt", "horizon": "3m", "n_periods": 10, "mean_ic": 0.05}
+    base.update(t_ic=1.4, ic_first_half=0.1, ic_second_half=0.0)
+    return pd.DataFrame([{**base, **kw}])
+
+
+def test_report_states_the_verdict_and_the_locked_rule():
+    res = {"summary": _summary(), "gate": pd.DataFrame()}
+    matched_res = {"summary": _summary()}
+    info = {"funds": 3, "first": "2021-06-30", "last": "2026-06-30"}
+    md = ct.consensus_test_md(res, matched_res, info)
+    assert "## Verdict" in md and "inconclusive" in md and "t_ic >= 2" in md
+    assert "Matched fund-days" in md and "12 months" in md and "## Coverage" in md
+
+
+def test_cli_refuses_an_as_of_before_the_window():
+    with pytest.raises(SystemExit) as e:
+        ct.main(["--as-of", "2021-05-15"])
+    assert "2021-06-30" in str(e.value)

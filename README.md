@@ -58,6 +58,8 @@ the analyst's / Claude's job, done from the tables the code produces.
 | `src/edgar.py` | SEC N-PORT (free, no key; `SEC_EDGAR_CONTACT` in the User-Agent): official fund flows and net assets → `flows.csv` in the pack, and each fund's filed holdings for the look-through when no current list exists |
 | `src/xbrl.py` | reported revenue by company and quarter from SEC XBRL frames (free, no key), with the date each figure was due: the only free history of company fundamentals |
 | `src/business_test.py` | `make business-test`: each fund's past holdings (N-PORT, from the filing date) and their reported revenue growth (from the filing deadline) against the fund's forward return → `data/business_test.md`. Trailing growth, not consensus |
+| `src/dolthub.py` | the only DoltHub client: weekly snapshots of analyst consensus (sales, EPS) for a list of tickers, chunked, retried and cached on disk in `data/.cache/dolthub/` |
+| `src/consensus_test.py` | `make consensus-test`: each fund's past holdings (N-PORT) against the consensus revenue growth and EPS revisions of those holdings from DoltHub snapshots (from 2021-05), next to trailing growth, on the same fund-days → `data/consensus_test.md`. Locked verdict rule |
 | `src/openfigi.py` | CUSIP → US ticker through OpenFIGI's free mapping API, cached; what turns a filing's holdings into symbols |
 | `src/analyst_trends.py` | change in analysts' ratings on each fund's holdings over about three months (Finnhub, free key) → `analyst_trends.csv` in the pack |
 | `src/price_check.py` | a second source for the last close (Nasdaq quote API, no key); `review` prints how many of its closes matched and warns on a mismatch |

@@ -29,14 +29,21 @@ DoltHub is partial; one universe and one regime; a test of the idea, not of the 
 
 from __future__ import annotations
 
+import json
+import sys
+import time
 from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 import business_test as bt
+from digest import frame_md
 from fund_holdings import root
 from openfigi import yf_symbol
+
+_ROOT = Path(__file__).resolve().parent.parent
 
 PIT_START = pd.Timestamp("2021-05-02")
 FIRST_DAY = pd.Timestamp("2021-06-30")
@@ -228,3 +235,401 @@ def verdict(row: Mapping | None) -> str:
     if t_ic < 1 or opposite:
         return "no evidence"
     return "inconclusive"
+
+
+def matched(a: pd.DataFrame, b: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Both frames masked to the cells where both have a figure (same index and columns)."""
+    b = b.reindex(index=a.index, columns=a.columns)
+    both = a.notna() & b.notna()
+    return a.where(both), b.where(both)
+
+
+_RULE = (
+    "Locked rule (primary: cons_growth_wt at 3m): evidence = mean_ic > 0, t_ic >= 2 and both "
+    "half-sample ICs > 0; no evidence = t_ic < 1 or the halves have opposite signs; "
+    "otherwise inconclusive; fewer than two periods = not tested."
+)
+
+
+def _row(summary: pd.DataFrame, signal: str, horizon: str) -> dict | None:
+    if summary is None or not len(summary):
+        return None
+    hit = summary[(summary["signal"] == signal) & (summary["horizon"] == horizon)]
+    return hit.iloc[0].to_dict() if len(hit) else None
+
+
+def _table(frame: pd.DataFrame, key: str, empty: str) -> list[str]:
+    if frame is None or not len(frame):
+        return [empty, ""]
+    return [frame_md(frame.set_index(key), digits=3), ""]
+
+
+def _verdict_lines(res: dict) -> list[str]:
+    row = _row(res["summary"], *PRIMARY)
+    lines = ["## Verdict", "", f"**{verdict(row)}** for `{PRIMARY[0]}` at {PRIMARY[1]}."]
+    if row:
+        nums = [
+            f"{k} {row[k]:.3f}" if np.isfinite(row.get(k, np.nan)) else f"{k} n/a"
+            for k in ("mean_ic", "t_ic", "ic_first_half", "ic_second_half")
+        ]
+        lines += ["", "Numbers used: " + ", ".join(nums) + f" ({row.get('n_periods', 0)} periods)."]
+    return lines + ["", _RULE, ""]
+
+
+def _coverage_lines(info: Mapping) -> list[str]:
+    def pct(key: str) -> str:
+        v = info.get(key)
+        return "n/a" if v is None or not np.isfinite(v) else f"{v:.0%}"
+
+    def dates(key: str) -> str:
+        v = info.get(key) or []
+        return ", ".join(f"{d:%Y-%m-%d}" for d in v) if v else "none"
+
+    failed = info.get("failed_symbols") or {}
+    failed_txt = (
+        "; ".join(f"{d:%Y-%m-%d}: {len(s)}" for d, s in sorted(failed.items()))
+        if failed
+        else "none"
+    )
+    return [
+        "## Coverage",
+        "",
+        f"- holdings with a consensus growth figure: {pct('with_figure')}",
+        f"- median weight covered where a fund is scored: {pct('cov_median')}",
+        f"- share of EPS answers on the nearer year (fiscal roll): {pct('nearer_median')}",
+        f"- snapshots used: {info.get('snapshots_used', 0)}",
+        f"- month-ends with no snapshot: {dates('no_snapshot')}",
+        f"- snapshot checks that failed after retries (counted as missing): {dates('probe_failed')}",
+        f"- symbols that failed, by snapshot date (count): {failed_txt}",
+        "",
+    ]
+
+
+_LIMITS = [
+    "## What this does not show",
+    "",
+    "- The history starts 2021-05 (about 4.5 years): few independent 3-month periods, "
+    "overlapping windows, one universe and one regime.",
+    "- 12 months cannot be tested: a 12-month forward return leaves too few independent "
+    "periods, so only 1, 3 and 6 months are read.",
+    '- "inconclusive" is not "does not work": with this few periods a real but modest '
+    "effect would often land there.",
+    "- Holdings are the top 25 names of a filing one to five months old; consensus is per "
+    "company (matched on `fund_holdings.root`), not per share class.",
+    "- A close cousin of the gate's input, not the gate: another consensus source (DoltHub), "
+    "a plain weighted mean, N-PORT top 25 instead of the pack's look-through.",
+    "- Snapshots are weekly Sundays; a missing one falls back up to "
+    f"{MAX_BACK_WEEKS} weeks; DoltHub coverage of companies is partial.",
+    "- EPS revisions across a fiscal-year roll compare the nearer year (`nearer_share`).",
+    "- Several signals and horizons were tried: a result, not a law.",
+]
+
+
+def consensus_test_md(res: dict, matched_res: dict, info: Mapping) -> str:
+    """The report. `info`: funds, first, last, with_figure, cov_median, nearer_median,
+    snapshots_used, no_snapshot, probe_failed, failed_symbols (all optional)."""
+    lines = [
+        "# Consensus test: analysts' expected growth of the holdings against the fund's next return",
+        "",
+        f"{info.get('funds')} funds, {info.get('first')} to {info.get('last')}. Each fund is "
+        "described on each day by its latest SEC N-PORT already filed, each holding by the "
+        "latest weekly consensus snapshot already published (DoltHub). Decimals: 0.12 = 12%.",
+        "",
+        "- `cons_growth_wt` / `cons_growth_med` - weighted mean / median of consensus "
+        "next-year sales over the year before, minus 1; `eps_up_share` - weight share of "
+        f"holdings whose EPS consensus rose over {REVISION_DAYS} days; `trailing_growth_wt` "
+        "- reported growth, for comparison",
+        "- `mean_ic` - average rank correlation of signal and forward return across funds; "
+        "`t_ic` above about 2 is unlikely to be chance; the two halves should agree",
+        "",
+    ]
+    lines += _verdict_lines(res)
+    lines += ["## 1. Does it rank funds?", ""]
+    lines += _table(res["summary"], "signal", "No day had enough funds with a figure.")
+    lines += [
+        "## 1b. Matched fund-days",
+        "",
+        "Only fund-days where both `cons_growth_wt` and `trailing_growth_wt` exist: the one "
+        "table that says which ranked better on the same cells.",
+        "",
+    ]
+    lines += _table(matched_res["summary"], "signal", "No matched day had enough funds.")
+    lines += [
+        "## 2. As a gate",
+        "",
+        "`mean_diff` = mean forward return of funds above the threshold minus the rest "
+        "(`cons_growth_wt`).",
+        "",
+    ]
+    lines += _table(res["gate"], "rule", "No day had enough funds on both sides of a threshold.")
+    return "\n".join(lines + _coverage_lines(info) + _LIMITS) + "\n"
+
+
+# ---- CLI steps (network) -------------------------------------------------------------
+
+
+def _load_holdings(tickers: list[str] | None) -> tuple[dict[str, list[dict]], list[str]]:
+    """(histories of funds that have one, CUSIPs of the top holdings of recent filings)."""
+    import edgar
+    from etf_universe import ranking_universe
+
+    ticks = tickers or ranking_universe()
+    histories = {t: edgar.holdings_history(t) for t in ticks}
+    used = {t: h for t, h in histories.items() if h}
+    if not used:
+        sys.exit("no filing history: set SEC_EDGAR_CONTACT in .env (see .env.example)")
+    since = PIT_START - pd.Timedelta(days=bt.HOLDINGS_STALE_DAYS)
+    cusips = sorted(
+        {
+            x["cusip"]
+            for h in used.values()
+            for f in h
+            if pd.Timestamp(f["filed"]) >= since
+            for x in f["holdings"][: bt.TOP_N]
+            if x["cusip"]
+        }
+    )
+    return used, cusips
+
+
+class _Prober:
+    """`dolthub.has_snapshot` with pacing; a probe that fails after its retries counts as
+    missing (recorded in `failed`, nothing cached, so a re-run asks again)."""
+
+    def __init__(self, pause: float) -> None:
+        self.pause = pause
+        self.failed: list[pd.Timestamp] = []
+        self.memo: dict[pd.Timestamp, bool] = {}
+
+    @staticmethod
+    def _cached(day: pd.Timestamp) -> bool:
+        import dolthub
+
+        try:
+            known = json.loads((dolthub.CACHE_DIR / "has_snapshot.json").read_text())
+        except (OSError, ValueError):
+            return False
+        return day.strftime("%Y-%m-%d") in known
+
+    def __call__(self, day: pd.Timestamp) -> bool:
+        import dolthub
+
+        if day in self.memo:
+            return self.memo[day]
+        if self.pause and not self._cached(day):
+            time.sleep(self.pause)
+        try:
+            ok = dolthub.has_snapshot(day, pause=self.pause)
+        except dolthub.DoltError:
+            self.failed.append(day)
+            ok = False
+        self.memo[day] = ok
+        return ok
+
+
+def _plan_snapshots(
+    dates: pd.DatetimeIndex, available: Callable[[pd.Timestamp], bool]
+) -> dict[pd.Timestamp, tuple[pd.Timestamp, pd.Timestamp]]:
+    """month-end -> (snapshot now, snapshot a quarter earlier); months lacking either are left out."""
+    plan = {}
+    for day in dates:
+        now = pick_snapshot(day, available)
+        then = pick_snapshot(day - pd.Timedelta(days=REVISION_DAYS), available)
+        if now is not None and then is not None:
+            plan[day] = (now, then)
+    return plan
+
+
+def _held_spellings(
+    histories: Mapping[str, list[dict]],
+    sym_of: Mapping[str, str | None],
+    spelling_root: Mapping[str, str],
+    day: pd.Timestamp,
+) -> list[str]:
+    """The query spellings of every holding (top `TOP_N`) held by any fund on `day`."""
+    roots = {
+        sym_of[x["cusip"]]
+        for h in histories.values()
+        for x in (bt.holdings_on(h, day) or [])[: bt.TOP_N]
+        if sym_of.get(x["cusip"])
+    }
+    return [sp for sp, r in spelling_root.items() if r in roots]
+
+
+def _fetch_snapshots(
+    histories: Mapping[str, list[dict]],
+    sym_of: Mapping[str, str | None],
+    spelling_root: Mapping[str, str],
+    plan: Mapping[pd.Timestamp, tuple[pd.Timestamp, pd.Timestamp]],
+    pause: float,
+) -> tuple[pd.DataFrame, dict[pd.Timestamp, pd.DataFrame], dict[pd.Timestamp, list[str]]]:
+    """(all sales rows, EPS revisions per month-end, failed symbols per snapshot date)."""
+    import dolthub
+
+    sales: list[pd.DataFrame] = []
+    revisions: dict[pd.Timestamp, pd.DataFrame] = {}
+    failed: dict[pd.Timestamp, list[str]] = {}
+    for day, (now, then) in plan.items():
+        want = _held_spellings(histories, sym_of, spelling_root, day)
+        print(f"snapshot {now:%Y-%m-%d} / {then:%Y-%m-%d} for {day:%Y-%m-%d}", file=sys.stderr)
+        kw = {"pause": pause}
+        s_rows, bad1 = dolthub.fetch_snapshot("sales_estimate", now, want, SALES_PERIODS, **kw)
+        e_now, bad2 = dolthub.fetch_snapshot("eps_estimate", now, want, EPS_PERIODS, **kw)
+        e_then, bad3 = dolthub.fetch_snapshot("eps_estimate", then, want, EPS_PERIODS, **kw)
+        sales.append(s_rows)
+        revisions[day] = eps_up(e_now, e_then)
+        for snap, bad in ((now, bad1 + bad2), (then, bad3)):
+            if bad:
+                failed.setdefault(snap, []).extend(bad)
+    frames = [f for f in sales if len(f)]
+    rows = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    return rows, revisions, {d: sorted(set(v)) for d, v in failed.items()}
+
+
+def _panels(
+    histories: Mapping[str, list[dict]],
+    sym_of: Mapping[str, str | None],
+    cik_of: Mapping[str, int | None],
+    trailing: pd.DataFrame,
+    sales_rows: pd.DataFrame,
+    revisions: Mapping[pd.Timestamp, pd.DataFrame],
+    dates: pd.DatetimeIndex,
+    min_cov: float,
+) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
+    """(signal panels plus `cov` and `nearer_share`, the consensus growth table)."""
+    empty = pd.DataFrame(columns=["act_symbol", "period", "date", "consensus", "year_ago"])
+    table = growth_table(sales_rows if len(sales_rows) else empty)
+    cons = bt.metric_panel(
+        histories, sym_of, table, dates, min_cov=min_cov, stale_days=STALE_DAYS, key="key"
+    )
+    eps = eps_panel(histories, sym_of, revisions, dates, min_cov=min_cov)
+    trail = bt.metric_panel(histories, cik_of, trailing, dates, min_cov=min_cov)
+    panel = {
+        "cons_growth_wt": cons["growth_wt"],
+        "cons_growth_med": cons["growth_med"],
+        "eps_up_share": eps["eps_up_share"],
+        "trailing_growth_wt": trail["growth_wt"],
+        "cov": cons["cov"],
+        "nearer_share": eps["nearer_share"],
+    }
+    return panel, table
+
+
+def _closes(funds: list[str], dates: pd.DatetimeIndex, as_of: str | None) -> pd.DataFrame:
+    import collect
+
+    px = collect._download(sorted(funds), "max")
+    done = collect.completed_closes(px, as_of)
+    return pd.DataFrame({t: done[t] for t in funds if t in done}).sort_index().loc[dates[0] :]
+
+
+def _median_where(frame: pd.DataFrame, scored: pd.DataFrame) -> float | None:
+    vals = frame.where(scored.notna()).stack()
+    return float(vals.median()) if len(vals) else None
+
+
+def _info(
+    histories: Mapping, closes: pd.DataFrame, dates: pd.DatetimeIndex, panel: dict, **extra
+) -> dict:
+    return {
+        "funds": len(histories),
+        "first": f"{dates[0]:%Y-%m-%d}",
+        "last": f"{closes.index[-1]:%Y-%m-%d}",
+        "cov_median": _median_where(panel["cov"], panel["cons_growth_wt"]),
+        "nearer_median": _median_where(panel["nearer_share"], panel["eps_up_share"]),
+        **extra,
+    }
+
+
+def _write(stem: Path, res: dict, matched_res: dict, panel: dict, md: str, meta: dict) -> None:
+    import runmeta
+
+    stem.parent.mkdir(parents=True, exist_ok=True)
+
+    def side(suffix: str) -> Path:
+        return stem.with_name(stem.name + suffix)
+
+    res["summary"].to_csv(stem.with_suffix(".csv"), index=False)
+    res["gate"].to_csv(side("_gate.csv"), index=False)
+    matched_res["summary"].to_csv(side("_matched.csv"), index=False)
+    res["periods"].to_csv(side("_periods.csv"), index=False)
+    panel["cons_growth_wt"].to_csv(side("_cons_growth_wt.csv"))
+    panel["cov"].to_csv(side("_cov.csv"))
+    stem.with_suffix(".md").write_text(md)
+    runmeta.write_sidecar(stem.with_suffix(".csv"), meta)
+
+
+def _parse(argv: list[str] | None):
+    import argparse
+
+    import analytics as ta
+
+    p = argparse.ArgumentParser(description="Point-in-time test of consensus growth (DoltHub).")
+    p.add_argument("--tickers", nargs="*", default=None, help="default = ranking universe")
+    p.add_argument("--min-funds", type=int, default=15, help="funds needed to score a day")
+    p.add_argument("--as-of", type=ta.iso_date, default=None, help="YYYY-MM-DD: ignore later bars")
+    p.add_argument("--stem", default=None, help="output path stem (default data/consensus_test)")
+    p.add_argument("--pause", type=float, default=1.0, help="seconds between DoltHub requests")
+    args = p.parse_args(argv)
+    if args.as_of and pd.Timestamp(args.as_of) < FIRST_DAY:
+        sys.exit(f"--as-of must be {FIRST_DAY:%Y-%m-%d} or later: no snapshot exists before that")
+    return args
+
+
+def main(argv: list[str] | None = None) -> None:
+    import openfigi
+    import review
+    import runmeta
+
+    args = _parse(argv)
+    rules = review.load_target().rules
+    histories, cusips = _load_holdings(args.tickers)
+    tickers, cik_of, trailing = bt.trailing_inputs(cusips)
+    sym_of = {c: root(openfigi.yf_symbol(t)) for c, t in tickers.items() if t}
+    spelling_root = query_symbols(t for t in tickers.values() if t)
+
+    last = pd.Timestamp(args.as_of) if args.as_of else pd.Timestamp.today().normalize()
+    dates = pd.date_range(FIRST_DAY, last, freq="ME")
+    prober = _Prober(args.pause)
+    plan = _plan_snapshots(dates, prober)
+    sales, revisions, failed = _fetch_snapshots(histories, sym_of, spelling_root, plan, args.pause)
+    panel, table = _panels(
+        histories, sym_of, cik_of, trailing, sales, revisions, dates, rules.min_coverage
+    )
+    closes = _closes(list(histories), dates, args.as_of)
+    res = bt.business_test(
+        panel,
+        closes,
+        min_funds=args.min_funds,
+        thresholds={"min_growth": rules.min_growth, "slow_growth": rules.slow_growth},
+        signals=SIGNALS,
+        gate_signal="cons_growth_wt",
+    )
+    ca, cb = matched(panel["cons_growth_wt"], panel["trailing_growth_wt"])
+    matched_res = bt.business_test(
+        {"cons_growth_wt": ca, "trailing_growth_wt": cb},
+        closes,
+        min_funds=args.min_funds,
+        signals=("cons_growth_wt", "trailing_growth_wt"),
+    )
+    keys = set(table["key"])
+    with_figure = sum(1 for c in cusips if sym_of.get(c) in keys) / len(cusips) if cusips else None
+    info = _info(
+        histories,
+        closes,
+        dates,
+        panel,
+        with_figure=with_figure,
+        snapshots_used=len({s for pair in plan.values() for s in pair}),
+        no_snapshot=[d for d in dates if d not in plan],
+        probe_failed=sorted(set(prober.failed)),
+        failed_symbols=failed,
+    )
+    md = consensus_test_md(res, matched_res, info)
+    meta = runmeta.run_meta(as_of=args.as_of, n_funds=len(histories))
+    _write(Path(args.stem or _ROOT / "data" / "consensus_test"), res, matched_res, panel, md, meta)
+    print(md)
+
+
+if __name__ == "__main__":
+    main()

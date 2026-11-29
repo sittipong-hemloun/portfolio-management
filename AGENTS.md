@@ -158,6 +158,12 @@ parts that are not obvious from the code:
   It is TRAILING growth, not the consensus the gate reads: quote it as evidence about
   the idea, never as a replay of the gate. First run (2026-11-14): no ranking power
   (rank IC about zero at 1, 3 and 6 months); numbers in `docs/AI_PLAYBOOK.md` §1.
+- `src/consensus_test.py` is `business_test`'s sibling: the same point-in-time frame, but
+  the signal is analyst consensus (next-year sales growth, EPS revisions) from DoltHub's
+  weekly snapshots, from 2021-05. A close cousin of the gate's input, not the gate: other
+  source, plain weighted mean, N-PORT top 25. Its verdict rule is locked in
+  `docs/superpowers/specs/2026-11-29-consensus-test-design.md`: do not tune to it.
+  `src/dolthub.py` is the only DoltHub client. Run it with `make consensus-test`.
 - `review` checks every close it uses against Nasdaq (`src/price_check.py`) and prints
   an evidence block from the pack (flows, analyst-rating change, earnings weight).
   Both are facts beside the decision sheet: no rule reads them, and a price mismatch

@@ -41,6 +41,7 @@ Then fill the gaps in §4 from the web and MCP tools, and only then form a view.
 | Which pack facts ranked forward returns here | `make signal-test` → `data/signal_test.md` (`ARGS="--as-of 2026-06-30"`) |
 | What the owner's sell-on-trend rule did historically | `make rule-replay` → `data/rule_replay.md` (`ARGS="--schedule daily --cost-bps 10"`) |
 | Whether the business layer ranked fund returns (trailing growth, SEC data) | `make business-test` → `data/business_test.md` |
+| Whether consensus growth / EPS revisions ranked fund returns (DoltHub history) | `make consensus-test` → `data/consensus_test.md` |
 | Risk of the owner's current mix | `make holdings` (prints; network) |
 | The owner's rules applied to holdings | `make review` → `data/review.md` (`MIX="IBB=50,CASH=50" ARGS="--top 15"`) |
 | Base rate for a situation | `make base-rates WHEN="close_vs_sma200<0,sma50_above_sma200==1"` (`ARGS="--tickers SMH SOXX --period max"`) |
@@ -307,6 +308,13 @@ The columns that carry the most information, and why:
   year has no free history), and its figure agrees with the pack's (`rev_growth_wt`,
   rank correlation 0.65 with `rev_growth_lookthru` on the same day). Say both things
   when the business metric is used to order funds, as the fresh selection does.
+- **`make consensus-test`** → `data/consensus_test.md`. The same point-in-time frame as
+  `make business-test`, but the signal is what analysts expected: consensus next-year
+  sales growth of the holdings (primary: `cons_growth_wt` at 3 months), the share of
+  holdings with rising EPS consensus, and trailing growth on the same fund-days. Weekly
+  DoltHub snapshots from 2021-05. The verdict (evidence / no evidence / inconclusive) is
+  a locked rule printed at the top; "inconclusive" is not "does not work". First run
+  pending: no numbers here yet. It is a close cousin of the gate's input, not the gate.
 - **`make rule-replay`** → `data/rule_replay.md`. The trend gate alone (close above
   SMA200, no fresh death cross), decided weekly, traded one bar later, 5 bp a switch,
   cash at 0%. On 2026-11-13, 60 funds with 5+ years:
