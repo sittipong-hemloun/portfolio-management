@@ -104,46 +104,55 @@ def growth_table(rows: pd.DataFrame, lag_days: int = LAG_DAYS) -> pd.DataFrame:
     return out[cols].reset_index(drop=True)
 
 
-def _by_period_end(frame: pd.DataFrame) -> dict[tuple[str, pd.Timestamp], float]:
-    """{(root, period_end_date): consensus}, first act_symbol (sorted) winning."""
-    out: dict[tuple[str, pd.Timestamp], float] = {}
-    for sym, end, cons in zip(
-        frame["act_symbol"], frame["period_end_date"], frame["consensus"], strict=True
-    ):
-        out.setdefault((root(sym), pd.Timestamp(end)), float(cons))
-    return out
+_EPS_COLS = ["act_symbol", "period", "period_end_date", "consensus"]
 
 
-def _period_row(frame: pd.DataFrame, period: str) -> dict[str, tuple[pd.Timestamp, float]]:
-    sel = frame[frame["period"] == period].sort_values("act_symbol")
-    out: dict[str, tuple[pd.Timestamp, float]] = {}
-    for sym, end, cons in zip(
-        sel["act_symbol"], sel["period_end_date"], sel["consensus"], strict=True
-    ):
-        out.setdefault(root(sym), (pd.Timestamp(end), float(cons)))
-    return out
+def _clean(frame: pd.DataFrame) -> pd.DataFrame:
+    """Rows with a usable consensus, sorted by symbol; empty (with columns) when none."""
+    if frame is None or not set(_EPS_COLS) <= set(frame.columns):
+        return pd.DataFrame(columns=_EPS_COLS)
+    out = frame[_EPS_COLS].copy()
+    out["consensus"] = pd.to_numeric(out["consensus"], errors="coerce")
+    out = out[np.isfinite(out["consensus"])]
+    return out.sort_values("act_symbol", kind="stable")
 
 
 def eps_up(now: pd.DataFrame, then: pd.DataFrame) -> pd.DataFrame:
     """Did each company's EPS consensus rise between two snapshots? `key, up, nearer`.
 
-    Compares the same fiscal year (same `period_end_date`). If "Next Year" of `now` is
-    not in `then` (a fiscal roll), "Current Year" of `now` is compared instead and
-    `nearer` is True. No common fiscal year: no row. Equal is not up.
+    Compares like with like: the same share class (`act_symbol`) and the same fiscal
+    year (`period_end_date`). If "Next Year" of `now` is not in `then` (a fiscal roll),
+    "Current Year" of `now` is compared instead and `nearer` is True. When several
+    classes of one root qualify, the first by symbol wins. Nothing comparable: no row.
+    Rows without a consensus are skipped. Equal is not up.
     """
-    before = _by_period_end(then.sort_values("act_symbol"))
-    nxt = _period_row(now, "Next Year")
-    cur = _period_row(now, "Current Year")
-    rows = []
-    for key in sorted(set(nxt) | set(cur)):
-        for src, nearer in ((nxt, False), (cur, True)):
-            if key in src:
-                end, value = src[key]
-                prior = before.get((key, end))
-                if prior is not None and np.isfinite(prior) and np.isfinite(value):
-                    rows.append({"key": key, "up": bool(value > prior), "nearer": nearer})
+    now, then = _clean(now), _clean(then)
+    before = {
+        (s, pd.Timestamp(e)): float(c)
+        for s, e, c in zip(
+            then["act_symbol"], then["period_end_date"], then["consensus"], strict=True
+        )
+    }
+    by_sym: dict[str, dict[str, tuple[pd.Timestamp, float]]] = {}
+    for s, p, e, c in zip(
+        now["act_symbol"], now["period"], now["period_end_date"], now["consensus"], strict=True
+    ):
+        by_sym.setdefault(s, {}).setdefault(p, (pd.Timestamp(e), float(c)))
+    done: dict[str, dict] = {}
+    for sym, periods in by_sym.items():
+        key = root(sym)
+        if key in done:
+            continue
+        for period, nearer in (("Next Year", False), ("Current Year", True)):
+            if period in periods:
+                end, value = periods[period]
+                prior = before.get((sym, end))
+                if prior is not None:
+                    done[key] = {"key": key, "up": bool(value > prior), "nearer": nearer}
                     break
-    return pd.DataFrame(rows, columns=["key", "up", "nearer"])
+    return pd.DataFrame(
+        sorted(done.values(), key=lambda r: r["key"]), columns=["key", "up", "nearer"]
+    )
 
 
 def share_up(

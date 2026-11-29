@@ -62,6 +62,7 @@ def test_a_missing_sunday_falls_back_up_to_three_weeks_then_gives_none():
     have = {D("2023-05-14")}
     assert ct.pick_snapshot(D("2023-06-06"), have.__contains__) == D("2023-05-14")
     assert ct.pick_snapshot(D("2023-06-06"), set().__contains__) is None
+    assert ct.pick_snapshot(D("2023-06-06"), {D("2023-05-07")}.__contains__) is None
 
 
 def test_fiscal_roll_does_not_create_a_false_up_and_uses_the_nearer_year():
@@ -179,16 +180,16 @@ def test_eps_panel_is_nan_for_a_month_without_revisions_and_counts_nearer_weight
     rev = {
         d1: pd.DataFrame(
             [
-                {"key": "AAA", "up": True, "nearer": True},
-                {"key": "BBB", "up": False, "nearer": False},
+                {"key": "AAA", "up": True, "nearer": False},
+                {"key": "BBB", "up": False, "nearer": True},
             ]
         )
     }
     out = ct.eps_panel(hist, sym, rev, pd.DatetimeIndex([d1, d2]))
     assert out["eps_up_share"].loc[d1, "F1"] == pytest.approx(0.6)
     assert out["eps_up_share"].loc[d1, "F2"] == pytest.approx(1.0)
-    assert out["nearer_share"].loc[d1, "F1"] == pytest.approx(0.6)
-    assert out["nearer_share"].loc[d1, "F2"] == pytest.approx(1.0)
+    assert out["nearer_share"].loc[d1, "F1"] == pytest.approx(0.4)
+    assert out["nearer_share"].loc[d1, "F2"] == pytest.approx(0.0)
     assert out["eps_cov"].loc[d1, "F1"] == pytest.approx(1.0)
     for k in out:
         assert out[k].loc[d2].isna().all()
@@ -243,3 +244,38 @@ def test_eps_panel_is_nan_for_a_month_without_revisions_and_counts_nearer_weight
 )
 def test_verdict_follows_the_locked_rule(row, want):
     assert ct.verdict(row) == want
+
+
+def _eps(rows):
+    return pd.DataFrame(
+        [
+            {"act_symbol": s, "period": p, "period_end_date": D(e), "consensus": c}
+            for s, p, e, c in rows
+        ]
+    )
+
+
+def test_eps_up_never_compares_different_share_classes():
+    now = _eps([("BRK.B", "Next Year", "2026-12-31", 10.0)])
+    then = _eps([("BRK.A", "Next Year", "2026-12-31", 15000.0)])
+    assert ct.eps_up(now, then).empty
+
+
+def test_eps_up_uses_the_class_present_on_both_sides():
+    now = _eps(
+        [("BRK.A", "Next Year", "2026-12-31", 14000.0), ("BRK.B", "Next Year", "2026-12-31", 11.0)]
+    )
+    then = _eps([("BRK.B", "Next Year", "2026-12-31", 10.0)])
+    out = ct.eps_up(now, then)
+    assert out.to_dict("records") == [{"key": "BRK", "up": True, "nearer": False}]
+
+
+def test_eps_up_skips_missing_consensus_and_survives_empty_frames():
+    now = _eps([("AAA", "Next Year", "2026-12-31", None), ("BBB", "Next Year", "2026-12-31", 2.0)])
+    then = _eps(
+        [("AAA", "Next Year", "2026-12-31", 1.0), ("BBB", "Next Year", "2026-12-31", float("nan"))]
+    )
+    assert ct.eps_up(now, then).empty
+    for a, b in ((pd.DataFrame(), then), (now, pd.DataFrame()), (pd.DataFrame(), pd.DataFrame())):
+        out = ct.eps_up(a, b)
+        assert out.empty and list(out.columns) == ["key", "up", "nearer"]
