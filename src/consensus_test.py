@@ -408,6 +408,7 @@ class _Prober:
     def __init__(self, pause: float) -> None:
         self.pause = pause
         self.failed: list[pd.Timestamp] = []
+        self.first_error: str | None = None
         self.memo: dict[pd.Timestamp, bool] = {}
 
     @staticmethod
@@ -429,8 +430,9 @@ class _Prober:
             time.sleep(self.pause)
         try:
             ok = dolthub.has_snapshot(day, pause=self.pause)
-        except dolthub.DoltError:
+        except dolthub.DoltError as exc:
             self.failed.append(day)
+            self.first_error = self.first_error or str(exc)
             ok = False
         self.memo[day] = ok
         return ok
@@ -450,6 +452,14 @@ def _plan_snapshots(
             continue
         plan[day] = (now, pick_snapshot(day - pd.Timedelta(days=REVISION_DAYS), available))
     return plan
+
+
+def _require_snapshots(plan: Mapping, prober: _Prober) -> None:
+    """Exit when no snapshot could be used, quoting the first probe error."""
+    if plan:
+        return
+    why = prober.first_error or "none of the probed Sundays holds a snapshot"
+    sys.exit(f"no DoltHub snapshot could be read (first error: {why})")
 
 
 def _held_spellings(
@@ -606,6 +616,7 @@ def main(argv: list[str] | None = None) -> None:
     dates = pd.date_range(FIRST_DAY, last, freq="ME")
     prober = _Prober(args.pause)
     plan = _plan_snapshots(dates, prober)
+    _require_snapshots(plan, prober)
     sales, revisions, failed = _fetch_snapshots(histories, sym_of, spelling_root, plan, args.pause)
     panel, table = _panels(
         histories, sym_of, cik_of, trailing, sales, revisions, dates, rules.min_coverage
@@ -634,7 +645,7 @@ def main(argv: list[str] | None = None) -> None:
         dates,
         panel,
         with_figure=with_figure,
-        snapshots_used=len({s for pair in plan.values() for s in pair}),
+        snapshots_used=len({s for pair in plan.values() for s in pair if s is not None}),
         no_snapshot=[d for d in dates if d not in plan],
         no_eps=[d for d, (_, then) in plan.items() if then is None],
         probe_failed=sorted(set(prober.failed)),

@@ -362,6 +362,21 @@ def test_a_month_without_a_quarter_earlier_snapshot_keeps_its_growth_snapshot():
     assert plan == {}
 
 
+def test_no_readable_snapshot_exits_with_the_first_probe_error(monkeypatch):
+    import dolthub
+
+    def boom(day, **kw):
+        raise dolthub.DoltError("SSL: CERTIFICATE_VERIFY_FAILED")
+
+    monkeypatch.setattr(dolthub, "has_snapshot", boom)
+    prober = ct._Prober(0)
+    plan = ct._plan_snapshots(pd.DatetimeIndex(["2022-06-30"]), prober)
+    assert plan == {} and prober.failed
+    with pytest.raises(SystemExit) as e:
+        ct._require_snapshots(plan, prober)
+    assert "CERTIFICATE_VERIFY_FAILED" in str(e.value)
+
+
 def test_cli_refuses_an_as_of_before_the_window():
     with pytest.raises(SystemExit) as e:
         ct.main(["--as-of", "2021-05-15"])

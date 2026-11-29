@@ -15,7 +15,7 @@ Limits to quote with any number taken from here:
 Answers are kept under `data/.cache/dolthub/`: per `(table, day)` a rows file and a
 file naming the symbols (and periods) asked successfully, so a rerun asks only what
 is missing and a failed chunk is asked again. Network goes through the injectable
-`fetch`; the default reads the API with the standard library.
+`fetch`; the default reads the API with curl_cffi.
 """
 
 from __future__ import annotations
@@ -23,8 +23,6 @@ from __future__ import annotations
 import json
 import re
 import time
-import urllib.parse
-import urllib.request
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
@@ -56,10 +54,12 @@ class DoltError(RuntimeError):
 
 def _fetch_api(sql: str) -> dict:
     """One query against the hosted API. Network."""
-    url = f"{API_URL}?{urllib.parse.urlencode({'q': sql})}"
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:  # noqa: S310 - fixed https URL
-        return json.loads(resp.read().decode("utf-8"))
+    from curl_cffi import requests as http
+
+    resp = http.get(API_URL, params={"q": sql}, headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT)
+    if resp.status_code != 200:
+        raise ConnectionError(f"DoltHub answered {resp.status_code}")
+    return resp.json()
 
 
 def _check(doc: dict) -> None:
