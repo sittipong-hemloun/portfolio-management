@@ -178,12 +178,11 @@ def metric_panel(
 
 
 def trailing_inputs(
-    histories: Mapping[str, list[dict]], cusips: list[str]
+    cusips: list[str],
 ) -> tuple[dict[str, str | None], dict[str, int | None], pd.DataFrame]:
     """(tickers, cik_of, growth): CUSIP -> ticker (OpenFIGI), CUSIP -> CIK, and the XBRL
     year-on-year growth table. The network steps `make business-test` runs, in a function
-    so `consensus_test` can reuse them. `histories` is accepted for the caller's symmetry
-    and not read."""
+    so `consensus_test` can reuse them."""
     import edgar
     import openfigi
     import xbrl
@@ -386,7 +385,7 @@ if __name__ == "__main__":
     cusips = sorted(
         {x["cusip"] for h in used.values() for f in h for x in f["holdings"][:TOP_N] if x["cusip"]}
     )
-    _, cik_of, growth = trailing_inputs(used, cusips)
+    _, cik_of, growth = trailing_inputs(cusips)
     with_history = set(growth["cik"])
 
     first = min(pd.Timestamp(h[0]["filed"]) for h in used.values())
