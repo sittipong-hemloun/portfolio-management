@@ -385,7 +385,7 @@ The columns that carry the most information, and why:
 - **`make signal-test`** → `data/signal_test.md`. On days one horizon apart since
   2006, the ranking universe (watchlist minus leveraged rows and the `hedge` group)
   is ranked on each price fact as it stood that day, and that rank is compared with
-  the rank of the next 1m / 3m / 6m return. Read `mean_ic`, `t_ic`, `n_periods` and
+  the rank of the next 1m / 3m / 6m / 12m return. Read `mean_ic`, `t_ic`, `n_periods` and
   BOTH `ic_*_half` columns. On 2026-11-12:
   - trend / momentum facts ranked forward returns: `dist_from_252d_high`,
     `ret_12_1_over_vol`, `close_over_sma200` — IC +0.06 to +0.14, t 2.0 to 3.9,
@@ -393,7 +393,11 @@ The columns that carry the most information, and why:
   - `ann_vol_1y` ranked them the WRONG way (IC -0.05 to -0.12, t about -2.5): the
     most volatile funds returned less, not more;
   - RRG coordinates carried nothing at 1 month.
-  Re-run before quoting. Survivorship-biased (today's funds), about 45 rows tested
+  - 12m added 2026-11-29 (owner asked about one-year holds): `prior` IC +0.19,
+    t 3.2, positive in 15 of 19 years, both halves positive but fading (+0.26 then
+    +0.13); top third minus bottom third +7.4 points a year, t only 1.8. Only 19
+    non-overlapping years: one bad year moves it a lot.
+  Re-run before quoting. Survivorship-biased (today's funds), about 60 rows tested
   at once, and an IC near 0.1 tilts the odds across many picks — it calls no winner.
   Fundamentals and volume facts are NOT tested (no history).
 - **`prior.md` / `prior.csv`** in each full pack: each fund's percentile on

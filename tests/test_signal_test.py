@@ -158,3 +158,8 @@ def test_report_states_the_sample_and_the_caveats():
     md = st.signal_test_md(res, period="max")
     assert "survivorship" in md.lower() and "n_periods" in md
     assert "ret_12_1_over_vol" in md and "not tested" in md.lower()
+
+
+def test_default_horizons_include_one_year_hold():
+    # The owner asks about one-year holds: the default run must score 12m too.
+    assert st.DEFAULT_HORIZONS["12m"] == 252

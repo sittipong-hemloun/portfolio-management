@@ -62,7 +62,7 @@ NOT_TESTED = (
     "volume facts (obv_trend_*, cmf*, dollar volume)",
     "macro betas, RRG quadrant names, moving-average cross age",
 )
-DEFAULT_HORIZONS: dict[str, int] = {"1m": 21, "3m": 63, "6m": 126}
+DEFAULT_HORIZONS: dict[str, int] = {"1m": 21, "3m": 63, "6m": 126, "12m": 252}
 PERIOD_COLS = ["date", "ic", "spread", "n_funds"]
 Composite = Callable[[Mapping[str, pd.DataFrame]], pd.DataFrame]
 
