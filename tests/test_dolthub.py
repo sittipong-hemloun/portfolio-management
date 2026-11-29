@@ -176,3 +176,65 @@ def test_has_snapshot_caches_true_and_old_false_but_not_recent_false(tmp_path):
     assert len(calls) == n  # both answers came from disk
     dh.has_snapshot(recent, fetch=fetch, cache_dir=tmp_path, today=today)
     assert len(calls) == n + 1  # a recent False is asked again
+
+
+def test_has_snapshot_retries_with_pause_then_succeeds(tmp_path):
+    n = {"k": 0}
+    naps: list[float] = []
+
+    def fetch(sql):
+        n["k"] += 1
+        if n["k"] <= 2:
+            raise urllib.error.URLError("boom")
+        return _doc([ROW])
+
+    ok = dh.has_snapshot(
+        DAY,
+        fetch=fetch,
+        cache_dir=tmp_path,
+        today=pd.Timestamp("2026-11-29"),
+        pause=0.5,
+        sleep=naps.append,
+    )
+    assert ok is True and n["k"] == 3 and len(naps) == 2
+
+
+def test_has_snapshot_raises_after_max_retries_and_caches_nothing(tmp_path):
+    n = {"k": 0}
+
+    def fetch(sql):
+        n["k"] += 1
+        raise urllib.error.URLError("boom")
+
+    with pytest.raises(dh.DoltError):
+        dh.has_snapshot(
+            DAY,
+            fetch=fetch,
+            cache_dir=tmp_path,
+            today=pd.Timestamp("2026-11-29"),
+            pause=0,
+            sleep=lambda s: None,
+        )
+    assert n["k"] == dh.MAX_RETRIES and not list(tmp_path.glob("*"))
+
+
+def test_symbol_na_survives_the_cache(tmp_path):
+    rows, _ = _snap(_row_fetch([]), tmp_path, ["NA", "NULL"])
+    assert sorted(rows["act_symbol"]) == ["NA", "NULL"]
+    log2: list[str] = []
+    rows, failed = _snap(_row_fetch(log2), tmp_path, ["NA", "NULL"])
+    assert log2 == [] and failed == [] and sorted(rows["act_symbol"]) == ["NA", "NULL"]
+
+
+def test_error_status_chunk_is_retried_then_failed_and_not_asked(tmp_path):
+    log: list[str] = []
+
+    def fetch(sql):
+        log.append(sql)
+        return {"query_execution_status": "Error", "rows": []}
+
+    rows, failed = _snap(fetch, tmp_path, ["A"])
+    assert failed == ["A"] and len(log) == dh.MAX_RETRIES and rows.empty
+    log2: list[str] = []
+    _snap(_row_fetch(log2), tmp_path, ["A"])
+    assert len(log2) == 1

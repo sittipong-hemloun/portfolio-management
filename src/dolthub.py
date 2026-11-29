@@ -155,8 +155,13 @@ def _write_json(path: Path, doc: dict) -> None:
 
 
 def _read_rows(path: Path) -> pd.DataFrame:
+    """Cached rows; strings stay strings ("NA" is a ticker), blanks become NaN in numbers."""
     try:
-        df = pd.read_csv(path, parse_dates=["date", "period_end_date"])
+        df = pd.read_csv(path, dtype=str, keep_default_na=False)
+        for col in ("date", "period_end_date"):
+            df[col] = pd.to_datetime(df[col].replace("", None), errors="coerce")
+        for col in ("consensus", "year_ago"):
+            df[col] = pd.to_numeric(df[col].replace("", None), errors="coerce").astype(float)
         return df[COLS]
     except (OSError, ValueError, KeyError, pd.errors.EmptyDataError):
         return pd.DataFrame(columns=COLS)
@@ -183,7 +188,8 @@ def fetch_snapshot(
 
     Symbols already asked (for these periods) come from disk; the rest are asked in
     chunks. A failed chunk is reported and not marked asked, so the next call asks it
-    again. A symbol with no row on that day is simply absent from the rows. Symbols
+    again. A symbol with no row on that day is simply absent from the rows, and that
+    "no rows" is cached for good: for a recent day check `has_snapshot` first. Symbols
     that are not plain tickers are dropped before any SQL and are not reported.
     """
     if table not in TABLES:
@@ -221,6 +227,21 @@ def fetch_snapshot(
     return out.reset_index(drop=True), failed
 
 
+def _probe(sql: str, fetch: Fetch, pause: float, sleep: Callable[[float], None]) -> bool:
+    """Whether the probe query returns a row, with the retry behaviour of `_ask`."""
+    last: Exception | None = None
+    for attempt in range(MAX_RETRIES):
+        if pause and attempt:
+            sleep(pause)
+        try:
+            doc = fetch(sql)
+            _check(doc)
+            return bool(doc.get("rows"))
+        except Exception as exc:
+            last = exc
+    raise DoltError(f"gave up after {MAX_RETRIES} tries: {last}")
+
+
 def has_snapshot(
     day: pd.Timestamp,
     *,
@@ -228,12 +249,14 @@ def has_snapshot(
     fetch: Fetch | None = None,
     cache_dir: Path | str | None = None,
     today: pd.Timestamp | None = None,
+    pause: float = DEFAULT_PAUSE,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> bool:
     """Whether the database holds a snapshot for `day`, judged by one probe symbol.
 
     A True is kept for good; a False only when `day` is more than `FALSE_KEEP_DAYS`
-    before `today` (a recent Sunday may not be committed yet). A request that fails
-    raises: nothing is cached for it.
+    before `today` (a recent Sunday may not be committed yet). The request is tried up
+    to `MAX_RETRIES` times; if all fail a `DoltError` is raised and nothing is cached.
     """
     fetch = fetch or _fetch_api
     day = pd.Timestamp(day)
@@ -247,9 +270,7 @@ def has_snapshot(
         f"SELECT date, act_symbol FROM sales_estimate WHERE date = '{day_s}' "
         f"AND act_symbol IN ({_quote(_clean_symbols([probe]))}) LIMIT 1"
     )
-    doc = fetch(sql)
-    _check(doc)
-    found = bool(doc.get("rows"))
+    found = _probe(sql, fetch, pause, sleep)
     if found or (today - day).days > FALSE_KEEP_DAYS:
         known[day_s] = found
         _write_json(path, known)
