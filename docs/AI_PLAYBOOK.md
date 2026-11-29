@@ -313,8 +313,24 @@ The columns that carry the most information, and why:
   sales growth of the holdings (primary: `cons_growth_wt` at 3 months), the share of
   holdings with rising EPS consensus, and trailing growth on the same fund-days. Weekly
   DoltHub snapshots from 2021-05. The verdict (evidence / no evidence / inconclusive) is
-  a locked rule printed at the top; "inconclusive" is not "does not work". First run
-  pending: no numbers here yet. It is a close cousin of the gate's input, not the gate.
+  a locked rule printed at the top; "inconclusive" is not "does not work". It is a close
+  cousin of the gate's input, not the gate. First run (2026-11-29, 64 funds, month-ends
+  2021-06 to 2026-10, 74 snapshots, none failed; 58% of holdings had a consensus figure,
+  median weight covered 81%):
+  - verdict **no evidence**: `cons_growth_wt` at 3 months had rank IC -0.02 (t -0.3,
+    21 periods), halves -0.19 and +0.13. 1 and 6 months were no better (t -0.3, -0.3);
+    the weighted median was slightly negative throughout;
+  - on the same fund-days, trailing growth was no worse (3 months: IC +0.03 vs +0.00;
+    6 months +0.07 vs +0.01, every t below 1.2);
+  - as a gate: above `slow_growth` (7%) vs the rest, +0.3 points a quarter (t 0.2);
+    `min_growth` (0) left too few funds below it to read;
+  - `eps_up_share` (EPS revision breadth) was the only positive signal: IC +0.07 at
+    3 months (t 1.7, 15 of 20 periods positive), +0.10 at 6 months (t 1.4). Exploratory:
+    it was one of several signals tried and does not clear t 2;
+  - caveat: XBI's `cons_growth_wt` sits near 1.3 because pre-revenue holdings hit the
+    3.0 clip (median signal not affected); one of ~47 funds ranked a day.
+  So consensus next-year sales growth did not rank these funds in 2021-2026 any better
+  than trailing growth did. Say so whenever the business metric is used to order funds.
 - **`make rule-replay`** → `data/rule_replay.md`. The trend gate alone (close above
   SMA200, no fresh death cross), decided weekly, traded one bar later, 5 bp a switch,
   cash at 0%. On 2026-11-13, 60 funds with 5+ years:
