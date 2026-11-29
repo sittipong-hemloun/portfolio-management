@@ -338,6 +338,28 @@ def test_report_states_the_verdict_and_the_locked_rule():
     md = ct.consensus_test_md(res, matched_res, info)
     assert "## Verdict" in md and "inconclusive" in md and "t_ic >= 2" in md
     assert "Matched fund-days" in md and "12 months" in md and "## Coverage" in md
+    for phrase in ("Survivorship", "Symbol renames", "non-US-ticker", "CC BY-SA"):
+        assert phrase in md
+
+
+def test_report_survives_an_empty_matched_comparison_and_files_are_written(tmp_path):
+    res = {"summary": _summary(), "gate": pd.DataFrame(), "periods": pd.DataFrame()}
+    empty = {"summary": pd.DataFrame(), "gate": pd.DataFrame()}
+    md = ct.consensus_test_md(res, empty, {"funds": 1})
+    assert "No fund-day had both signals." in md
+    panel = {"cons_growth_wt": pd.DataFrame(), "cov": pd.DataFrame()}
+    ct._write(tmp_path / "ct", res, empty, panel, md, {"a": 1})
+    assert (tmp_path / "ct_matched.csv").exists() and (tmp_path / "ct.md").exists()
+
+
+def test_a_month_without_a_quarter_earlier_snapshot_keeps_its_growth_snapshot():
+    dates = pd.DatetimeIndex(["2021-06-30", "2021-12-31"])
+    plan = ct._plan_snapshots(dates, lambda s: s >= D("2021-05-02"))
+    assert plan[D("2021-06-30")][0] == D("2021-06-27")
+    assert plan[D("2021-06-30")][1] is None
+    assert plan[D("2021-12-31")][1] is not None
+    plan = ct._plan_snapshots(dates, lambda s: False)
+    assert plan == {}
 
 
 def test_cli_refuses_an_as_of_before_the_window():

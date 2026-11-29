@@ -29,6 +29,7 @@ DoltHub is partial; one universe and one regime; a test of the idea, not of the 
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 import time
@@ -298,7 +299,8 @@ def _coverage_lines(info: Mapping) -> list[str]:
         f"- median weight covered where a fund is scored: {pct('cov_median')}",
         f"- share of EPS answers on the nearer year (fiscal roll): {pct('nearer_median')}",
         f"- snapshots used: {info.get('snapshots_used', 0)}",
-        f"- month-ends with no snapshot: {dates('no_snapshot')}",
+        f"- month-ends with no snapshot (no growth signal): {dates('no_snapshot')}",
+        f"- month-ends with no EPS comparison (no snapshot a quarter earlier): {dates('no_eps')}",
         f"- snapshot checks that failed after retries (counted as missing): {dates('probe_failed')}",
         f"- symbols that failed, by snapshot date (count): {failed_txt}",
         "",
@@ -321,6 +323,13 @@ _LIMITS = [
     "- Snapshots are weekly Sundays; a missing one falls back up to "
     f"{MAX_BACK_WEEKS} weeks; DoltHub coverage of companies is partial.",
     "- EPS revisions across a fiscal-year roll compare the nearer year (`nearer_share`).",
+    "- Survivorship: the funds are today's universe; funds closed or merged are absent.",
+    "- Symbol renames: DoltHub keys a company by the symbol of the time, OpenFIGI gives "
+    "today's, so a renamed company loses its earlier history.",
+    "- Foreign or non-US-ticker holdings drop out of the look-through; a fund is scored "
+    "only when enough of its weight has a figure.",
+    "- The DoltHub upstream is undisclosed (CC BY-SA; source and analyst set not "
+    "disclosed); quality was not audited beyond an 8-company spot check.",
     "- Several signals and horizons were tried: a result, not a law.",
 ]
 
@@ -353,7 +362,7 @@ def consensus_test_md(res: dict, matched_res: dict, info: Mapping) -> str:
         "table that says which ranked better on the same cells.",
         "",
     ]
-    lines += _table(matched_res["summary"], "signal", "No matched day had enough funds.")
+    lines += _table(matched_res["summary"], "signal", "No fund-day had both signals.")
     lines += [
         "## 2. As a gate",
         "",
@@ -429,14 +438,17 @@ class _Prober:
 
 def _plan_snapshots(
     dates: pd.DatetimeIndex, available: Callable[[pd.Timestamp], bool]
-) -> dict[pd.Timestamp, tuple[pd.Timestamp, pd.Timestamp]]:
-    """month-end -> (snapshot now, snapshot a quarter earlier); months lacking either are left out."""
+) -> dict[pd.Timestamp, tuple[pd.Timestamp, pd.Timestamp | None]]:
+    """month-end -> (snapshot now, snapshot a quarter earlier or None).
+
+    A month with a "now" snapshot is kept for the growth signals; a missing "then" only
+    leaves its EPS revision unknown. A month with no "now" is left out."""
     plan = {}
     for day in dates:
         now = pick_snapshot(day, available)
-        then = pick_snapshot(day - pd.Timedelta(days=REVISION_DAYS), available)
-        if now is not None and then is not None:
-            plan[day] = (now, then)
+        if now is None:
+            continue
+        plan[day] = (now, pick_snapshot(day - pd.Timedelta(days=REVISION_DAYS), available))
     return plan
 
 
@@ -460,7 +472,7 @@ def _fetch_snapshots(
     histories: Mapping[str, list[dict]],
     sym_of: Mapping[str, str | None],
     spelling_root: Mapping[str, str],
-    plan: Mapping[pd.Timestamp, tuple[pd.Timestamp, pd.Timestamp]],
+    plan: Mapping[pd.Timestamp, tuple[pd.Timestamp, pd.Timestamp | None]],
     pause: float,
 ) -> tuple[pd.DataFrame, dict[pd.Timestamp, pd.DataFrame], dict[pd.Timestamp, list[str]]]:
     """(all sales rows, EPS revisions per month-end, failed symbols per snapshot date)."""
@@ -471,16 +483,20 @@ def _fetch_snapshots(
     failed: dict[pd.Timestamp, list[str]] = {}
     for day, (now, then) in plan.items():
         want = _held_spellings(histories, sym_of, spelling_root, day)
-        print(f"snapshot {now:%Y-%m-%d} / {then:%Y-%m-%d} for {day:%Y-%m-%d}", file=sys.stderr)
+        then_s = f"{then:%Y-%m-%d}" if then is not None else "none"
+        print(f"snapshot {now:%Y-%m-%d} / {then_s} for {day:%Y-%m-%d}", file=sys.stderr)
         kw = {"pause": pause}
-        s_rows, bad1 = dolthub.fetch_snapshot("sales_estimate", now, want, SALES_PERIODS, **kw)
-        e_now, bad2 = dolthub.fetch_snapshot("eps_estimate", now, want, EPS_PERIODS, **kw)
-        e_then, bad3 = dolthub.fetch_snapshot("eps_estimate", then, want, EPS_PERIODS, **kw)
+        s_rows, bad = dolthub.fetch_snapshot("sales_estimate", now, want, SALES_PERIODS, **kw)
         sales.append(s_rows)
-        revisions[day] = eps_up(e_now, e_then)
-        for snap, bad in ((now, bad1 + bad2), (then, bad3)):
-            if bad:
-                failed.setdefault(snap, []).extend(bad)
+        if then is not None:
+            e_now, bad2 = dolthub.fetch_snapshot("eps_estimate", now, want, EPS_PERIODS, **kw)
+            e_then, bad3 = dolthub.fetch_snapshot("eps_estimate", then, want, EPS_PERIODS, **kw)
+            revisions[day] = eps_up(e_now, e_then)
+            if bad3:
+                failed.setdefault(then, []).extend(bad3)
+            bad = bad + bad2
+        if bad:
+            failed.setdefault(now, []).extend(bad)
     frames = [f for f in sales if len(f)]
     rows = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     return rows, revisions, {d: sorted(set(v)) for d, v in failed.items()}
@@ -559,9 +575,7 @@ def _write(stem: Path, res: dict, matched_res: dict, panel: dict, md: str, meta:
     runmeta.write_sidecar(stem.with_suffix(".csv"), meta)
 
 
-def _parse(argv: list[str] | None):
-    import argparse
-
+def _parse(argv: list[str] | None) -> argparse.Namespace:
     import analytics as ta
 
     p = argparse.ArgumentParser(description="Point-in-time test of consensus growth (DoltHub).")
@@ -577,11 +591,11 @@ def _parse(argv: list[str] | None):
 
 
 def main(argv: list[str] | None = None) -> None:
+    args = _parse(argv)
     import openfigi
     import review
     import runmeta
 
-    args = _parse(argv)
     rules = review.load_target().rules
     histories, cusips = _load_holdings(args.tickers)
     tickers, cik_of, trailing = bt.trailing_inputs(cusips)
@@ -622,6 +636,7 @@ def main(argv: list[str] | None = None) -> None:
         with_figure=with_figure,
         snapshots_used=len({s for pair in plan.values() for s in pair}),
         no_snapshot=[d for d in dates if d not in plan],
+        no_eps=[d for d, (_, then) in plan.items() if then is None],
         probe_failed=sorted(set(prober.failed)),
         failed_symbols=failed,
     )
