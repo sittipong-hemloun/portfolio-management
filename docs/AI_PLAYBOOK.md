@@ -444,7 +444,7 @@ This is the important section. Do not silently omit these — state them.
 | Server | Works | Blocked |
 |---|---|---|
 | **Massive Market Data** | `/v2/aggs/...`, `/v3/reference/tickers/...` | `/stocks/financials/v1/ratios` → 403; `/etf-global/v1/fund-flows` → 403 |
-| **FMP** | `quote` (single), `economics` (treasury-rates, indicators, calendar) | `chart`, `etfAndMutualFunds`, `technicalIndicators`, `batch-quote` → ACCESS DENIED. **Do not retry these.** |
+| **FMP** (Starter, re-verified 2026-12-03) | `quote` (single symbol), `chart` (EOD + intraday), `statements` (annual + quarterly, with filing dates), `analyst` (price targets, grades, annual estimates), `etfAndMutualFunds` (info, sector / country weights), `technicalIndicators`, `economics`, `news`, `secFilings`, `insiderTrades` | `batch-quote`, ETF holdings, 13F, earnings transcripts, quarterly estimates, non-US symbols → HTTP 402. **Do not retry these.** Full matrix: `DATA_SOURCES.md`. |
 | **Bigdata.com** | `find_securities` | search/tearsheets need OAuth |
 | **TradingView** | `tv_launch`, `tv_health_check` | data tools need a chart loaded first (`chart_set_symbol`) |
 | **WebSearch / WebFetch** | news, flows, catalysts, analyst views | etf.com, etfdb.com, sprott.com → 403 on direct fetch |

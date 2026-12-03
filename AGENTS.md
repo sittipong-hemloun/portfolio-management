@@ -1,8 +1,9 @@
 # AGENTS.md
 
-Guidance for AI coding agents (Claude Code, Codex, Cursor, Copilot, ...) working in
-this repo. This is the one shared file: `CLAUDE.md` imports it. Keep it short and
-true — only what an agent cannot learn by reading the code.
+Guidance for AI coding agents (Claude Code, Gemini CLI, Codex, Cursor, Copilot, ...)
+working in this repo. This is the one shared file: `CLAUDE.md` and `GEMINI.md` import
+it, and each adds only what is specific to its tool. Keep it short and true — only
+what an agent cannot learn by reading the code.
 
 > **Answering a market question?** Read **`docs/AI_PLAYBOOK.md`** first — it is the
 > operating manual: what to run, what the columns mean, what is missing, and how
@@ -249,7 +250,14 @@ pre-mortem → REPORT + picks.json). Use it for any "new picks" request.
   and an e-mail, sent in the User-Agent as SEC asks) → `src/edgar.py`;
   `OPENFIGI_API_KEY` is optional (`src/openfigi.py` works without it, slower). Never print a key, never commit `.env`. `tests/conftest.py` removes the keys
   and empties the holdings cache for every test: a test that needs one sets it.
-- **MCP tools (FMP, Massive, Bigdata.com, TradingView) are agent-side only**, not
+- **FMP is a paid Starter plan (owner, 2026-12-03)**, key `FMP_API_KEY` in `.env`.
+  Claude Code and Gemini CLI use the `fmp` MCP server: `.mcp.json` and
+  `.gemini/settings.json` both send the key from `.env`, so it is in no tracked file
+  (Codex has no FMP config yet). Its REST API is reachable from the venv, but no `src/` module reads
+  it yet. US listings only; batch quotes, ETF holdings, 13F, transcripts and
+  quarterly estimates return 402. Matrix: `docs/DATA_SOURCES.md`; endpoint
+  reference: `docs/FMP_API_DOCUMENT.md` (612 KB, grep it, do not read it whole).
+- **Other MCP tools (Massive, Bigdata.com, TradingView) are agent-side only**, not
   callable from the venv. Which calls work and which are plan-gated (do not retry
   those): `docs/AI_PLAYBOOK.md` §4 and `docs/DATA_SOURCES.md`.
 - **Fund flows are official but slow.** `src/edgar.py` reads each fund's latest SEC
@@ -303,7 +311,9 @@ pre-mortem → REPORT + picks.json). Use it for any "new picks" request.
   **tz-naive**. Build comparison timestamps with `tz=getattr(ts, "tz", None)`.
 - `yf.download(group_by="ticker")` gives a flat frame for one ticker and a
   MultiIndex for many — handle both.
-- FMP dates in this environment run to ~2026-08-27; that is expected, not a bug.
+- FMP data ran only to ~2026-08-27 on the old connector; on the Starter key
+  (2026-12-03) it runs to the last completed session. Cross-check an FMP close
+  before quoting it, as with any single source.
 - The OHLCV cache in `data/.cache/` is keyed by the exact ticker set + period.
   A different ticker list re-downloads. `--refresh` (or `use_cache=False`) skips it.
 - `rrg_coordinates` is a transparent z-score approximation of the JdK RRG; the

@@ -3,7 +3,8 @@
 > **Operating manual: [AI_PLAYBOOK.md](AI_PLAYBOOK.md).** That file has the full gap
 > table and the workaround for each. This one is the raw vendor status.
 >
-> Last verified **2026-08-30**. Re-verify whenever a call fails — plan tiers change.
+> Last verified **2026-08-30**; FMP re-verified **2026-12-03** on the paid Starter
+> plan. Re-verify whenever a call fails — plan tiers change.
 
 The Python toolkit's price engine is **yfinance** (keyless, in the venv), with the
 free APIs below for holdings, filings, calendars and macro; it only **fetches +
@@ -42,23 +43,66 @@ them; MCP tools only work inside a conversation.
 
 | Server | Status | Working endpoints | Blocked / notes |
 |--------|--------|-------------------|-----------------|
-| **FMP** (`e4f41552…`) | ⚠️ partial | `quote` (real-time ETF/stock/index/commodity/fx), `economics` → `treasury-rates`, `economics-calendar`, `economics-indicators`, `market-risk-premium` | `chart`, `etfAndMutualFunds`, `technicalIndicators` → **ACCESS DENIED** (plan tier). Do not retry. |
+| **FMP** (`fmp`, Starter plan since 2026-12-03) | ✅ working (US listings) | 23 tools: `quote`, `chart` (EOD + intraday), `statements`, `analyst`, `calendar`, `company`, `etfAndMutualFunds` (info, sector / country weights), `economics`, `technicalIndicators`, `marketPerformance`, `news`, `secFilings`, `insiderTrades`, … | `batch-quote`, ETF holdings, 13F, transcripts, non-US symbols, quarterly estimates → HTTP 402. Do not retry. Setup and full matrix: [FMP — Starter plan](#fmp--starter-plan-verified-2026-12-03) below. |
 | **Massive Market Data** (`Massive_Market_Data`) | ✅ working | `search_endpoints`, `call_api` → `/v2/aggs/ticker/{T}/range/1/day/{from}/{to}` (OHLCV for ETFs), `/v3/reference/tickers/{T}` | Polygon-style. Good backup / cross-check for yfinance prices. Use `store_as` + `query_data` for SQL over pulled tables. |
 | **Bigdata.com** (`3f0fb9b5…`) | ⚠️ partial | `find_securities` (entity resolve → `rp_entity_id`) | `bigdata_search`, tearsheets, `sentiment_tearsheet` untested / likely need `plugin:bigdata-com` OAuth (not authorized this session). Try for sentiment + filings; fall back to WebSearch. |
 | **TradingView** (`tradingview`) | ⚠️ needs chart | `tv_launch` OK (pid running, CDP :9223), `tv_health_check` OK | `quote_get` errored until a chart is loaded. Run `tv_launch` → `chart_set_symbol` → then `data_get_ohlcv` / `data_get_study_values`. Optional; yfinance covers OHLCV. |
 | **WebSearch / WebFetch** | ✅ working | news, narrative, fund-flow commentary, analyst notes | Cite sources. Use for fund flows (no clean API on this plan) and catalyst dates. |
 
+## FMP — Starter plan (verified 2026-12-03)
+
+The owner bought FMP Starter on 2026-12-03. The key is `FMP_API_KEY` in `.env`
+(git-ignored); it is in no tracked file.
+
+- **Agents reach it as the `fmp` MCP server** (remote, `https://financialmodelingprep.com/mcp`):
+  - Claude Code: `.mcp.json`. Its `headersHelper` (`.claude/mcp/fmp_headers.sh`)
+    reads the key from `.env` (in a worktree, from the main checkout's `.env`) and
+    sends it as `X-API-Key`. Claude Code asks once to approve a project server.
+  - Gemini CLI: `.gemini/settings.json`, header `X-API-Key: $FMP_API_KEY`, which
+    Gemini expands from `.env`. Gemini enables project MCP servers only in a
+    trusted folder.
+  - Each tool takes `endpoint` (an enum) plus that endpoint's parameters; `from_date`
+    / `to_date` are REST's `from` / `to`. A call longer than 25 s errors: fewer
+    symbols, a shorter range, a lower `limit`. Sessions expire after 15 idle minutes.
+- **REST works from the venv too:** `https://financialmodelingprep.com/stable/<endpoint>`
+  with the key in an `apikey` header (not in the URL, so it stays out of logs). No
+  `src/` module reads it yet. Endpoint reference: `docs/FMP_API_DOCUMENT.md` (612 KB:
+  grep for the endpoint name or `**Endpoint:**`, do not read it whole).
+- **Freshness:** data runs to the last completed session (2026-12-02 when checked on
+  12-03). Closes matched the 2026-11-28 pack (yfinance) for SMH and IGV on 2026-11-27.
+  A close used in a decision still gets a second source.
+- **Coverage:** US listings only. `PTT.BK` and `2330.TW` return 402; a US ADR such as
+  `TSM` works.
+
+| Area | Works (HTTP 200) | HTTP 402 on Starter — do not retry |
+|---|---|---|
+| Quotes | `quote`, `quote-short`, `aftermarket-quote`, `stock-price-change` (1D … 10Y returns); index (`^GSPC`, `^VIX`), commodity (`GCUSD`), FX (`USDTHB`), crypto | `batch-quote`, `batch-quote-short`, `batch-etf-quotes` (one symbol per call) |
+| Prices | `historical-price-eod/light`, `/full`, `/dividend-adjusted`: SMH back to 2000-05, at most 5000 rows a call (page with `from` / `to`); intraday `historical-chart/5min`, `/1hour` (a default call returned ~10 sessions of 5-min and ~65 of hourly bars) | — |
+| ETFs | `etf/info` (expense ratio, AUM, …), `etf/sector-weightings`, `etf/country-weightings`, `etf-list` | `etf/holdings`, `etf/asset-exposure` (which funds hold a stock), `funds/disclosure-*` |
+| Fundamentals | income / balance-sheet / cash-flow statements, annual and quarterly, each row with `filingDate` and `acceptedDate` (NVDA: annual to 1999; quarterly at least to 2002, where `limit=100` capped the probe); `key-metrics`, `key-metrics-ttm`, `ratios-ttm`, `financial-growth`, `financial-scores`, `enterprise-values`, revenue product / geographic segments, `discounted-cash-flow`, `shares-float`, `historical-market-capitalization`, `stock-peers` | `income-statement-ttm` (use `key-metrics-ttm` / `ratios-ttm`, or sum four quarters) |
+| Analysts | `analyst-estimates` annual (NVDA out to FY2031), `price-target-consensus`, `price-target-summary`, `grades` (each rating action since 2012; ignores `limit`), `grades-historical` (monthly buy / hold / sell counts), `grades-consensus`, `ratings-snapshot`, `earnings` (EPS and revenue, actual vs estimate), `earnings-calendar` | `analyst-estimates?period=quarter`, `earning-call-transcript*` |
+| Macro | `treasury-rates` (daily curve), `economic-indicators` (about a year of rows a call: CPI gave 11; FRED stays the series in code), `economic-calendar`, `market-risk-premium` | `commitment-of-traders-*` (the CFTC file above is free) |
+| Market | sector / industry performance and P/E (snapshot and history), `biggest-gainers`, `most-actives`, `company-screener`, `search-symbol`, `search-name`, `exchange-market-hours` | `sp500-constituent`, `historical-sp500-constituent` |
+| News, filings | `news/stock`, `news/stock-latest`, `news/general-latest`, `fmp-articles`, `sec-filings-search/symbol`, `insider-trading/search`, `insider-trading/statistics`, `senate-latest` | `news/press-releases`, `institutional-ownership/*` (13F), `esg-*` |
+| Technicals | `technical-indicators/rsi`, `/sma`, … (daily) | — |
+| Bulk | — | `eod-bulk`, `profile-bulk` and the other `*-bulk` files |
+
+The pack computes its own indicators and returns: quote FMP's only for a ticker the
+pack does not cover, and say where the number came from.
+
 ## Gaps & how the analyst fills them
 
 - **ETF valuation (P/E, P/B of the basket)** — yfinance ETF `.info` P/E is unreliable.
-  Pull top holdings via `fund_profile.profile()`, then batch-quote the holdings
-  through FMP `quote` and weight the multiples, or use WebSearch for the
-  issuer's stated fund P/E as of a date.
+  Pull top holdings via `fund_profile.profile()`, then read each holding's FMP
+  `key-metrics-ttm` / `ratios-ttm` (one symbol per call; batch is 402 on Starter)
+  and weight the multiples, or use WebSearch for the issuer's stated fund P/E as
+  of a date.
 - **Fund flows / creations-redemptions** — no API on current plans. Use WebSearch
   (etf.com, issuer flow reports, VettaFi) and label as of a date.
 - **Precise Treasury curve & CPI/PCE prints** — FMP `economics` (`treasury-rates`,
   `economics-indicators` name="CPI"/"PCE"), not yfinance proxies.
-- **Intraday / real-time last price** — FMP `quote` (batch up to ~50 symbols) or
+- **Intraday / real-time last price** — FMP `quote` (one symbol per call; batch is
+  402 on Starter), `aftermarket-quote`, `historical-chart/5min` or `/1hour`, or
   Massive aggs; yfinance `fast_info` lags slightly.
 
 ## Point-in-time notes
@@ -69,20 +113,22 @@ them; MCP tools only work inside a conversation.
 - yfinance keeps **no history** for fund holdings, AUM, sector weights, or
   `.info` fields — those are always "today". `as_of` runs skip them rather than
   stamp today's value onto a past date.
-- If you need as-reported fundamentals with a reporting lag (true point-in-time),
-  that is not available here — note the limitation in the analysis.
+- As-reported fundamentals with a reporting lag: SEC XBRL in code
+  (`src/xbrl.py`, used by `make business-test`), or FMP statements, whose rows
+  carry `filingDate` / `acceptedDate` (agent-side or REST; not in `src/`). Values
+  are FMP's latest, not the vintage known then.
 
 
 ## Additionally verified blocked (2026-08-29/30)
 
 | Call | Result |
 |---|---|
-| FMP `quote` → `batch-quote` | ACCESS DENIED (Premium+). Single-symbol `quote` works. |
+| FMP `quote` → `batch-quote` | ACCESS DENIED (Premium+). Single-symbol `quote` works. Still HTTP 402 on Starter (2026-12-03). |
 | Massive `/stocks/financials/v1/ratios` | HTTP 403 — not entitled |
 | Massive `/etf-global/v1/fund-flows` | HTTP 403 — not entitled |
 | yfinance `Ticker.get_shares_full()` | returns `None` for ETFs — no flow proxy |
 | WebFetch etf.com / etfdb.com / sprott.com | HTTP 403 — use WebSearch snippets, and say the as-of date is uncertain |
-| FMP `economics` (any indicator) | works, but returns **only 2 rows per request** on this plan — y/y cannot be computed from it |
+| FMP `economics` (any indicator) | returned **only 2 rows per request** on the old plan. On Starter (2026-12-03): about a year of rows a call with `from` / `to` (CPI: 11), one or two without — FRED stays the series in code |
 
 **Net effect:** ETF-level valuation multiples and fund flows cannot be obtained
 programmatically. Build valuation from constituents (`src/fundamentals.py`) and

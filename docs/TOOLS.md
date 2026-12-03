@@ -87,15 +87,15 @@ call marked blocked there.
 | Need | Tool |
 |---|---|
 | Last close of a stock, or a second look at an ETF close | Massive `call_api` → `/v2/aggs/ticker/{T}/range/1/day/{from}/{to}` (has run a full session ahead of yfinance) — when its tools are loaded; otherwise TradingView `quote_get`, or say the close is single-sourced |
-| Real-time quote of one symbol, treasury rates, economic calendar | FMP `quote`, `economics` (single symbol only; `chart`, `batch-quote`, ETF endpoints are plan-gated) |
+| Real-time quote of one symbol, intraday bars, treasury rates, economic calendar | FMP `quote`, `chart` (`intraday-5-min`, `intraday-1-hour`), `economics` — one symbol per call (`batch-quote` is 402 on Starter) |
+| A stock's statements, TTM multiples, analyst price targets / grades / annual estimates, earnings dates | FMP `statements` (`income-statement`, `key-metrics-ttm`, `metrics-ratios-ttm`, …), `analyst`, `calendar` — US listings only; ETF holdings and transcripts are 402 (`DATA_SOURCES.md` has the matrix) |
 | Chart, indicator values, drawings | TradingView MCP: `tv_health_check` → `chart_set_symbol` → `data_get_study_values` / `quote_get` |
 | News, flows this month, catalysts, FDA / FOMC dates, issuer fund-page P/E | WebSearch / WebFetch — cite and date each source; etf.com / etfdb.com return 403 on fetch |
 | Entity resolution, filings sentiment | Bigdata.com `find_securities` (search needs OAuth) |
 
 ## What no tool here gives
 
-Vendor ETF valuation multiples, this month's fund flows, price targets, intraday
-history, FDA dates. Say so in the answer rather than filling the gap
+Vendor ETF valuation multiples, this month's fund flows, FDA dates. Say so in the answer rather than filling the gap
 (`AI_PLAYBOOK.md` §4).
 
 ## Rules that apply to every lookup

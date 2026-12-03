@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "fmp": {
+      "type": "http",
+      "url": "https://financialmodelingprep.com/mcp",
+      "headersHelper": "bash .claude/mcp/fmp_headers.sh"
+    }
+  }
+}

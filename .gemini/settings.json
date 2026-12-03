@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "fmp": {
+      "httpUrl": "https://financialmodelingprep.com/mcp",
+      "headers": {
+        "X-API-Key": "$FMP_API_KEY"
+      },
+      "timeout": 30000
+    }
+  }
+}
