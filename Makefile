@@ -3,7 +3,7 @@ PY := .venv/bin/python
 PIP := .venv/bin/pip
 T ?= URNM
 
-.PHONY: help setup check test lint typecheck fmt brief macro collect fundamentals profile nb nb-clean clean query sync-db app outcomes check-picks holdings watch base-rates edca review snapshot signal-test rule-replay business-test consensus-test
+.PHONY: help setup check test lint typecheck fmt brief macro collect fundamentals profile nb nb-clean clean query sync-db app outcomes check-picks holdings watch base-rates edca review snapshot signal-test rule-replay business-test consensus-test rating-test
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -67,6 +67,9 @@ business-test: ## point-in-time test of the business layer on SEC data (holdings
 
 consensus-test: ## point-in-time test of consensus revenue growth + EPS revisions of the holdings (DoltHub, from 2021-05) -> data/consensus_test.md
 	$(PY) src/consensus_test.py $(ARGS)
+
+rating-test: ## point-in-time test of the change in analysts' ratings of the holdings (FMP, from 2019-05) -> data/rating_test.md
+	$(PY) src/rating_test.py $(ARGS)
 
 rule-replay: ## what the trend gate of make review did historically vs holding -> data/rule_replay.md (ARGS="--schedule daily")
 	$(PY) src/rule_replay.py $(ARGS)

@@ -59,8 +59,13 @@ def score(row: Mapping) -> float | None:
     return sum(WEIGHTS[k] * n for k, n in counts.items()) / total if total > 0 else None
 
 
-def symbol_trend(history: list[dict]) -> dict | None:
-    """Latest score, its change against the snapshot about three months back, analysts counted."""
+def symbol_trend(history: list[dict], max_days: int | None = None) -> dict | None:
+    """Latest score, its change against the snapshot about three months back, analysts counted.
+
+    The comparison snapshot is the newest at least `LOOKBACK_DAYS` older than the latest.
+    With `max_days`, one older than that is no comparison and the change is None (a gap
+    in the history must not stretch "three months" to five); the pack passes none.
+    """
     rows = sorted(
         (r for r in history or [] if isinstance(r, dict) and r.get("period") and score(r)),
         key=lambda r: r["period"],
@@ -68,8 +73,13 @@ def symbol_trend(history: list[dict]) -> dict | None:
     if not rows:
         return None
     last = rows[-1]
-    cutoff = pd.Timestamp(last["period"]) - pd.Timedelta(days=LOOKBACK_DAYS)
-    older = [r for r in rows if pd.Timestamp(r["period"]) <= cutoff]
+    newest = pd.Timestamp(last["period"])
+    older = [
+        r for r in rows if pd.Timestamp(r["period"]) <= newest - pd.Timedelta(days=LOOKBACK_DAYS)
+    ]
+    gap = newest - pd.Timestamp(older[-1]["period"]) if older else None
+    if gap is not None and max_days is not None and gap > pd.Timedelta(days=max_days):
+        older = []
     now = score(last)
     return {
         "period": last["period"],
