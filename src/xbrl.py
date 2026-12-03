@@ -22,6 +22,12 @@ Limits to say when quoting:
     `ANNUAL_LAG_DAYS` after (the 10-K is due in 60-90 days). Conservative, not exact;
   - the value is the latest one filed, so a restatement replaces what was first reported;
   - US GAAP filers only: a foreign issuer filing 20-F (TSM, ASML) is absent.
+
+One company can also be read from SEC "companyfacts" (`load_company_facts`): every fact of
+the company with the day it was filed. `company_quarterly_revenue` joins the revenue
+concepts it used over time (Micron: SalesRevenueNet to 2018, then revenue from contracts),
+keeps for each period the earliest filing (the figure first known, not a restatement),
+and `company_revenue_growth` dates each growth figure by that filing, not by a lag.
 """
 
 from __future__ import annotations
@@ -54,6 +60,12 @@ YOY_TOLERANCE_DAYS = 10
 EDGE_DAYS = 5  # how far a quarter may overhang the fiscal year it belongs to
 DEFAULT_PAUSE = 0.2  # seconds between requests: SEC allows ten a second
 DEFAULT_MAX_AGE_DAYS = 30
+COMPANY_FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
+COMPANY_REVENUE_CONCEPTS = (
+    "RevenueFromContractWithCustomerExcludingAssessedTax",
+    "Revenues",
+    "SalesRevenueNet",
+)
 FACT_COLS = ["cik", "start", "end", "val", "concept"]
 Fetch = Callable[[str, str], bytes]
 
@@ -211,6 +223,12 @@ def yoy_growth(quarters: pd.DataFrame) -> pd.DataFrame:
     cols = ["cik", "end", "growth", "available"]
     if quarters is None or quarters.empty:
         return pd.DataFrame(columns=cols)
+    return _yoy_pairs(quarters)[cols].reset_index(drop=True)
+
+
+def _yoy_pairs(quarters: pd.DataFrame) -> pd.DataFrame:
+    """Each quarter matched with the one ending a year earlier: the rows behind `yoy_growth`,
+    with `prior_end` kept."""
     q = quarters.copy()
     q["want"] = q["end"] - pd.Timedelta(days=365)
     prior = q[["cik", "end", "revenue"]].rename(columns={"end": "prior_end", "revenue": "prior"})
@@ -227,4 +245,147 @@ def yoy_growth(quarters: pd.DataFrame) -> pd.DataFrame:
     m["growth"] = m["revenue"] / m["prior"] - 1
     lag = m["derived"].map({True: ANNUAL_LAG_DAYS, False: QUARTER_LAG_DAYS}).astype(int)
     m["available"] = m["end"] + pd.to_timedelta(lag, unit="D")
-    return m.sort_values(["cik", "end"], kind="stable")[cols].reset_index(drop=True)
+    return m.sort_values(["cik", "end"], kind="stable")
+
+
+def load_company_facts(
+    cik: int,
+    *,
+    cache_dir: Path | str | None = None,
+    fetch: Fetch | None = None,
+    contact: str | None = "env",
+    today: str | None = None,
+    max_age_days: int = DEFAULT_MAX_AGE_DAYS,
+) -> dict | None:
+    """The revenue facts of one company from SEC companyfacts, or None without a contact or an answer.
+
+    Returns `{"facts": {"us-gaap": {concept: {"units": {"USD": [...]}}}}}` holding only the
+    `COMPANY_REVENUE_CONCEPTS` the company reported, each fact reduced to start, end, val,
+    filed and form. Cached in `data/.cache/xbrl/` and read again after `max_age_days`.
+    """
+    contact = os.environ.get(CONTACT_ENV) if contact == "env" else contact
+    if not contact:
+        return None
+    cache_dir = Path(cache_dir) if cache_dir is not None else CACHE_DIR
+    today = today or date.today().isoformat()
+    path = cache_dir / f"companyfacts_{cik}.json"
+    try:
+        kept = json.loads(path.read_text())
+        age = (date.fromisoformat(today) - date.fromisoformat(kept["fetched"])).days
+        if age <= max_age_days:
+            return kept["doc"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        raw = json.loads((fetch or _fetch_sec)(COMPANY_FACTS_URL.format(cik=cik), contact))
+    except Exception:
+        return None
+    keep = ("start", "end", "val", "filed", "form")
+    gaap = ((raw or {}).get("facts") or {}).get("us-gaap") or {}
+    facts = {}
+    for concept in COMPANY_REVENUE_CONCEPTS:
+        usd = ((gaap.get(concept) or {}).get("units") or {}).get("USD")
+        if usd:
+            facts[concept] = {"units": {"USD": [{k: d.get(k) for k in keep} for d in usd]}}
+    doc = {"facts": {"us-gaap": facts}}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"fetched": today, "doc": doc}))
+    return doc
+
+
+def _company_facts_frame(doc: dict, concepts: tuple[str, ...]) -> pd.DataFrame:
+    """Duration USD facts of `concepts` as FACT_COLS + filed, one row per (start, end).
+
+    The row with the earliest `filed` wins; on a tie the concept listed first does.
+    """
+    gaap = ((doc or {}).get("facts") or {}).get("us-gaap") or {}
+    rows = []
+    for rank, concept in enumerate(concepts):
+        for d in ((gaap.get(concept) or {}).get("units") or {}).get("USD") or []:
+            if d.get("start") and d.get("end") and d.get("val") is not None and d.get("filed"):
+                rows.append(
+                    {
+                        "cik": 0,
+                        "start": pd.Timestamp(d["start"]),
+                        "end": pd.Timestamp(d["end"]),
+                        "val": float(d["val"]),
+                        "concept": "merged",
+                        "filed": pd.Timestamp(d["filed"]),
+                        "_rank": rank,
+                    }
+                )
+    cols = [*FACT_COLS, "filed", "_rank"]
+    f = pd.DataFrame(rows, columns=cols)
+    f = f.sort_values(["filed", "_rank"], kind="stable")
+    return f.drop_duplicates(["start", "end"]).drop(columns="_rank").reset_index(drop=True)
+
+
+def company_quarterly_revenue(
+    doc: dict, concepts: tuple[str, ...] = COMPANY_REVENUE_CONCEPTS
+) -> pd.DataFrame:
+    """One company's revenue by fiscal quarter: end, revenue, filed, derived, days.
+
+    Concepts are merged (see `_company_facts_frame`) and the quarters read by
+    `quarterly_revenue`. `filed` is the day the figure was first public: a reported
+    quarter's own filing, a derived fourth quarter's fiscal-year filing (the 10-K).
+    `days` is the quarter's length, first and last day counted: a reported quarter's own
+    dates; a derived fourth quarter's fiscal year minus its three quarters (a 53-week year
+    gives a 98-day fourth quarter beside 91-day ones, so its growth is not like-for-like).
+    """
+    cols = ["end", "revenue", "filed", "derived", "days"]
+    f = _company_facts_frame(doc, concepts)
+    q = quarterly_revenue(f)
+    if q.empty:
+        return pd.DataFrame(columns=cols)
+    days = (f["end"] - f["start"]).dt.days + 1
+    quarter_filed = f[days.between(*QUARTER_DAYS)].groupby("end")["filed"].min()
+    year_filed = f[days.between(*YEAR_DAYS)].groupby("end")["filed"].min()
+    q["filed"] = [
+        (year_filed if derived else quarter_filed).get(end)
+        for end, derived in zip(q["end"], q["derived"], strict=True)
+    ]
+    q["days"] = _quarter_days(f, q)
+    return q[cols].reset_index(drop=True)
+
+
+def _quarter_days(f: pd.DataFrame, q: pd.DataFrame) -> list[int]:
+    """Length in days of each `q` row, from the facts `f` that `quarterly_revenue` read.
+
+    The facts are picked as `quarterly_revenue` picks them (first per end, the same
+    `EDGE_DAYS` overhang), so a derived quarter's days match the revenue it was given.
+    """
+    span = (f["end"] - f["start"]).dt.days + 1
+    quarters = f[span.between(*QUARTER_DAYS)].drop_duplicates("end")
+    years = f[span.between(*YEAR_DAYS)].drop_duplicates("end").set_index("end")
+    q_days = ((quarters["end"] - quarters["start"]).dt.days + 1).set_axis(quarters["end"])
+    edge = pd.Timedelta(days=EDGE_DAYS)
+    out = []
+    for end, derived in zip(q["end"], q["derived"], strict=True):
+        if not derived:
+            out.append(int(q_days[end]))
+            continue
+        start = years.loc[end, "start"]
+        inside = quarters[(quarters["start"] >= start - edge) & (quarters["end"] <= end + edge)]
+        out.append(int((end - start).days + 1 - q_days[inside["end"]].sum()))
+    return out
+
+
+def company_revenue_growth(quarters: pd.DataFrame) -> pd.DataFrame:
+    """Year-on-year growth of `company_quarterly_revenue` rows: end, growth, available,
+    days, prior_days.
+
+    `available` is the quarter's filing date, the first day the figure was public. `days`
+    and `prior_days` are the lengths of the quarter and of the one a year earlier that it
+    is compared with (NaN when `quarters` carries no `days`): unequal lengths mean the
+    growth figure is not like-for-like.
+    """
+    cols = ["end", "growth", "available", "days", "prior_days"]
+    if quarters is None or quarters.empty:
+        return pd.DataFrame(columns=cols)
+    g = _yoy_pairs(quarters.assign(cik=0))
+    by_end = quarters.set_index("end")
+    g["available"] = g["end"].map(by_end["filed"])
+    length = by_end["days"] if "days" in by_end else pd.Series(dtype=float)
+    g["days"] = g["end"].map(length)
+    g["prior_days"] = g["prior_end"].map(length)
+    return g[cols].reset_index(drop=True)

@@ -3,7 +3,7 @@ PY := .venv/bin/python
 PIP := .venv/bin/pip
 T ?= URNM
 
-.PHONY: help setup check test lint typecheck fmt brief macro collect fundamentals profile nb nb-clean clean query sync-db app outcomes check-picks holdings watch base-rates edca review snapshot signal-test rule-replay business-test consensus-test rating-test
+.PHONY: help setup check test lint typecheck fmt brief macro collect fundamentals profile nb nb-clean clean query sync-db app outcomes check-picks holdings watch base-rates edca review snapshot signal-test rule-replay business-test consensus-test rating-test leverage-test
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -73,6 +73,9 @@ rating-test: ## point-in-time test of the change in analysts' ratings of the hol
 
 rule-replay: ## what the trend gate of make review did historically vs holding -> data/rule_replay.md (ARGS="--schedule daily")
 	$(PY) src/rule_replay.py $(ARGS)
+
+leverage-test: ## RAM-style leveraged sleeve: locked entry/exit rules vs holding the core -> data/leverage_test.md (ARGS="--as-of 2026-06-30")
+	$(PY) src/leverage_test.py $(ARGS)
 
 watch: ## check config/watch.yaml conditions against recent closes -> data/watch.md
 	$(PY) src/watch.py $(ARGS)
