@@ -10,6 +10,7 @@ API_KEYS = (
     "FINNHUB_API_KEY",
     "SEC_EDGAR_CONTACT",
     "OPENFIGI_API_KEY",
+    "FMP_API_KEY",
 )
 
 
@@ -44,3 +45,9 @@ def _no_local_secrets_or_caches(monkeypatch, tmp_path):
     monkeypatch.setattr(openfigi, "CACHE_DIR", tmp_path / "openfigi-cache")
     monkeypatch.setattr(openfigi, "_fetch_openfigi", _no_figi)
     monkeypatch.setattr(openfigi, "DEFAULT_PAUSE", 0.0)
+    import fmp
+
+    monkeypatch.setattr(fmp, "CACHE_DIR", tmp_path / "fmp-cache")
+    monkeypatch.setattr(fmp, "DEFAULT_PAUSE", 0.0)
+    monkeypatch.setattr(fmp, "RETRY_WAIT", 0.0)
+    monkeypatch.setattr(fmp, "_STATE", {"disabled": False, "last_call": float("-inf")})
