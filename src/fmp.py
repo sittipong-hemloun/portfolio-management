@@ -57,6 +57,7 @@ DEFAULT_TTL_HOURS = 24.0
 PLAN_GATED_DAYS = 30
 DEFAULT_PAUSE = 0.25  # seconds between calls: 240 a minute against Starter's ~300
 RETRY_WAIT = 60.0  # seconds after a 429 before the one retry
+MAX_NETWORK_ERRORS = 5  # in a row: FMP is down, stop asking rather than wait out every call
 TIMEOUT = 25
 
 # (endpoint, params with the symbol, key) -> (HTTP status, parsed body or text)
@@ -65,9 +66,11 @@ Fetch = Callable[[str, dict, str], tuple[int, object]]
 _now = time.time  # wall clock for cache ages; tests replace it
 _clock = time.monotonic  # pacing
 _sleep = time.sleep
-_STATE: dict[str, float | bool] = {"disabled": False, "last_call": float("-inf")}
+_STATE: dict[str, float | bool] = {"disabled": False, "last_call": float("-inf"), "errors": 0}
 
 _SHARE_CLASSES = {"A", "B", "C"}
+_US_TICKER = re.compile(r"[A-Z][A-Z0-9]*(-[A-Z])?")
+_MONTH = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 def fmp_symbol(symbol: object) -> str | None:
@@ -75,19 +78,25 @@ def fmp_symbol(symbol: object) -> str | None:
 
     BRK.B and BRK-B are sent as BRK-B. An exchange suffix (0700.HK, ASML.AS, KAP.L,
     7203.T), a numeric code or a space means a listing outside the US: Starter
-    answers those with 402, and the root alone may be another company.
+    answers those with 402, and the root alone may be another company. So does any
+    other spelling (6273:XTKS, BRK/B).
     """
     if not isinstance(symbol, str):
         return None
     s = symbol.strip().upper()
-    if not s or " " in s or s.isdigit():
-        return None
     if "." in s:
         base, suffix = s.rsplit(".", 1)
-        if suffix in _SHARE_CLASSES and base.isalpha():
-            return f"{base}-{suffix}"
-        return None
-    return s
+        if suffix not in _SHARE_CLASSES or not base.isalpha():
+            return None
+        s = f"{base}-{suffix}"
+    return s if _US_TICKER.fullmatch(s) else None
+
+
+def _stop(reason: str) -> None:
+    """No more calls in this process; answers already on disk are still served."""
+    if not _STATE["disabled"]:
+        print(f"warning: FMP calls stopped for this run: {reason}", file=sys.stderr)
+    _STATE["disabled"] = True
 
 
 def _cache_path(cache_dir: Path, endpoint: str, symbol: str, params: dict | None) -> Path:
@@ -165,7 +174,7 @@ def get(
     call failed. An empty list is an answer (FMP knows nothing for that symbol)."""
     key = os.environ.get(KEY_ENV)
     sym = fmp_symbol(symbol)
-    if not key or sym is None or _STATE["disabled"]:
+    if not key or sym is None:
         return None
     path = _cache_path(Path(cache_dir or CACHE_DIR), endpoint, sym, params)
     ttl = max_age_hours if max_age_hours is not None else TTL_HOURS.get(endpoint, DEFAULT_TTL_HOURS)
@@ -176,16 +185,20 @@ def get(
             return None
         if doc["status"] == 200 and age_h <= ttl and isinstance(doc.get("data"), list):
             return doc["data"]
+    if _STATE["disabled"]:
+        return None
 
     status, body = _call(endpoint, {"symbol": sym, **(params or {})}, key, fetch)
+    _STATE["errors"] = int(_STATE["errors"]) + 1 if status == 0 else 0
     if status == 402:
         _write(path, 402, None)
-        return None
-    if status == 401:
-        _STATE["disabled"] = True
-        print(f"warning: FMP refused the key (HTTP 401): check {KEY_ENV} in .env", file=sys.stderr)
-        return None
-    if status == 200 and isinstance(body, list):
+    elif status == 401:
+        _stop(f"the key was refused (HTTP 401): check {KEY_ENV} in .env")
+    elif status == 429:
+        _stop("still rate-limited (HTTP 429) after a wait: the plan's cap, or another client")
+    elif status == 0 and int(_STATE["errors"]) >= MAX_NETWORK_ERRORS:
+        _stop(f"{MAX_NETWORK_ERRORS} network errors in a row")
+    elif status == 200 and isinstance(body, list):
         _write(path, 200, body)
         return body
     return None
@@ -214,7 +227,7 @@ def _fields(row: dict | None, fields: dict[str, str]) -> dict[str, float | None]
 def ratios_ttm(symbol: str, **kw) -> dict[str, float | None] | None:
     """Trailing-twelve-month multiples and margins (decimals), today. FMP converts a
     foreign filer's statements to the quote currency (TSM P/S 12.1, where yfinance
-    mixes TWD and USD into 0.53)."""
+    mixes TWD and USD: 0.37 in the 2026-11-28 pack)."""
     return _fields(_first(get("ratios-ttm", symbol, **kw)), RATIOS_TTM_FIELDS)
 
 
@@ -240,7 +253,7 @@ def grades_historical(symbol: str, *, limit: int = 1000, **kw) -> list[dict] | N
         return None
     out = []
     for r in rows:
-        if isinstance(r, dict) and isinstance(r.get("date"), str):
+        if isinstance(r, dict) and isinstance(r.get("date"), str) and _MONTH.fullmatch(r["date"]):
             out.append(
                 {"period": r["date"], **{v: _num(r.get(k)) for k, v in _GRADE_FIELDS.items()}}
             )
@@ -280,9 +293,12 @@ def pack_ratings(
     rating counts: the same figures as `analyst_trends` (Finnhub), prefixed `fmp_`, plus
     `fmp_rec_month`, the newest month used. None without a key or holdings.
 
-    With `as_of`, months after that date are left out. The counts are FMP's history as
-    it stands today, not a vintage, and the holdings are whatever `constituents` says
-    (an --as-of pack passes its snapshot's). One call per US company, cached a week.
+    With `as_of`, only months that ended before it are read: a row dated 2026-11-01
+    may be revised until November ends, so a cutoff of 2026-11-15 reads up to October
+    (late, never early, as `fred.release_gate`). The counts are FMP's history as it
+    stands today, not a vintage, and the holdings are whatever `constituents` says (an
+    --as-of pack passes its snapshot's). One call per US company, cached a week. None
+    also when no company was answered (an outage, a lapsed plan).
     """
     import analyst_trends as at
 
@@ -295,8 +311,10 @@ def pack_ratings(
         if rows is None:
             continue
         if as_of is not None:
-            rows = [r for r in rows if r["period"] <= as_of]
+            rows = [r for r in rows if r["period"] < as_of[:7] + "-01"]
         trends[at.root(sym)] = at.symbol_trend(rows)
+    if not trends:
+        return None
     table = at.fund_trends(us, trends).add_prefix("fmp_")
     months = {
         etf: max(

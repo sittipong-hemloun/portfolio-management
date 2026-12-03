@@ -643,10 +643,17 @@ _FMP_FROM_METRICS = ("roe",)  # key-metrics-ttm; the rest come from ratios-ttm
 def _needs_fmp(d: pd.DataFrame, col: str) -> pd.Series:
     """Rows where yfinance has no usable `col`: blank, or excluded as a data error (a P/E
     below 1, a currency mismatch for ps/pb/ev_ebitda). A loss-maker's negative value is
-    usable; it is counted in `<col>_nonpos`, not filled."""
+    usable; it is counted in `<col>_nonpos`, not filled.
+
+    EV/EBITDA blank on a holding yfinance otherwise has is a choice, not a gap: lenders
+    have no EBITDA (KBWB, KRE), though FMP reports one (JPM 19.2). It is filled only
+    for a holding yfinance has no figures for at all, or for a currency-mismatch error."""
     if col not in d.columns:
         return pd.Series(True, index=d.index)
-    return d[col].isna() | (d[col].notna() & _invalid_mask(d, col))
+    blank = d[col].isna()
+    if col == "ev_ebitda":
+        blank &= _blank(d)
+    return blank | (d[col].notna() & _invalid_mask(d, col))
 
 
 def _book_not_negative_in_yfinance(d: pd.DataFrame) -> pd.Series:

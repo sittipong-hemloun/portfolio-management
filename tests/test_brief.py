@@ -368,7 +368,8 @@ def test_build_writes_fmp_ratings_live_and_as_of(tmp_path, monkeypatch):
     table = pd.read_csv(out / "fmp_ratings.csv", index_col="etf")
     assert table.loc["AAA", "fmp_rec_chg_3m_wt"] == 0.2
     assert "fmp_ratings.csv" in brief.GENERATED_FILES
-    assert json.loads((out / "run_meta.json").read_text())["fmp_key_present"] is False
+    meta = json.loads((out / "run_meta.json").read_text())
+    assert meta["fmp_key_present"] is False and meta["fmp_calls_stopped"] is False
 
     out = brief.build(["AAA"], as_of="2026-06-30", outdir=tmp_path / "asof")
     assert (out / "fmp_ratings.csv").exists() and seen == [None, "2026-06-30"]

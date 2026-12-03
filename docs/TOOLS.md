@@ -20,7 +20,7 @@ hidden from ripgrep by `.ignore`: read them by path or `rg --no-ignore`.
 | What a fund holds, holding-level multiples | `constituents.csv` |
 | Fund flows (SEC N-PORT, 1–5 months old) | `flows.csv` (quote `flow_report_date`) |
 | Earnings dates of a fund's holdings | `catalysts.csv` |
-| Analyst rating change on a fund's holdings | `analyst_trends.csv` (Finnhub) or `fmp_ratings.csv` (FMP: every US holding, history since 2019, in `--as-of` packs too) |
+| Analyst rating change on a fund's holdings | `analyst_trends.csv` (Finnhub) or `fmp_ratings.csv` (FMP: every US holding, history since 2019; in `--as-of` packs when it has a fundamentals snapshot for its holdings (the first is 2026-08-29)) |
 | Evidence rank of every fund (a prior, not a pick list) | `prior.md` / `prior.csv` |
 | Rates, curve, VIX, DXY, FRED series | `macro.md` / `macro.csv` |
 | Correlation between funds | `correlation_1y.csv` |

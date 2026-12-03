@@ -9,7 +9,7 @@ import pytest
 import snapshots as sn
 
 
-def _fake_table(tickers, with_constituents=False):
+def _fake_table(tickers, with_constituents=False, **kw):
     fund = pd.DataFrame(
         {"est_rev_growth_1y_lookthru": [0.1] * len(tickers)}, index=pd.Index(tickers, name="etf")
     )
@@ -72,7 +72,7 @@ def test_etf_assets_numbers(monkeypatch):
     assert df.loc["X", "total_assets"] == 2e9 and not np.isnan(df.loc["X", "nav_price"])
 
 
-def _failed_table(tickers, with_constituents=False):
+def _failed_table(tickers, with_constituents=False, **kw):
     fund = pd.DataFrame(
         {"error": ["no_holdings"] * len(tickers)}, index=pd.Index(tickers, name="etf")
     )
@@ -88,7 +88,7 @@ def test_all_failed_raises_and_writes_nothing(tmp_path, patched, monkeypatch):
 
 
 def test_all_errors_with_constituents_still_raises(tmp_path, patched, monkeypatch):
-    def table(tickers, with_constituents=False):
+    def table(tickers, with_constituents=False, **kw):
         fund, cons = _fake_table(tickers)
         fund["error"] = "no_holdings"
         return fund, cons
@@ -100,7 +100,7 @@ def test_all_errors_with_constituents_still_raises(tmp_path, patched, monkeypatc
 
 
 def test_partial_failure_is_written(tmp_path, patched, monkeypatch):
-    def table(tickers, with_constituents=False):
+    def table(tickers, with_constituents=False, **kw):
         fund, cons = _fake_table(tickers)
         fund["error"] = [None] + ["no_holdings"] * (len(tickers) - 1)
         return fund, cons
@@ -122,7 +122,7 @@ def test_main_codes(tmp_path, patched, capsys):
 # ---- success check: estimates are the irreplaceable part ----
 
 
-def _no_estimates_table(tickers, with_constituents=False):
+def _no_estimates_table(tickers, with_constituents=False, **kw):
     fund, cons = _fake_table(tickers)
     fund["est_rev_growth_1y_lookthru"] = np.nan  # rate-limited estimates call
     return fund, cons
@@ -141,7 +141,7 @@ def test_estimates_all_nan_writes_nothing_and_exits_2(tmp_path, patched, monkeyp
 
 
 def test_estimates_column_absent_counts_as_empty(tmp_path, patched, monkeypatch):
-    def table(tickers, with_constituents=False):
+    def table(tickers, with_constituents=False, **kw):
         fund, cons = _fake_table(tickers)
         return fund.drop(columns="est_rev_growth_1y_lookthru"), cons
 
@@ -163,7 +163,7 @@ def test_assets_all_nan_is_written_and_exits_3(tmp_path, patched, monkeypatch, c
 
 
 def test_normal_run_prints_summary_and_exits_0(tmp_path, patched, monkeypatch, capsys):
-    def table(tickers, with_constituents=False):
+    def table(tickers, with_constituents=False, **kw):
         fund, cons = _fake_table(tickers)
         fund.loc["SMH", "est_rev_growth_1y_lookthru"] = np.nan  # one fund without consensus
         return fund, cons
@@ -206,3 +206,18 @@ def test_fundamentals_csv_is_written_last(tmp_path, patched, monkeypatch):
     assert (out / "fundamentals.csv.meta.json").stat().st_mtime_ns <= (
         out / "fundamentals.csv"
     ).stat().st_mtime_ns
+
+
+def test_snapshot_does_not_ask_fmp(tmp_path, monkeypatch):
+    """Snapshots keep what no source has a history of; FMP's TTM figures are not that,
+    and the tracked files must not change shape with whether a key was set that week."""
+    seen = {}
+
+    def table(tickers, with_constituents=False, **kw):
+        seen.update(kw)
+        return _fake_table(tickers, with_constituents)
+
+    monkeypatch.setattr(sn.fundamentals, "fundamentals_table", table)
+    monkeypatch.setattr(sn, "_info", lambda t: {"totalAssets": 1e9, "navPrice": 50.0})
+    sn.write_snapshot(["AAA"], out_root=tmp_path, date="2026-12-05")
+    assert seen.get("with_fmp") is False

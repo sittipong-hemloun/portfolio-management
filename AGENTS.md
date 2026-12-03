@@ -170,10 +170,11 @@ parts that are not obvious from the code:
   answers cached in `data/.cache/fmp/`, a 402 kept 30 days and never retried, foreign
   listings skipped (never looked up by root: AIR.PA is Airbus, AIR is AAR). It feeds two
   pack outputs: `fmp_ratings.csv` (`fmp_rec_*`, the `analyst_trends` measure from FMP's
-  monthly rating history since 2019; live and `--as-of`) and the TTM fill (`fmp_*` in
-  constituents.csv; `<field>_fill_wt / _med / _cov` in fundamentals.csv, FMP only where
-  yfinance has no usable figure, ROE only over a positive book; live only). yfinance
-  columns are never overwritten. Statements (`income_statement`, with `filingDate`) are
+  monthly rating history since 2019; live, and `--as-of` reading only months that ended
+  before the cutoff) and the TTM fill (`fmp_*` in constituents.csv; `<field>_fill_wt /
+  _med / _cov` in fundamentals.csv, FMP only where yfinance has no usable figure, ROE
+  only over a positive book, EV/EBITDA never for a lender yfinance left blank; live
+  only, not in `make snapshot`). yfinance columns are never overwritten. Statements (`income_statement`, with `filingDate`) are
   in the client for tests, not in the pack. No rule reads any of it.
 - `review` checks every close it uses against Nasdaq (`src/price_check.py`) and prints
   an evidence block from the pack (flows, analyst-rating change, earnings weight).

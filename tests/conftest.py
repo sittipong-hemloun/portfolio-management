@@ -50,4 +50,9 @@ def _no_local_secrets_or_caches(monkeypatch, tmp_path):
     monkeypatch.setattr(fmp, "CACHE_DIR", tmp_path / "fmp-cache")
     monkeypatch.setattr(fmp, "DEFAULT_PAUSE", 0.0)
     monkeypatch.setattr(fmp, "RETRY_WAIT", 0.0)
-    monkeypatch.setattr(fmp, "_STATE", {"disabled": False, "last_call": float("-inf")})
+    monkeypatch.setattr(fmp, "_STATE", {"disabled": False, "last_call": float("-inf"), "errors": 0})
+
+    def _no_fmp(endpoint, params, key):
+        raise ConnectionError("tests are offline")
+
+    monkeypatch.setattr(fmp, "_fetch_http", _no_fmp)

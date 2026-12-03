@@ -8,6 +8,7 @@ import pytest
 import fmp
 
 KEY = "test-key"
+REAL_FETCH_HTTP = fmp._fetch_http  # conftest replaces it with an offline stub
 
 
 class Server:
@@ -46,6 +47,8 @@ def clock(monkeypatch):
         ("7203.T", None),
         ("00916", None),
         ("SCA B", None),
+        ("6273:XTKS", None),
+        ("BRK/B", None),
         ("", None),
         (float("nan"), None),
     ],
@@ -76,6 +79,7 @@ def test_key_goes_in_a_header_never_the_url(key, monkeypatch):
         return Resp()
 
     monkeypatch.setattr(http, "get", fake_get)
+    monkeypatch.setattr(fmp, "_fetch_http", REAL_FETCH_HTTP)
     assert fmp.get("ratios-ttm", "AAPL") == [{"symbol": "AAPL"}]
     assert seen["url"] == "https://financialmodelingprep.com/stable/ratios-ttm"
     assert seen["headers"]["apikey"] == KEY
@@ -296,15 +300,17 @@ def test_pack_ratings_rolls_up_like_analyst_trends(key):
     assert smh["fmp_rec_month"] == "2026-12-01"
 
 
-def test_pack_ratings_as_of_ignores_later_months(key):
+def test_pack_ratings_as_of_uses_only_months_that_ended_before_it(key):
+    """A row dated 2026-11-01 may be revised until November ends, so a cutoff of
+    2026-11-15 reads months up to October (like FRED's release gate: late, never early)."""
     fetch, _ = _history_server()
-    cut = {s: [r for r in rows if r["date"] <= "2026-11-15"] for s, rows in HISTORY.items()}
+    cut = {s: [r for r in rows if r["date"] < "2026-11-01"] for s, rows in HISTORY.items()}
     fetch_cut, _ = _history_server(cut)
     as_of = fmp.pack_ratings(_ratings_cons(), as_of="2026-11-15", fetch=fetch)
     before = fmp.pack_ratings(_ratings_cons(), fetch=fetch_cut, cache_dir=fmp.CACHE_DIR / "cut")
     assert as_of is not None and before is not None
     pd.testing.assert_frame_equal(as_of, before)
-    assert as_of.loc["SMH", "fmp_rec_month"] == "2026-11-01"
+    assert as_of.loc["SMH", "fmp_rec_month"] == "2026-09-01"
 
 
 def test_pack_ratings_skips_foreign_listings(key):
@@ -329,3 +335,60 @@ def test_every_rating_column_has_a_legend_entry():
 
     missing = [c for c in fmp.RATING_COLS if "fmp_rec_*" not in digest._legend_for([c])]
     assert missing == []
+
+
+def test_pack_ratings_with_no_answer_at_all_is_none(key):
+    """A lapsed plan or an outage must not write a table of zero coverage."""
+
+    def gated(endpoint, params, key):
+        return 402, "Premium Query Parameter"
+
+    assert fmp.pack_ratings(_ratings_cons(), fetch=gated) is None
+
+
+def test_a_malformed_month_is_dropped(key):
+    rows = [_grades("2026-12-01", 1, 2, 3), _grades("Dec 2026", 1, 2, 3), _grades("", 1, 1, 1)]
+    got = fmp.grades_historical("NVDA", fetch=Server((200, rows)))
+    assert [r["period"] for r in got or []] == ["2026-12-01"]
+
+
+def test_a_429_after_its_retry_stops_calls_for_the_run(key, capsys):
+    server = Server((429, "Limit Reach"))
+    assert fmp.get("ratios-ttm", "AAPL", fetch=server) is None
+    assert fmp.get("ratios-ttm", "MSFT", fetch=server) is None
+    assert len(server.calls) == 2  # AAPL and its one retry; MSFT never asked
+    assert "429" in capsys.readouterr().err
+
+
+def test_network_errors_in_a_row_stop_calls_for_the_run(key, capsys):
+    calls = []
+
+    def broken(endpoint, params, key):
+        calls.append(params["symbol"])
+        raise ConnectionError("down")
+
+    for i in range(fmp.MAX_NETWORK_ERRORS + 3):
+        fmp.get("ratios-ttm", f"S{i}", fetch=broken)
+    assert len(calls) == fmp.MAX_NETWORK_ERRORS
+    assert "FMP" in capsys.readouterr().err
+
+
+def test_a_success_resets_the_network_error_count(key):
+    answers = iter([ConnectionError("x")] * (fmp.MAX_NETWORK_ERRORS - 1) + [None] * 10)
+
+    def flaky(endpoint, params, key):
+        a = next(answers)
+        if a is not None:
+            raise a
+        return 200, [{"v": 1}]
+
+    for i in range(fmp.MAX_NETWORK_ERRORS - 1):
+        fmp.get("ratios-ttm", f"E{i}", fetch=flaky)
+    assert fmp.get("ratios-ttm", "OK", fetch=flaky) == [{"v": 1}]
+    assert fmp.get("ratios-ttm", "OK2", fetch=flaky) == [{"v": 1}]
+
+
+def test_after_calls_stop_fresh_cached_answers_are_still_served(key):
+    fmp.get("ratios-ttm", "AAPL", fetch=Server((200, [{"v": 1}])))
+    fmp.get("ratios-ttm", "MSFT", fetch=Server((401, {"Error Message": "Invalid API KEY."})))
+    assert fmp.get("ratios-ttm", "AAPL", fetch=Server((200, [{"v": 2}]))) == [{"v": 1}]

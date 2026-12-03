@@ -122,7 +122,9 @@ def write_snapshot(
     out = Path(out_root or SNAPSHOT_DIR) / date
     if (out / "fundamentals.csv").exists() and not force:
         raise FileExistsError(f"snapshot {out} already exists (use --force to overwrite)")
-    fund, cons = fundamentals.fundamentals_table(tickers, with_constituents=True)
+    # no FMP: a snapshot keeps what no source has a history of, and its tracked files must
+    # not change shape with whether FMP_API_KEY was set that week
+    fund, cons = fundamentals.fundamentals_table(tickers, with_constituents=True, with_fmp=False)
     assets = etf_assets(tickers)
     snap = Snapshot(
         n_funds=len(fund),

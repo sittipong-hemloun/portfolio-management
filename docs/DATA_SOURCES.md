@@ -98,17 +98,23 @@ endpoint, paced at about 240 a minute, cached in `data/.cache/fmp/` (TTM 20 hour
 rating history a week, statements 30 days; a 402 is kept 30 days and not asked again).
 Foreign listings (`.HK`, `.AS`, `.L`, numeric codes) are skipped without a call. Without
 `FMP_API_KEY` none of this is written. No rule (`review`, `edca`) reads these columns.
+A 401, a 429 that outlasts its one retry, or five network errors in a row stop FMP calls
+for the run (`run_meta.json` `fmp_calls_stopped`); answers already cached are still used.
+After a plan change (a lapse, an upgrade), delete `data/.cache/fmp/`: its 402s are kept
+30 days. `make snapshot` does not call FMP.
 
 | Pack file | Columns | Endpoint | Point-in-time |
 |---|---|---|---|
-| `fmp_ratings.csv` | `fmp_rec_cov`, `fmp_rec_score_wt`, `fmp_rec_chg_3m_wt`, `fmp_rec_up_share`, `fmp_rec_down_share`, `fmp_rec_n`, `fmp_rec_month` — the `analyst_trends.csv` measure (Finnhub) from FMP's monthly counts, every US holding in one run | `grades-historical` (monthly since 2019-01) | yes: `--as-of` packs leave out later months, over the holdings of their fundamentals snapshot. Counts are FMP's history today, not a vintage |
+| `fmp_ratings.csv` | `fmp_rec_cov`, `fmp_rec_score_wt`, `fmp_rec_chg_3m_wt`, `fmp_rec_up_share`, `fmp_rec_down_share`, `fmp_rec_n`, `fmp_rec_month` — the `analyst_trends.csv` measure (Finnhub) from FMP's monthly counts, every US holding in one run | `grades-historical` (monthly since 2019-01) | yes, when it has a fundamentals snapshot for its holdings (the first is 2026-08-29): it reads only months that ended before the cutoff (a month's row may change until it ends). Counts are FMP's history today, not a vintage |
 | `constituents.csv` | `fmp_trail_pe`, `fmp_ps`, `fmp_pb`, `fmp_ev_ebitda`, `fmp_net_margin`, `fmp_gross_margin`; `fmp_roe` — asked only for holdings whose yfinance figure is blank or excluded as a data error | `ratios-ttm`; `key-metrics-ttm` | no: today's TTM figures, live packs only |
 | `fundamentals.csv` | `<field>_fill_wt`, `<field>_fill_med`, `<field>_fill_cov` for those seven fields — the usual roll-up with FMP standing in where yfinance has no usable value. yfinance's own columns are unchanged: `<field>_fill_cov − <field>_cov` is what FMP added | computed | no |
 
 The fill counts a currency-mismatched holding because FMP converts the statements
 (TSM P/S 12.1 on FMP, 0.37 on yfinance in the 2026-11-28 pack; SMH `ps_cov` 0.82 →
 `ps_fill_cov` 1.00). ROE is filled only over a book known to be positive: FMP reports a
-loss over negative equity as a positive ROE (RBRK +0.48). Not filled: `fwd_pe`,
+loss over negative equity as a positive ROE (RBRK +0.48). EV/EBITDA is filled only for a
+holding yfinance has no figures for at all: yfinance leaves lenders blank on purpose (KBWB,
+KRE), while FMP reports one (JPM 19.2). Not filled: `fwd_pe`,
 `rev_growth`, `earnings_growth` (no forward EPS or quarter-on-year growth on these
 endpoints). `fmp.income_statement` (quarterly rows with `filingDate`) is in the client
 for point-in-time tests; nothing in the pack reads it.
@@ -140,7 +146,7 @@ for point-in-time tests; nothing in the pack reads it.
   (`src/xbrl.py`, used by `make business-test`), or FMP statements, whose rows
   carry `filingDate` / `acceptedDate` (agent-side, or `fmp.income_statement` in code;
   not in the pack). Values are FMP's latest, not the vintage known then.
-- `fmp_ratings.csv` in an `--as-of` pack leaves out months after the cutoff, but the
+- `fmp_ratings.csv` in an `--as-of` pack reads only months that ended before the cutoff (a month's row may change until it ends), but the
   counts are FMP's history as it stands today.
 
 

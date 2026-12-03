@@ -154,3 +154,31 @@ def test_add_fmp_ttm_does_not_ask_roe_over_a_negative_book(monkeypatch):
     metrics = Recorder({})
     fu.add_fmp_ttm(cons, ratios=Recorder({}), metrics=metrics)
     assert metrics.asked == []
+
+
+def test_ev_ebitda_is_not_filled_where_yfinance_has_the_holding_and_leaves_it_blank():
+    """Banks: yfinance leaves EV/EBITDA blank on purpose (no EBITDA for a lender); FMP
+    still reports one (JPM 19.2). Only a holding yfinance has no data for, or one whose
+    value is a currency-mismatch error, takes FMP's."""
+    d = pd.DataFrame(
+        [
+            {"etf": "KBWB", "symbol": "JPM", "weight": 0.2, "ps": 2.9, "market_cap": 8e11,
+             "ev_ebitda": NAN, "fmp_ev_ebitda": 19.2},
+            {"etf": "KBWB", "symbol": "NEWCO", "weight": 0.1, "fmp_ev_ebitda": 10.0},
+            {"etf": "KBWB", "symbol": "TSM", "weight": 0.1, "ps": 0.4, "market_cap": 1e12,
+             "ev_ebitda": 5.1, "ccy_mismatch": True, "fmp_ev_ebitda": 15.7},
+        ]
+    )  # fmt: skip
+    row = fu.fund_fundamentals("KBWB", cons=d)
+    assert row["ev_ebitda_fill_cov"] == pytest.approx(0.2 / 0.4, abs=1e-3)  # NEWCO + TSM
+    want = fu._harmonic(pd.Series([10.0, 15.7]), pd.Series([0.1, 0.1]))
+    assert row["ev_ebitda_fill_wt"] == pytest.approx(want, abs=1e-4)
+
+
+def test_add_fmp_ttm_does_not_ask_a_bank_for_ev_ebitda_alone(monkeypatch):
+    monkeypatch.setenv(fmp.KEY_ENV, "test-key")
+    cons = _pack_cons()
+    cons.loc[cons.symbol == "NVDA", "ev_ebitda"] = NAN  # a lender: yfinance has it, no EV/EBITDA
+    ratios = Recorder({})
+    fu.add_fmp_ttm(cons, ratios=ratios, metrics=Recorder({}))
+    assert "NVDA" not in ratios.asked
