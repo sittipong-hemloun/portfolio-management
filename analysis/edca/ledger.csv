@@ -1,2 +1,3 @@
 buy_month,computed_on,ticker,kind,weight,signal_month,signal_return,currency,base,rule_amount,status,invest_now,held_back,fx_per_usd,price,est_shares,reserve_flow_usd,reserve_usd,actual_usd,note
 2026-11,2026-11-15,DRAM,buy,1.0,2026-10,-0.204606,THB,7500.0,7500.0,review ignored (not in the review: neither held nor targeted),7500.0,0.0,33.85,42.4,5.2256,0.0,0.0,,
+2026-12,2026-12-02,DRAM,buy,1.0,2026-11,-0.147469,THB,7500.0,7500.0,ok,7500.0,0.0,33.93,40.93,5.4005,0.0,0.0,,
