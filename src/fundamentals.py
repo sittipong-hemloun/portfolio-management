@@ -649,6 +649,20 @@ def _needs_fmp(d: pd.DataFrame, col: str) -> pd.Series:
     return d[col].isna() | (d[col].notna() & _invalid_mask(d, col))
 
 
+def _book_not_negative_in_yfinance(d: pd.DataFrame) -> pd.Series:
+    """False where yfinance shows a zero or negative book: no ROE means anything there."""
+    return ~(d["pb"] <= 0) if "pb" in d.columns else pd.Series(True, index=d.index)
+
+
+def _book_positive(d: pd.DataFrame) -> pd.Series:
+    """Book known positive: yfinance's P/B, or FMP's where yfinance has none. ROE over a
+    negative book flips sign (RBRK: a loss over negative equity, FMP ROE +0.48), which is
+    why yfinance leaves it blank and `_lookthru` drops it."""
+    yf_pb = d["pb"] if "pb" in d.columns else pd.Series(np.nan, index=d.index)
+    fmp_pb = d["fmp_pb"] if "fmp_pb" in d.columns else pd.Series(np.nan, index=d.index)
+    return (yf_pb > 0) | (yf_pb.isna() & (fmp_pb > 0))
+
+
 def add_fmp_ttm(
     cons: pd.DataFrame,
     *,
@@ -671,6 +685,7 @@ def add_fmp_ttm(
     from_ratios = [c for c in FMP_FILL if c not in _FMP_FROM_METRICS]
     need_ratios = pd.concat([_needs_fmp(out, c) for c in from_ratios], axis=1).any(axis=1)
     need_metrics = pd.concat([_needs_fmp(out, c) for c in _FMP_FROM_METRICS], axis=1).any(axis=1)
+    need_metrics &= _book_not_negative_in_yfinance(out)
     asked: dict[tuple[str, str], dict | None] = {}
     for i, raw in out["symbol"].items():
         sym = fmp.fmp_symbol(raw)
@@ -705,6 +720,8 @@ def _fill(d: pd.DataFrame) -> dict:
         yf_vals = d[col] if col in d.columns else blank
         fmp_vals = d[src] if src in d.columns else blank
         use = _needs_fmp(d, col) & fmp_vals.notna()
+        if col == "roe":
+            use &= _book_positive(d)
         filled = pd.DataFrame(
             {
                 "weight": d["weight"],

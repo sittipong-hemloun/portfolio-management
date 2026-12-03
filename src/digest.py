@@ -98,7 +98,7 @@ METRIC_LEGEND: dict[str, str] = {
     "ccy_mismatch_weight": "fund weight in listed holdings whose quote and reporting currencies differ; excluded from ps/pb/ev_ebitda",
     # yfinance blanks filled from FMP (fundamentals._fill). Before the plain prefixes so
     # column_help finds these first; the yfinance roll-ups (*_wt, *_cov) are unchanged
-    "*_fill_wt": "like *_wt, with FMP's TTM figure (fmp_* in constituents.csv) standing in where yfinance has no usable value: blank, P/E below 1, or a currency mismatch (FMP converts the statements, so a mismatched holding counts here). US holdings only; today's figures, so absent from point-in-time packs built before FMP was read",
+    "*_fill_wt": "like *_wt, with FMP's TTM figure (fmp_* in constituents.csv) standing in where yfinance has no usable value: blank, P/E below 1, or a currency mismatch (FMP converts the statements, so a mismatched holding counts here). ROE is filled only over a book known to be positive (a loss over negative equity shows as a positive ROE). US holdings only; today's figures, so absent from point-in-time packs built before FMP was read",
     "*_fill_med": "unweighted median over the same holdings as *_fill_wt",
     "*_fill_cov": "share of the LISTED holdings' weight with a valid value after the FMP fill; minus *_cov = what FMP added",
     "fwd_pe*": "forward P/E (price / forward EPS) of the holdings",

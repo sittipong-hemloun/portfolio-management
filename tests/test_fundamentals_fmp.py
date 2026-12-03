@@ -130,3 +130,27 @@ def test_fundamentals_table_fills_a_live_pack(monkeypatch):
     assert "ps_fill_wt" in fund.columns
     fund, out = fu.fundamentals_table(["SMH"], with_constituents=True, with_fmp=False)
     assert seen == [len(cons)] and "fmp_ps" not in out.columns
+
+
+def test_roe_is_not_filled_over_a_negative_book():
+    """RBRK: loss over negative equity gives FMP an ROE of +0.48. yfinance leaves it blank."""
+    d = pd.DataFrame(
+        [
+            {"etf": "IGV", "symbol": "MSFT", "weight": 0.2, "pb": 10.0, "roe": 0.3},
+            {"etf": "IGV", "symbol": "RBRK", "weight": 0.1, "pb": -46.8, "roe": NAN, "fmp_roe": 0.48},
+            {"etf": "IGV", "symbol": "NEWCO", "weight": 0.1, "pb": NAN, "roe": NAN,
+             "fmp_pb": 3.0, "fmp_roe": 0.1},
+        ]
+    )  # fmt: skip
+    row = fu.fund_fundamentals("IGV", cons=d)
+    assert row["roe_fill_cov"] == pytest.approx(0.3 / 0.4, abs=1e-3)  # MSFT + NEWCO, not RBRK
+    assert row["roe_fill_wt"] == pytest.approx((0.2 * 0.3 + 0.1 * 0.1) / 0.3, abs=1e-4)
+
+
+def test_add_fmp_ttm_does_not_ask_roe_over_a_negative_book(monkeypatch):
+    monkeypatch.setenv(fmp.KEY_ENV, "test-key")
+    cons = _pack_cons()
+    cons.loc[cons.symbol == "RIVN", "pb"] = -2.0
+    metrics = Recorder({})
+    fu.add_fmp_ttm(cons, ratios=Recorder({}), metrics=metrics)
+    assert metrics.asked == []
