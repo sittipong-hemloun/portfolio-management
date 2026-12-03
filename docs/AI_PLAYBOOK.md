@@ -42,6 +42,7 @@ Then fill the gaps in §4 from the web and MCP tools, and only then form a view.
 | What the owner's sell-on-trend rule did historically | `make rule-replay` → `data/rule_replay.md` (`ARGS="--schedule daily --cost-bps 10"`) |
 | Whether the business layer ranked fund returns (trailing growth, SEC data) | `make business-test` → `data/business_test.md` |
 | Whether consensus growth / EPS revisions ranked fund returns (DoltHub history) | `make consensus-test` → `data/consensus_test.md` |
+| Whether the change in analysts' ratings ranked fund returns (FMP history) | `make rating-test` → `data/rating_test.md` |
 | Risk of the owner's current mix | `make holdings` (prints; network) |
 | The owner's rules applied to holdings | `make review` → `data/review.md` (`MIX="IBB=50,CASH=50" ARGS="--top 15"`) |
 | Base rate for a situation | `make base-rates WHEN="close_vs_sma200<0,sma50_above_sma200==1"` (`ARGS="--tickers SMH SOXX --period max"`) |
@@ -341,6 +342,33 @@ The columns that carry the most information, and why:
   than trailing growth did. At t -0.3 over 21 periods the +-2 standard-error range of the
   3-month IC is about -0.18 to +0.14, which still contains the 0.08-0.13 of the repo's
   best price signals: "no evidence" is not "consensus does not matter". Say so whenever the business metric is used to order funds.
+- **`make rating-test`** → `data/rating_test.md`. The same point-in-time frame, but the
+  signal is the change in analysts' ratings of the holdings over about three months: FMP's
+  monthly counts (the pack's `fmp_rec_chg_3m_wt`, same arithmetic), read on the first of
+  each month from months that had ended, the newest month required to be the one just
+  ended and the comparison month 75-120 days before it. Primary at 3 months; verdict rule
+  locked in the 2026-12-03 spec before the run. First run (2026-12-03, 64 funds, first of
+  each month 2019-05 to 2026-12, about 43 scored a day; 64% of top-25 holdings US-listed,
+  96% of those with an FMP history, median weight with a change 79%; 1,325 symbols asked,
+  none failed):
+  - verdict **no evidence**: `fmp_rec_chg_3m_wt` at 3 months had rank IC +0.02 (t 0.3,
+    25 periods), halves +0.06 and -0.03. 1 month +0.01 (t 0.5); 6 months -0.08 (t -1.3,
+    12 periods); 12 months -0.09 (t -1.3, 6 periods, reported, not judged);
+  - exploratory: the upgraded share +0.05 at 3 months (t 1.0); the downgraded share -0.03
+    at 3 months (the expected sign, t -0.6) but +0.07 and +0.14 at 6 and 12 months (the
+    wrong sign); the level (`fmp_rec_score_wt`) -0.03 (t -0.5), as the research expects;
+  - net upgraded (`> 0`) vs the rest: +0.3 points a month (t 0.7), -0.2 a quarter
+    (t -0.1), -4.6 over six months (t -1.6);
+  - days with no fund scored: 2019-05 to 2019-11 (before the first N-PORT filings) and
+    2020-11, 2020-12, 2021-02, 2021-03 (FMP lacks 2020-08 to 2020-11, so no month 75-120
+    days back exists).
+  So the change in analysts' ratings of the holdings did not rank these funds in
+  2019-2026: the third business-layer signal with no evidence, after trailing and
+  consensus growth. The +-2 standard-error range of the 3-month IC is about -0.09 to
+  +0.12, which still reaches the 0.08-0.13 of the repo's best price signals, and the
+  test reads ratings a month later than the live pack does (Womack's upgrade drift lasts
+  about a month): "no evidence" is not "ratings do not matter". Say so when
+  `fmp_rec_*` or `rec_*` is quoted beside a fund.
 - **`make rule-replay`** → `data/rule_replay.md`. The trend gate alone (close above
   SMA200, no fresh death cross), decided weekly, traded one bar later, 5 bp a switch,
   cash at 0%. On 2026-11-13, 60 funds with 5+ years:

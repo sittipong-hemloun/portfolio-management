@@ -67,6 +67,7 @@ make signal-test # which pack facts ranked forward returns here -> data/signal_t
 make rule-replay # what review's trend gate did on each fund's history vs holding it
 make business-test # point-in-time test of the business layer on SEC data (trailing growth)
 make consensus-test # same test on analyst consensus growth + EPS revisions (DoltHub) -> data/consensus_test.md
+make rating-test # same test on the change in analysts' ratings (FMP, 3-month change) -> data/rating_test.md
 make edca        # this month's EDCA under config/edca.yaml (runs review first)
 make help        # every other target: collect, fundamentals, profile, macro, query,
                  # sync-db, outcomes, holdings, watch, base-rates, edca, review, snapshot,
@@ -166,6 +167,13 @@ parts that are not obvious from the code:
   spec; do not tune to it. First run (2026-11-29): no evidence (3-month IC -0.02, t -0.3),
   no better than trailing growth on the same fund-days; EPS breadth +0.07 (t 1.7,
   exploratory). Numbers: `docs/AI_PLAYBOOK.md` §1.
+- `src/rating_test.py` (FMP through `src/fmp.py`): the same test on the change in analysts'
+  ratings of the holdings (FMP monthly counts since 2019, the pack's `fmp_rec_chg_3m_wt`),
+  months that had ended only, newest month the one just ended, comparison 75-120 days
+  back (`analyst_trends.symbol_trend(max_days=)`; the pack passes none). Verdict rule
+  locked in the 2026-12-03 spec; do not tune to it. First run (2026-12-03): no evidence
+  (3-month IC +0.02, t 0.3, 25 periods; 6 and 12 months -0.08 / -0.09, t -1.3).
+  Numbers: `docs/AI_PLAYBOOK.md` §1.
 - `src/fmp.py` is the one FMP REST client (owner, 2026-12-03): key in an `apikey` header,
   answers cached in `data/.cache/fmp/`, a 402 kept 30 days and never retried, foreign
   listings skipped (never looked up by root: AIR.PA is Airbus, AIR is AAR). It feeds two
