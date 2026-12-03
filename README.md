@@ -62,6 +62,7 @@ the analyst's / Claude's job, done from the tables the code produces.
 | `src/consensus_test.py` | `make consensus-test`: each fund's past holdings (N-PORT) against the consensus revenue growth and EPS revisions of those holdings from DoltHub snapshots (from 2021-05), next to trailing growth, on the same fund-days → `data/consensus_test.md`. Locked verdict rule |
 | `src/openfigi.py` | CUSIP → US ticker through OpenFIGI's free mapping API, cached; what turns a filing's holdings into symbols |
 | `src/analyst_trends.py` | change in analysts' ratings on each fund's holdings over about three months (Finnhub, free key) → `analyst_trends.csv` in the pack |
+| `src/fmp.py` | the only FMP REST client (paid Starter, `FMP_API_KEY`): cached, a 402 never retried, US listings only. Feeds `fmp_ratings.csv` (analyst rating history per fund) and the `fmp_*` / `*_fill_*` TTM columns in `constituents.csv` / `fundamentals.csv` |
 | `src/price_check.py` | a second source for the last close (Nasdaq quote API, no key); `review` prints how many of its closes matched and warns on a mismatch |
 | `src/catalysts.py` | dated catalysts: the weight of each fund's holdings reporting earnings within 7 / 14 / 30 days (Finnhub calendar, free key) → `catalysts.csv` in the pack |
 | `src/prior.py` | the evidence prior: each fund's percentile on `prior_signals` (run.yaml) → `prior.csv` / `prior.md` in every full pack. The only ranking in the code; price history only |

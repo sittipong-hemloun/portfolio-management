@@ -166,6 +166,15 @@ parts that are not obvious from the code:
   spec; do not tune to it. First run (2026-11-29): no evidence (3-month IC -0.02, t -0.3),
   no better than trailing growth on the same fund-days; EPS breadth +0.07 (t 1.7,
   exploratory). Numbers: `docs/AI_PLAYBOOK.md` §1.
+- `src/fmp.py` is the one FMP REST client (owner, 2026-12-03): key in an `apikey` header,
+  answers cached in `data/.cache/fmp/`, a 402 kept 30 days and never retried, foreign
+  listings skipped (never looked up by root: AIR.PA is Airbus, AIR is AAR). It feeds two
+  pack outputs: `fmp_ratings.csv` (`fmp_rec_*`, the `analyst_trends` measure from FMP's
+  monthly rating history since 2019; live and `--as-of`) and the TTM fill (`fmp_*` in
+  constituents.csv; `<field>_fill_wt / _med / _cov` in fundamentals.csv, FMP only where
+  yfinance has no usable figure, ROE only over a positive book; live only). yfinance
+  columns are never overwritten. Statements (`income_statement`, with `filingDate`) are
+  in the client for tests, not in the pack. No rule reads any of it.
 - `review` checks every close it uses against Nasdaq (`src/price_check.py`) and prints
   an evidence block from the pack (flows, analyst-rating change, earnings weight).
   Both are facts beside the decision sheet: no rule reads them, and a price mismatch
@@ -253,8 +262,8 @@ pre-mortem → REPORT + picks.json). Use it for any "new picks" request.
 - **FMP is a paid Starter plan (owner, 2026-12-03)**, key `FMP_API_KEY` in `.env`.
   Claude Code and Gemini CLI use the `fmp` MCP server: `.mcp.json` and
   `.gemini/settings.json` both send the key from `.env`, so it is in no tracked file
-  (Codex has no FMP config yet). Its REST API is reachable from the venv, but no `src/` module reads
-  it yet. US listings only; batch quotes, ETF holdings, 13F, transcripts and
+  (Codex has no FMP config yet). In code, `src/fmp.py` is the one REST client (pack
+  columns it feeds: `docs/DATA_SOURCES.md` "Pack columns from FMP"). US listings only; batch quotes, ETF holdings, 13F, transcripts and
   quarterly estimates return 402. Matrix: `docs/DATA_SOURCES.md`; endpoint
   reference: `docs/FMP_API_DOCUMENT.md` (612 KB, grep it, do not read it whole).
 - **Other MCP tools (Massive, Bigdata.com, TradingView) are agent-side only**, not

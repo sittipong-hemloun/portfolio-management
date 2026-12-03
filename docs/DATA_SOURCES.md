@@ -65,8 +65,9 @@ The owner bought FMP Starter on 2026-12-03. The key is `FMP_API_KEY` in `.env`
     / `to_date` are REST's `from` / `to`. A call longer than 25 s errors: fewer
     symbols, a shorter range, a lower `limit`. Sessions expire after 15 idle minutes.
 - **REST works from the venv too:** `https://financialmodelingprep.com/stable/<endpoint>`
-  with the key in an `apikey` header (not in the URL, so it stays out of logs). No
-  `src/` module reads it yet. Endpoint reference: `docs/FMP_API_DOCUMENT.md` (612 KB:
+  with the key in an `apikey` header (not in the URL, so it stays out of logs).
+  `src/fmp.py` is the one client in code; what it puts in the pack is below
+  ([Pack columns from FMP](#pack-columns-from-fmp)). Endpoint reference: `docs/FMP_API_DOCUMENT.md` (612 KB:
   grep for the endpoint name or `**Endpoint:**`, do not read it whole).
 - **Freshness:** data runs to the last completed session (2026-12-02 when checked on
   12-03). Closes matched the 2026-11-28 pack (yfinance) for SMH and IGV on 2026-11-27.
@@ -90,13 +91,35 @@ The owner bought FMP Starter on 2026-12-03. The key is `FMP_API_KEY` in `.env`
 The pack computes its own indicators and returns: quote FMP's only for a ticker the
 pack does not cover, and say where the number came from.
 
+### Pack columns from FMP
+
+`src/fmp.py` (since 2026-12-03, owner's choice of scope): one call per US company and
+endpoint, paced at about 240 a minute, cached in `data/.cache/fmp/` (TTM 20 hours,
+rating history a week, statements 30 days; a 402 is kept 30 days and not asked again).
+Foreign listings (`.HK`, `.AS`, `.L`, numeric codes) are skipped without a call. Without
+`FMP_API_KEY` none of this is written. No rule (`review`, `edca`) reads these columns.
+
+| Pack file | Columns | Endpoint | Point-in-time |
+|---|---|---|---|
+| `fmp_ratings.csv` | `fmp_rec_cov`, `fmp_rec_score_wt`, `fmp_rec_chg_3m_wt`, `fmp_rec_up_share`, `fmp_rec_down_share`, `fmp_rec_n`, `fmp_rec_month` — the `analyst_trends.csv` measure (Finnhub) from FMP's monthly counts, every US holding in one run | `grades-historical` (monthly since 2019-01) | yes: `--as-of` packs leave out later months, over the holdings of their fundamentals snapshot. Counts are FMP's history today, not a vintage |
+| `constituents.csv` | `fmp_trail_pe`, `fmp_ps`, `fmp_pb`, `fmp_ev_ebitda`, `fmp_net_margin`, `fmp_gross_margin`; `fmp_roe` — asked only for holdings whose yfinance figure is blank or excluded as a data error | `ratios-ttm`; `key-metrics-ttm` | no: today's TTM figures, live packs only |
+| `fundamentals.csv` | `<field>_fill_wt`, `<field>_fill_med`, `<field>_fill_cov` for those seven fields — the usual roll-up with FMP standing in where yfinance has no usable value. yfinance's own columns are unchanged: `<field>_fill_cov − <field>_cov` is what FMP added | computed | no |
+
+The fill counts a currency-mismatched holding because FMP converts the statements
+(TSM P/S 12.1 on FMP, 0.37 on yfinance in the 2026-11-28 pack; SMH `ps_cov` 0.82 →
+`ps_fill_cov` 1.00). ROE is filled only over a book known to be positive: FMP reports a
+loss over negative equity as a positive ROE (RBRK +0.48). Not filled: `fwd_pe`,
+`rev_growth`, `earnings_growth` (no forward EPS or quarter-on-year growth on these
+endpoints). `fmp.income_statement` (quarterly rows with `filingDate`) is in the client
+for point-in-time tests; nothing in the pack reads it.
+
 ## Gaps & how the analyst fills them
 
 - **ETF valuation (P/E, P/B of the basket)** — yfinance ETF `.info` P/E is unreliable.
-  Pull top holdings via `fund_profile.profile()`, then read each holding's FMP
-  `key-metrics-ttm` / `ratios-ttm` (one symbol per call; batch is 402 on Starter)
-  and weight the multiples, or use WebSearch for the issuer's stated fund P/E as
-  of a date.
+  The pack's `fundamentals.csv` builds them from constituents; its `*_fill_*`
+  columns already use FMP's `ratios-ttm` / `key-metrics-ttm` where yfinance had no
+  usable figure. Beyond that, use WebSearch for the issuer's stated fund P/E as of a
+  date.
 - **Fund flows / creations-redemptions** — no API on current plans. Use WebSearch
   (etf.com, issuer flow reports, VettaFi) and label as of a date.
 - **Precise Treasury curve & CPI/PCE prints** — FMP `economics` (`treasury-rates`,
@@ -115,8 +138,10 @@ pack does not cover, and say where the number came from.
   stamp today's value onto a past date.
 - As-reported fundamentals with a reporting lag: SEC XBRL in code
   (`src/xbrl.py`, used by `make business-test`), or FMP statements, whose rows
-  carry `filingDate` / `acceptedDate` (agent-side or REST; not in `src/`). Values
-  are FMP's latest, not the vintage known then.
+  carry `filingDate` / `acceptedDate` (agent-side, or `fmp.income_statement` in code;
+  not in the pack). Values are FMP's latest, not the vintage known then.
+- `fmp_ratings.csv` in an `--as-of` pack leaves out months after the cutoff, but the
+  counts are FMP's history as it stands today.
 
 
 ## Additionally verified blocked (2026-08-29/30)

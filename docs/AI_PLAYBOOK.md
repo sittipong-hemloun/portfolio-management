@@ -111,6 +111,14 @@ P/E floor catches large unit errors (KAP.IL: KZT EPS against a USD price gave a
 forward P/E of 0.03) but **not** small ones — a CNY EPS against a USD price is
 off ~7x and can pass. Eyeball a mismatched holding's P/E before leaning on it.
 
+**FMP fill (since 2026-12-03).** `constituents.csv` also carries `fmp_*` TTM figures for
+the US holdings yfinance left blank or unusable, and `fundamentals.csv` the roll-up with
+them standing in: `<field>_fill_wt / _med / _cov` for trail_pe, ps, pb, ev_ebitda,
+net_margin, gross_margin, roe. FMP converts a foreign filer's statements, so a
+currency-mismatched holding counts there (SMH `ps_cov` 0.82, `ps_fill_cov` 1.00 on the
+2026-11-28 holdings). Quote the yfinance figure first and the `_fill_` one beside it,
+with both coverages; do not compare a `_fill_` value with an older pack's plain one.
+
 **How much of the fund the numbers describe** changed on 2026-11-14: with
 `ALPHAVANTAGE_API_KEY` set the roll-up reads the heaviest 25 holdings
 (`lookthru_max_holdings`) instead of yfinance's ten. `weight_covered` went from
@@ -437,7 +445,7 @@ This is the important section. Do not silently omit these — state them.
 | **Inflation Breakevens / Fed Funds / M2 / Credit Spread** | Resolved via FRED (`src/fred.py`). | Official FRED series are included directly in `make macro` and `macro.csv` (DFF, M2SL, T10YIE, T5YIE, STLFSI4, BAMLH0A0HYM2). **In `--as-of` packs:** observations are held back until their release lag has passed (`fred_release_lag_bdays`), but values are the latest revision, not the vintage known on that date. For headline CPI/PCE point prints and FOMC calendar, use WebSearch or FMP `economics`. |
 | **Real-time / latest quote** | yfinance daily bars can lag a session. | **Massive** `/v2/aggs/ticker/{T}/range/1/day/{from}/{to}` is authoritative and has been a full day ahead of yfinance. Always cross-check the last close before quoting a price. |
 | **Dated catalysts** | Earnings dates in code since 2026-11-14: `catalysts.csv` in the pack (Finnhub calendar, `FINNHUB_API_KEY`) gives, per fund, the weight of its holdings reporting within 7 / 14 / 30 days and the first names with dates. Only holdings in `constituents.csv`, US listings; the calendar does not say whether a date is confirmed. Nothing else is covered (FDA dates, FOMC, product events). | `catalysts.csv` for earnings; WebSearch for the rest. Demand a *date* — "strong secular demand" is not a catalyst. |
-| **Analyst rating direction** | `analyst_trends.csv` in the pack (Finnhub `stock/recommendation`): per fund, the weighted change in its holdings' mean rating over about three months (`rec_chg_3m_wt`), the shares upgraded / downgraded, and `rec_cov` (weight described). The cache fills over several runs (300 new companies a run). | Read the change with `rec_cov` beside it; the level (`rec_score_wt`) is not a signal (Womack 1996; Jegadeesh et al. 2004). |
+| **Analyst rating direction** | `analyst_trends.csv` in the pack (Finnhub `stock/recommendation`): per fund, the weighted change in its holdings' mean rating over about three months (`rec_chg_3m_wt`), the shares upgraded / downgraded, and `rec_cov` (weight described). The cache fills over several runs (300 new companies a run). Since 2026-12-03 also `fmp_ratings.csv` (`fmp_rec_*`): the same measure from FMP's monthly counts, every US holding in one run, and in `--as-of` packs too (months after the cutoff left out; the counts are FMP's history today). The two vendors count analysts differently. | Read the change with `rec_cov` / `fmp_rec_cov` beside it; compare the two sources' directions, not their levels; the level (`rec_score_wt`) is not a signal (Womack 1996; Jegadeesh et al. 2004). Whether the change ranked funds here is untested. |
 
 ### MCP tool status (verified 2026-08-29/30 — re-verify if a call fails)
 
