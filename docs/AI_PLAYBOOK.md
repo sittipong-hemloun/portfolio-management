@@ -368,7 +368,8 @@ The columns that carry the most information, and why:
   +0.12, which still reaches the 0.08-0.13 of the repo's best price signals, and the
   test reads ratings a month later than the live pack does (Womack's upgrade drift lasts
   about a month): "no evidence" is not "ratings do not matter". Say so when
-  `fmp_rec_*` or `rec_*` is quoted beside a fund.
+  `fmp_rec_*` is quoted beside a fund; Finnhub's `rec_*` is the same idea from another
+  source and was not tested directly.
 - **`make rule-replay`** → `data/rule_replay.md`. The trend gate alone (close above
   SMA200, no fresh death cross), decided weekly, traded one bar later, 5 bp a switch,
   cash at 0%. On 2026-11-13, 60 funds with 5+ years:
