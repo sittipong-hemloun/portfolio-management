@@ -96,6 +96,11 @@ METRIC_LEGEND: dict[str, str] = {
     "rec_*": "analyst_trends.csv: analysts' ratings on the fund's holdings, 5 = strong buy .. 1 = strong sell. chg_3m_wt = weighted change over ~3 months (the signal), up/down_share = weight upgraded / downgraded, score_wt = level (context only), cov = weight described, n = holdings with a rating",
     "fmp_rec_*": "fmp_ratings.csv: the rec_* measure from FMP's monthly analyst rating counts (grades-historical), US holdings only, every one in one run; fmp_rec_month = newest month used. A point-in-time pack leaves out months after its cutoff; the counts are FMP's history as it stands today, not a vintage. Finnhub (rec_*) and FMP count analysts differently: compare directions, not levels",
     "ccy_mismatch_weight": "fund weight in listed holdings whose quote and reporting currencies differ; excluded from ps/pb/ev_ebitda",
+    # yfinance blanks filled from FMP (fundamentals._fill). Before the plain prefixes so
+    # column_help finds these first; the yfinance roll-ups (*_wt, *_cov) are unchanged
+    "*_fill_wt": "like *_wt, with FMP's TTM figure (fmp_* in constituents.csv) standing in where yfinance has no usable value: blank, P/E below 1, or a currency mismatch (FMP converts the statements, so a mismatched holding counts here). US holdings only; today's figures, so absent from point-in-time packs built before FMP was read",
+    "*_fill_med": "unweighted median over the same holdings as *_fill_wt",
+    "*_fill_cov": "share of the LISTED holdings' weight with a valid value after the FMP fill; minus *_cov = what FMP added",
     "fwd_pe*": "forward P/E (price / forward EPS) of the holdings",
     "trail_pe*": "trailing P/E (price / TTM EPS) of the holdings",
     "pb*": "price / book of the holdings",
@@ -143,6 +148,7 @@ METRIC_LEGEND: dict[str, str] = {
     "currency": "holding quote currency",
     "financial_currency": "holding reporting currency",
     "ccy_mismatch": "boolean: currency != financial_currency",
+    "fmp_*": "constituents.csv: the holding's trailing-twelve-month figure from FMP (fmp_trail_pe, fmp_ps, fmp_pb, fmp_ev_ebitda as multiples; fmp_net_margin, fmp_gross_margin, fmp_roe as decimals), today. Asked only for US holdings where yfinance has no usable value in that endpoint's fields, so blank for most rows; FMP converts a foreign filer's statements to the quote currency",
 }
 
 

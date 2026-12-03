@@ -26,10 +26,12 @@ reported explicitly so you can see how much of the fund the numbers describe.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import threading as _threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
 from concurrent.futures import as_completed as _as_completed
 from functools import partial
@@ -623,6 +625,99 @@ def _estimates(d: pd.DataFrame) -> dict:
     return out
 
 
+# yfinance column -> the FMP TTM column that fills it where yfinance has no usable value
+# (fmp.RATIOS_TTM_FIELDS / KEY_METRICS_TTM_FIELDS). Never fwd_pe, rev_growth or
+# earnings_growth: FMP's TTM endpoints carry no forward EPS or quarter-on-year growth.
+FMP_FILL = {
+    "trail_pe": "fmp_trail_pe",
+    "ps": "fmp_ps",
+    "pb": "fmp_pb",
+    "ev_ebitda": "fmp_ev_ebitda",
+    "net_margin": "fmp_net_margin",
+    "gross_margin": "fmp_gross_margin",
+    "roe": "fmp_roe",
+}
+_FMP_FROM_METRICS = ("roe",)  # key-metrics-ttm; the rest come from ratios-ttm
+
+
+def _needs_fmp(d: pd.DataFrame, col: str) -> pd.Series:
+    """Rows where yfinance has no usable `col`: blank, or excluded as a data error (a P/E
+    below 1, a currency mismatch for ps/pb/ev_ebitda). A loss-maker's negative value is
+    usable; it is counted in `<col>_nonpos`, not filled."""
+    if col not in d.columns:
+        return pd.Series(True, index=d.index)
+    return d[col].isna() | (d[col].notna() & _invalid_mask(d, col))
+
+
+def add_fmp_ttm(
+    cons: pd.DataFrame,
+    *,
+    ratios: Callable[[str], dict | None] | None = None,
+    metrics: Callable[[str], dict | None] | None = None,
+) -> pd.DataFrame:
+    """`cons` with the FMP_FILL columns added, asked only for the US holdings that need
+    them (one call per company and endpoint, cached by `fmp`). Today's figures only.
+    Without FMP_API_KEY `cons` comes back unchanged. FMP converts a foreign filer's
+    statements to the quote currency, so its P/S stands where yfinance's mixes two."""
+    import fmp  # here, not at the top: fmp imports _num from this module
+
+    if cons.empty or not os.environ.get(fmp.KEY_ENV):
+        return cons
+    ratios = ratios or fmp.ratios_ttm
+    metrics = metrics or fmp.key_metrics_ttm
+    out = cons.copy()
+    for col in FMP_FILL.values():
+        out[col] = np.nan
+    from_ratios = [c for c in FMP_FILL if c not in _FMP_FROM_METRICS]
+    need_ratios = pd.concat([_needs_fmp(out, c) for c in from_ratios], axis=1).any(axis=1)
+    need_metrics = pd.concat([_needs_fmp(out, c) for c in _FMP_FROM_METRICS], axis=1).any(axis=1)
+    asked: dict[tuple[str, str], dict | None] = {}
+    for i, raw in out["symbol"].items():
+        sym = fmp.fmp_symbol(raw)
+        if sym is None:
+            continue
+        for name, fetch, needed in (
+            ("ratios", ratios, need_ratios),
+            ("metrics", metrics, need_metrics),
+        ):
+            if not needed[i]:
+                continue
+            if (name, sym) not in asked:
+                asked[(name, sym)] = fetch(sym)
+            for col, v in (asked[(name, sym)] or {}).items():
+                if col in out.columns:
+                    out.at[i, col] = v
+    return out
+
+
+def _fill(d: pd.DataFrame) -> dict:
+    """`<col>_fill_wt / _med / _cov`: the `_rollup` of each FMP_FILL column with FMP's
+    value standing in where yfinance has none usable. yfinance's own columns stay as
+    they are; comparing `<col>_cov` with `<col>_fill_cov` shows what FMP added."""
+    out: dict[str, float] = {}
+    mism = (
+        d["ccy_mismatch"].fillna(False).astype(bool)
+        if "ccy_mismatch" in d.columns
+        else pd.Series(False, index=d.index)
+    )
+    blank = pd.Series(np.nan, index=d.index)
+    for col, src in FMP_FILL.items():  # every column, so the fund table keeps one shape
+        yf_vals = d[col] if col in d.columns else blank
+        fmp_vals = d[src] if src in d.columns else blank
+        use = _needs_fmp(d, col) & fmp_vals.notna()
+        filled = pd.DataFrame(
+            {
+                "weight": d["weight"],
+                col: yf_vals.where(~use, fmp_vals).astype(float),
+                "ccy_mismatch": mism & ~use,
+            }
+        )
+        r = _rollup(filled, col)
+        for part in ("wt", "med", "cov"):
+            out[f"{col}_fill_{part}"] = r[f"{col}_{part}"]
+    return out
+
+
 def fund_fundamentals(ticker: str, cons: pd.DataFrame | None = None) -> dict:
     """Roll a fund's constituent fundamentals up to fund level. Facts only."""
     if cons is None:
@@ -659,6 +754,8 @@ def fund_fundamentals(ticker: str, cons: pd.DataFrame | None = None) -> dict:
         out.update(_rollup(d, col))
     out.update(_lookthru(d))
     out.update(_estimates(d))
+    if any(c in d.columns for c in FMP_FILL.values()):
+        out.update(_fill(d))
 
     # Share of the basket that actually earns money — the single most useful
     # quality read for a thematic fund, and invisible in any headline multiple.
@@ -748,11 +845,14 @@ def fundamentals_table(
     as_of: str | None = None,
     max_workers: int = 6,
     runs_dir: Path | str | None = None,
+    with_fmp: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame] | pd.DataFrame:
     """Fund-level fundamentals for several ETFs. Rows sorted by ticker (no ranking).
 
     When `as_of` is provided, loads true point-in-time metrics from the closest
     historical snapshot (run_date <= as_of), preventing look-ahead bias.
+    A live run also asks FMP for the holdings yfinance left without a usable figure
+    (`add_fmp_ttm`; needs FMP_API_KEY, `with_fmp=False` skips it).
     """
     if as_of is not None:
         snapshot = load_snapshot(as_of, runs_dir=runs_dir)
@@ -805,6 +905,8 @@ def fundamentals_table(
 
     valid_cons = [c for c in cons_list if not c.empty]
     cons = pd.concat(valid_cons, ignore_index=True) if valid_cons else pd.DataFrame()
+    if with_fmp:
+        cons = add_fmp_ttm(cons)
     rows = [fund_fundamentals(t, cons=cons) for t in tickers]
     df = pd.DataFrame(rows).set_index("etf").sort_index()
     return (df, cons) if with_constituents else df
