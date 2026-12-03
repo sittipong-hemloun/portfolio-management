@@ -19,5 +19,6 @@ analysis/runs/**/prior.csv
 analysis/runs/**/prior.md
 analysis/runs/**/catalysts.csv
 analysis/runs/**/analyst_trends.csv
+analysis/runs/**/fmp_ratings.csv
 analysis/runs/**/flows.csv
 analysis/runs/**/README.md

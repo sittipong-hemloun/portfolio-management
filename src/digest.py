@@ -94,6 +94,7 @@ METRIC_LEGEND: dict[str, str] = {
     "net_assets_usd": "flows.csv: the fund's net assets at the filing's quarter end",
     "n_holdings_filed": "flows.csv: positions listed in the filing (all asset types)",
     "rec_*": "analyst_trends.csv: analysts' ratings on the fund's holdings, 5 = strong buy .. 1 = strong sell. chg_3m_wt = weighted change over ~3 months (the signal), up/down_share = weight upgraded / downgraded, score_wt = level (context only), cov = weight described, n = holdings with a rating",
+    "fmp_rec_*": "fmp_ratings.csv: the rec_* measure from FMP's monthly analyst rating counts (grades-historical), US holdings only, every one in one run; fmp_rec_month = newest month used. A point-in-time pack leaves out months after its cutoff; the counts are FMP's history as it stands today, not a vintage. Finnhub (rec_*) and FMP count analysts differently: compare directions, not levels",
     "ccy_mismatch_weight": "fund weight in listed holdings whose quote and reporting currencies differ; excluded from ps/pb/ev_ebitda",
     "fwd_pe*": "forward P/E (price / forward EPS) of the holdings",
     "trail_pe*": "trailing P/E (price / TTM EPS) of the holdings",

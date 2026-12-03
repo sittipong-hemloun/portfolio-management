@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pandas as pd
 import pytest
 
 import fmp
@@ -231,3 +232,100 @@ def test_income_statement_asks_for_the_period_and_keeps_filing_dates(key):
     rows = fmp.income_statement("NVDA", period="quarter", limit=8, fetch=server)
     assert rows is not None and rows[0]["filingDate"] == "2026-08-27"
     assert server.calls[0][1] == {"symbol": "NVDA", "period": "quarter", "limit": 8}
+
+
+# ---- pack_ratings: analyst rating history rolled up per fund
+
+
+def _grades(date, strong_buy, buy, hold, sell=0, strong_sell=0):
+    return {
+        "date": date,
+        "analystRatingsStrongBuy": strong_buy,
+        "analystRatingsBuy": buy,
+        "analystRatingsHold": hold,
+        "analystRatingsSell": sell,
+        "analystRatingsStrongSell": strong_sell,
+    }
+
+
+HISTORY = {  # newest first, as FMP returns
+    "NVDA": [
+        _grades("2026-12-01", 10, 39, 12, 2),
+        _grades("2026-11-01", 9, 38, 14, 2),
+        _grades("2026-09-01", 8, 35, 18, 2),
+        _grades("2026-08-01", 8, 30, 20, 3),
+    ],
+    "TSM": [
+        _grades("2026-12-01", 5, 12, 2),
+        _grades("2026-11-01", 5, 11, 3),
+        _grades("2026-09-01", 4, 10, 5),
+        _grades("2026-08-01", 4, 9, 6),
+    ],
+    "AIR": [_grades("2026-12-01", 0, 0, 0, 5, 5)],  # AAR Corp, not Airbus
+}
+
+
+def _history_server(history=HISTORY):
+    calls: list[str] = []
+
+    def fetch(endpoint, params, key):
+        assert endpoint == "grades-historical"
+        calls.append(params["symbol"])
+        return 200, history.get(params["symbol"], [])
+
+    return fetch, calls
+
+
+def _ratings_cons():
+    return pd.DataFrame(
+        {"etf": ["SMH", "SMH", "XAR"], "symbol": ["NVDA", "TSM", "AIR.PA"], "weight": [0.2, 0.1, 0.05]}
+    )  # fmt: skip
+
+
+def test_pack_ratings_rolls_up_like_analyst_trends(key):
+    import analyst_trends as at
+
+    fetch, _ = _history_server()
+    got = fmp.pack_ratings(_ratings_cons(), fetch=fetch)
+    assert got is not None and list(got.columns) == fmp.RATING_COLS
+    trends = {s: at.symbol_trend(fmp.grades_historical(s, fetch=fetch)) for s in ("NVDA", "TSM")}
+    want = at.fund_trends(_ratings_cons().iloc[:2], trends).loc["SMH"]
+    smh = got.loc["SMH"]
+    for col in at.TREND_COLS:
+        assert smh[f"fmp_{col}"] == pytest.approx(want[col]), col
+    assert smh["fmp_rec_month"] == "2026-12-01"
+
+
+def test_pack_ratings_as_of_ignores_later_months(key):
+    fetch, _ = _history_server()
+    cut = {s: [r for r in rows if r["date"] <= "2026-11-15"] for s, rows in HISTORY.items()}
+    fetch_cut, _ = _history_server(cut)
+    as_of = fmp.pack_ratings(_ratings_cons(), as_of="2026-11-15", fetch=fetch)
+    before = fmp.pack_ratings(_ratings_cons(), fetch=fetch_cut, cache_dir=fmp.CACHE_DIR / "cut")
+    assert as_of is not None and before is not None
+    pd.testing.assert_frame_equal(as_of, before)
+    assert as_of.loc["SMH", "fmp_rec_month"] == "2026-11-01"
+
+
+def test_pack_ratings_skips_foreign_listings(key):
+    fetch, calls = _history_server()
+    got = fmp.pack_ratings(_ratings_cons(), fetch=fetch)
+    assert "AIR" not in calls and sorted(calls) == ["NVDA", "TSM"]
+    assert got is not None
+    assert got.loc["XAR", "fmp_rec_n"] == 0 and got.loc["XAR", "fmp_rec_cov"] == 0
+
+
+def test_pack_ratings_without_a_key_or_holdings_is_none(monkeypatch):
+    fetch, calls = _history_server()
+    assert fmp.pack_ratings(_ratings_cons(), fetch=fetch) is None
+    monkeypatch.setenv(fmp.KEY_ENV, KEY)
+    assert fmp.pack_ratings(pd.DataFrame(), fetch=fetch) is None
+    assert fmp.pack_ratings(None, fetch=fetch) is None
+    assert calls == []
+
+
+def test_every_rating_column_has_a_legend_entry():
+    import digest
+
+    missing = [c for c in fmp.RATING_COLS if "fmp_rec_*" not in digest._legend_for([c])]
+    assert missing == []

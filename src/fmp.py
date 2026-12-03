@@ -34,6 +34,8 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+import pandas as pd
+
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "src"))
 sys.path.insert(0, str(_ROOT / "config"))
@@ -252,3 +254,56 @@ def income_statement(
     and `acceptedDate`. Values are FMP's latest, not the vintage known on the filing
     date. For point-in-time tests; nothing in the pack reads it."""
     return get("income-statement", symbol, params={"period": period, "limit": limit}, **kw)
+
+
+# ---- the pack's use of grades-historical: fmp_ratings.csv
+
+RATING_COLS = [
+    "fmp_rec_cov",
+    "fmp_rec_score_wt",
+    "fmp_rec_chg_3m_wt",
+    "fmp_rec_up_share",
+    "fmp_rec_down_share",
+    "fmp_rec_n",
+    "fmp_rec_month",
+]
+
+
+def pack_ratings(
+    constituents: pd.DataFrame | None,
+    *,
+    as_of: str | None = None,
+    cache_dir: Path | str | None = None,
+    fetch: Fetch | None = None,
+) -> pd.DataFrame | None:
+    """Per fund, the direction of analyst opinion on its US holdings, from FMP's monthly
+    rating counts: the same figures as `analyst_trends` (Finnhub), prefixed `fmp_`, plus
+    `fmp_rec_month`, the newest month used. None without a key or holdings.
+
+    With `as_of`, months after that date are left out. The counts are FMP's history as
+    it stands today, not a vintage, and the holdings are whatever `constituents` says
+    (an --as-of pack passes its snapshot's). One call per US company, cached a week.
+    """
+    import analyst_trends as at
+
+    if not os.environ.get(KEY_ENV) or constituents is None or constituents.empty:
+        return None
+    us = constituents.assign(symbol=constituents["symbol"].map(lambda s: fmp_symbol(s) or ""))
+    trends: dict[str, dict | None] = {}
+    for sym in dict.fromkeys(s for s in us["symbol"] if s):
+        rows = grades_historical(sym, cache_dir=cache_dir, fetch=fetch)
+        if rows is None:
+            continue
+        if as_of is not None:
+            rows = [r for r in rows if r["period"] <= as_of]
+        trends[at.root(sym)] = at.symbol_trend(rows)
+    table = at.fund_trends(us, trends).add_prefix("fmp_")
+    months = {
+        etf: max(
+            (t["period"] for s in part["symbol"] if (t := trends.get(at.root(s))) and s),
+            default=None,
+        )
+        for etf, part in us.groupby("etf", sort=False)
+    }
+    table["fmp_rec_month"] = pd.Series(months)
+    return table[RATING_COLS]

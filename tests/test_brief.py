@@ -340,3 +340,39 @@ def test_a_point_in_time_pack_carries_no_flows_or_trends(tmp_path, monkeypatch):
     monkeypatch.setattr(brief.edgar, "pack_flows", lambda ticks: pytest.fail("not for a past date"))
     out = brief.build(["AAA"], outdir=tmp_path / "p", as_of="2026-06-30", with_fundamentals=False)
     assert not (out / "flows.csv").exists()
+
+
+def test_build_writes_fmp_ratings_live_and_as_of(tmp_path, monkeypatch):
+    """The rating history has months, so a point-in-time pack gets it too, cut at as_of."""
+    import fundamentals as fu
+
+    facts = pd.DataFrame([{"ticker": "AAA", "close": 10.0}]).set_index("ticker")
+    macro_snap = pd.DataFrame([{"proxy": "^TNX", "last": 4.2}]).set_index("proxy")
+    fund = pd.DataFrame([{"etf": "AAA", "weight_covered": 0.5}]).set_index("etf")
+    cons = pd.DataFrame([{"etf": "AAA", "symbol": "NVDA", "weight": 0.2}])
+    monkeypatch.setattr(brief.collect, "collect_watchlist", lambda *a, **k: facts)
+    monkeypatch.setattr(brief.macro, "snapshot", lambda **k: macro_snap)
+    monkeypatch.setattr(brief, "ranking_universe", lambda: ["AAA"])
+    monkeypatch.setattr(fu, "fundamentals_table", lambda ticks, **k: (fund, cons))
+    monkeypatch.setattr(fu, "find_snapshot_date", lambda as_of: "2026-06-01")
+    seen = []
+
+    def ratings(c, as_of=None):
+        seen.append(as_of)
+        idx = pd.Index(["AAA"], name="etf")
+        return pd.DataFrame({"fmp_rec_chg_3m_wt": [0.2]}, index=idx) if c is cons else None
+
+    monkeypatch.setattr(brief.fmp, "pack_ratings", ratings)
+
+    out = brief.build(["AAA"], outdir=tmp_path / "live")
+    table = pd.read_csv(out / "fmp_ratings.csv", index_col="etf")
+    assert table.loc["AAA", "fmp_rec_chg_3m_wt"] == 0.2
+    assert "fmp_ratings.csv" in brief.GENERATED_FILES
+    assert json.loads((out / "run_meta.json").read_text())["fmp_key_present"] is False
+
+    out = brief.build(["AAA"], as_of="2026-06-30", outdir=tmp_path / "asof")
+    assert (out / "fmp_ratings.csv").exists() and seen == [None, "2026-06-30"]
+
+    monkeypatch.setattr(brief.fmp, "pack_ratings", lambda c, as_of=None: None)  # no key
+    out = brief.build(["AAA"], outdir=tmp_path / "without")
+    assert not (out / "fmp_ratings.csv").exists()
