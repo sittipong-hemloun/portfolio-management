@@ -16,7 +16,7 @@ N_IND, N_MONTHS = 8, 10
 
 
 def _daily(cols: list[str], rng: np.random.Generator) -> pd.DataFrame:
-    idx = pd.bdate_range("2000-01-03", periods=21 * N_MONTHS + 20)
+    idx = pd.bdate_range("2000-01-03", "2000-10-31")
     return pd.DataFrame(rng.normal(0, 0.01, (len(idx), len(cols))), index=idx, columns=cols)
 
 
@@ -55,7 +55,7 @@ def _kf(rng_seed: int = 0) -> kfrench.KFData:
 
 def _levels(rng_seed: int = 1) -> dict[str, pd.Series]:
     rng = np.random.default_rng(rng_seed)
-    idx = pd.bdate_range("2000-01-03", periods=21 * N_MONTHS + 20)
+    idx = pd.bdate_range("2000-01-03", "2000-10-31")
     base = pd.Series(100 * np.exp(np.cumsum(rng.normal(0, 0.01, len(idx)))), index=idx)
     return {"ndx": base, "ndx_second": base.copy(), "qqq": base * 0.5, "qqq_second": base * 0.5}
 
@@ -165,3 +165,28 @@ def test_gate_warns_on_daily_move_over_40pct_without_abort() -> None:
     kf = kfrench.KFData(**{**kf.__dict__, "ind49_d": d, "ind49_m": m})
     lines = _run(kf, dict(_levels()))
     assert any("40%" in ln and "I0" in ln for ln in lines)
+
+
+def test_second_source_ignores_partial_last_month() -> None:
+    lv: dict[str, pd.Series | None] = dict(_levels())
+    sec = lv["qqq_second"].iloc[:-1].copy()  # type: ignore[union-attr]
+    first = lv["qqq"].copy()  # type: ignore[union-attr]
+    first.iloc[-1] *= 1.05  # big move on the final day the other series lacks
+    # end both mid-month so the last month is partial in the shorter series
+    cut = pd.Timestamp("2000-10-18")
+    lv["qqq"] = first.loc[: cut + pd.Timedelta(days=1)]
+    lv["qqq_second"] = sec.loc[:cut]
+    lv["qqq"].iloc[-1] *= 1.05  # type: ignore[union-attr]
+    _run(_kf(), lv)
+
+
+def test_second_source_never_spans_a_missing_month() -> None:
+    lv: dict[str, pd.Series | None] = dict(_levels())
+    sec = lv["ndx_second"].copy()  # type: ignore[union-attr]
+    sec = sec[sec.index.month != 5]
+    sec.loc["2000-06-01":] *= 1.02  # a 2% level shift: only a return spanning the gap shows it
+    lv["ndx_second"] = sec
+    _run(_kf(), lv)
+    assert "2000-05-31" not in bd._monthly_returns(sec).index
+    assert "2000-06-30" not in bd._monthly_returns(sec).index
+    assert "2000-07-31" in bd._monthly_returns(sec).index

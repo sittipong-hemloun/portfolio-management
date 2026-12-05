@@ -42,8 +42,23 @@ def compound_monthly(daily: pd.DataFrame) -> pd.DataFrame:
 
 
 def _monthly_returns(level: pd.Series) -> pd.Series:
+    """Month-end to month-end returns between consecutive COMPLETE calendar months only.
+
+    The series' last month counts only if its last observation is on or after that month's
+    last business day; a return never spans a missing month.
+    """
     level = level.dropna()
-    return level.groupby(_month_end(pd.DatetimeIndex(level.index))).last().pct_change().dropna()
+    if level.empty:
+        return pd.Series(dtype=float)
+    last = level.groupby(_month_end(pd.DatetimeIndex(level.index))).last()
+    last_day = pd.Timestamp(level.index[-1])
+    final_month = last_day + pd.offsets.MonthEnd(0)
+    if last_day < pd.offsets.BMonthEnd().rollback(final_month):
+        last = last.drop(final_month)
+    prev_ok = pd.Series(last.index, index=last.index).shift(1) == (
+        last.index - pd.offsets.MonthEnd(1)
+    )
+    return last.pct_change()[prev_ok].dropna()
 
 
 def _check_levels(kf: KFData, series: dict[str, pd.Series | None]) -> None:
