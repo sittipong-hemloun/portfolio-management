@@ -650,18 +650,91 @@ def test_signal_panel_truncation_equivalence() -> None:
     firms = pd.DataFrame(
         15.0, index=pd.date_range("2017-01-31", "2020-12-31", freq="ME"), columns=["a", "b"]
     )
+    size = firms * pd.DataFrame(
+        np.arange(len(firms))[:, None] + np.array([[1.0, 2.0]]),
+        index=firms.index,
+        columns=["a", "b"],
+    )
     me = _month_ends(days)
-    full = bd.build_signal_panel(daily, firms, me)
-    signals = ("me_level", "hi365", "rv_month", "vol182", "firms", "alive", "month_ok")
+    full = bd.build_signal_panel(daily, firms, me, size)
+    signals = (
+        "me_level", "hi365", "rv_month", "vol182", "firms", "alive", "month_ok", "size",
+        "me_day_pos",
+    )  # fmt: skip
     for when in ("2017-11-30", "2019-09-30", "2019-12-31"):
         t = int(np.flatnonzero(me == pd.Timestamp(when))[0])
-        part = bd.build_signal_panel(daily.loc[: me[t]], firms, me[: t + 1])
+        part = bd.build_signal_panel(daily.loc[: me[t]], firms, me[: t + 1], size)
         for field in signals:
             np.testing.assert_array_equal(
                 getattr(part, field), getattr(full, field)[: t + 1], err_msg=f"{field} {when}"
             )
+        # daily rows up to month-end t (ruling R8): the same returns on the same days
+        assert part.daily_ret is not None and full.daily_ret is not None
+        assert part.days is not None and full.days is not None and full.me_day_pos is not None
+        d = int(full.me_day_pos[t]) + 1
+        np.testing.assert_array_equal(part.daily_ret, full.daily_ret[:d])
+        assert part.days.equals(full.days[:d])
         # a fill lies after its month-end: only fills up to month-end t exist in `part`
         np.testing.assert_array_equal(part.fill_level[:t], full.fill_level[:t])
         np.testing.assert_array_equal(part.month_ret[: t - 1], full.month_ret[: t - 1])
         assert part.fills is not None and full.fills is not None
         assert part.fills[:t].equals(full.fills[:t])
+
+
+def test_signal_panel_keeps_daily_returns_and_their_calendar() -> None:
+    """Ruling R8: the panel carries the daily returns, their dates and each month-end's row,
+    so a rule can form a sleeve's daily series over a calendar-day window."""
+    wk = pd.bdate_range("2017-01-02", "2019-12-31")
+    days = _wednesdays_dropped(wk, "2018-07-01", "2018-12-31")
+    daily = pd.DataFrame(
+        np.random.default_rng(5).normal(0, 0.01, (len(days), 2)), index=days, columns=["a", "b"]
+    )
+    daily.loc[:"2017-03-15", "b"] = np.nan
+    me = _month_ends(days)
+    p = bd.build_signal_panel(daily, None, me)
+    assert p.daily_ret is not None and p.days is not None and p.me_day_pos is not None
+    np.testing.assert_array_equal(p.daily_ret, daily.to_numpy())
+    assert p.days.equals(days)
+    np.testing.assert_array_equal(p.days[p.me_day_pos], me)
+    t = int(np.flatnonzero(me == pd.Timestamp("2018-12-31"))[0])
+    for span, n_days in (("182D", 182), ("365D", 365)):
+        rows = p.window_rows(t, span)
+        inside = (days > me[t] - pd.Timedelta(days=n_days)) & (days <= me[t])
+        np.testing.assert_array_equal(np.arange(len(days))[rows], np.flatnonzero(inside))
+    assert p.window_rows(t, "365D").stop == p.me_day_pos[t] + 1
+    # the panel's own vol182 is the SD over the 182-day rows, annualized by the 365-day rows
+    rows, year = p.window_rows(t, "182D"), p.window_rows(t, "365D")
+    n_year = year.stop - year.start
+    assert p.vol182[t, 0] == pytest.approx(daily["a"].to_numpy()[rows].std(ddof=1) * n_year**0.5)
+
+
+def test_signal_panel_size_is_firm_size_times_firms_for_kf49_only() -> None:
+    """Ruling R13: size = KF49 Average Firm Size x Number of Firms by calendar month; NaN on
+    every other column."""
+    kf = _long_kf("1984-01-02", "1993-09-30")
+    months = kf.firms49_m.index
+    avg = pd.DataFrame(
+        np.arange(len(months))[:, None] + np.array([[1.0, 2.0, 3.0]]),
+        index=months,
+        columns=kf.firms49_m.columns,
+    )
+    firms = kf.firms49_m.copy()
+    firms["Chips"] = 12.0
+    kf = kfrench.KFData(**{**kf.__dict__, "size49_m": avg, "firms49_m": firms})
+    cfg = {
+        **CFG,
+        "qqq_splice": "1990-03-12",
+        "design": {"first_start": "1985-11", "outcome_end": "1993-06"},
+    }
+    bed = bd.build_design_bed(kf, _closes(), cfg)
+    p = bed.panel
+    assert p.size is not None and p.size.shape == p.me_level.shape
+    want = (avg * firms).to_numpy()
+    rows = np.searchsorted(pd.DatetimeIndex(months).to_period("M"), p.month_ends.to_period("M"))
+    np.testing.assert_allclose(p.size[:, :3], want[rows])
+    assert np.isnan(p.size[:, 3:]).all()  # kf10, B, M, RF
+    # a hand-made panel without sizes reads as all-NaN, not as a crash
+    q = bd.build_signal_panel(
+        _panel_daily(), None, _month_ends(pd.DatetimeIndex(_panel_daily().index))
+    )
+    assert q.size is not None and np.isnan(q.size).all()

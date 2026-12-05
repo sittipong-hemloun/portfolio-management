@@ -349,6 +349,14 @@ class SignalPanel:
     - `alive`: has a level and reports a return on the month-end day
     - `month_ok`: month t is complete (level at t-1, no missing day in the month, alive)
     - `fills`: the fill date of each row (NaT on the last)
+    - `daily_ret` (D x N), `days` (D) and `me_day_pos` (T): the daily returns as given, their
+      dates, and the daily row of each month-end (ruling R8: a rule forms a sleeve's daily
+      series over a calendar-day window, `window_rows`). A rule at row t reads daily rows
+      <= `me_day_pos[t]` only
+    - `size`: total market cap of month t (by calendar month) where the data has one (KF49:
+      Average Firm Size x Number of Firms, ruling R13), NaN elsewhere
+
+    A hand-made panel may leave the last four None; `build_signal_panel` fills them.
     """
 
     assets: tuple[str, ...]
@@ -363,6 +371,10 @@ class SignalPanel:
     alive: np.ndarray
     month_ok: np.ndarray | None = None
     fills: pd.DatetimeIndex | None = None
+    daily_ret: np.ndarray | None = None
+    days: pd.DatetimeIndex | None = None
+    me_day_pos: np.ndarray | None = None
+    size: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         if self.month_ok is None:  # a hand-made panel: complete where t-1 and t have levels
@@ -385,6 +397,15 @@ class SignalPanel:
         if t - n + 1 < 0 or t >= len(self.month_ends):
             return self._nan()
         return self.me_level[t - n + 1 : t + 1].mean(axis=0)
+
+    def window_rows(self, t: int, span: str) -> slice:
+        """Daily rows dated in (month-end t - `span`, month-end t], e.g. `VOL_WINDOW`: the
+        calendar-day window `rolling(span)` uses at month-end t."""
+        if self.days is None or self.me_day_pos is None:
+            raise ValueError("panel has no daily calendar (build it with build_signal_panel)")
+        end = int(self.me_day_pos[t]) + 1
+        lo = int(self.days.searchsorted(self.month_ends[t] - pd.Timedelta(span), side="right"))
+        return slice(lo, end)
 
     def eligible(self, t: int, lookback: int, min_firms: int) -> np.ndarray:
         """Months t-lookback+1..t complete (so `me_level[t-lookback]` exists), at least
@@ -417,15 +438,23 @@ def _rolling_signals(
     return {"hi365": hi365, "vol182": vol182, "rv_month": rv}
 
 
-def _firms_on_rows(
-    firms_m: pd.DataFrame | None, cols: list[str], me: pd.DatetimeIndex
+def _by_period(frame: pd.DataFrame) -> pd.DataFrame:
+    """The frame indexed by calendar month (YYYY-MM), whatever day its rows carry."""
+    f = frame.copy()
+    if not isinstance(f.index, pd.PeriodIndex):
+        f.index = pd.DatetimeIndex(f.index).to_period("M")
+    return f
+
+
+def _monthly_on_rows(
+    monthly: pd.DataFrame | None, cols: list[str], me: pd.DatetimeIndex, missing: float
 ) -> np.ndarray:
-    out = np.full((len(me), len(cols)), np.inf)
-    if firms_m is None:
+    """A monthly table (by calendar month) on the month-end rows; `missing` for columns it
+    does not name (inf for firm counts: not an industry; NaN for sizes)."""
+    out = np.full((len(me), len(cols)), missing)
+    if monthly is None:
         return out
-    f = firms_m.copy()
-    f.index = pd.DatetimeIndex(f.index).to_period("M")
-    f = f.reindex(me.to_period("M"))
+    f = _by_period(monthly).reindex(me.to_period("M"))
     for j, c in enumerate(cols):
         if c in f.columns:
             out[:, j] = f[c].to_numpy(dtype=float)
@@ -467,13 +496,18 @@ def _alive_and_complete(
 
 
 def build_signal_panel(
-    daily_ret: pd.DataFrame, firms_m: pd.DataFrame | None, month_ends: pd.DatetimeIndex
+    daily_ret: pd.DataFrame,
+    firms_m: pd.DataFrame | None,
+    month_ends: pd.DatetimeIndex,
+    size_m: pd.DataFrame | None = None,
 ) -> SignalPanel:
     """`SignalPanel` from daily returns (decimals) on one calendar. `month_ends` must be days
     of that calendar (normally `fill_dates(days).index`); `firms_m` (monthly, by calendar
-    month) covers the industry columns it names, every other column gets inf."""
+    month) covers the industry columns it names, every other column gets inf; `size_m`
+    (total market cap, monthly) likewise, every other column NaN."""
     r = daily_ret.astype(float)
     days = pd.DatetimeIndex(r.index)
+    cols = [str(c) for c in r.columns]
     me = pd.DatetimeIndex(month_ends)
     pos = _month_end_positions(days, me)
     lv = levels(r)
@@ -481,15 +515,19 @@ def build_signal_panel(
     fills, fill_level, month_ret = _fill_outcomes(r, lv, pos)
     alive, ok = _alive_and_complete(r, me_level, pos)
     return SignalPanel(
-        assets=tuple(str(c) for c in r.columns),
+        assets=tuple(cols),
         month_ends=me,
         fill_level=fill_level,
         month_ret=month_ret,
         me_level=me_level,
-        firms=_firms_on_rows(firms_m, [str(c) for c in r.columns], me),
+        firms=_monthly_on_rows(firms_m, cols, me, np.inf),
         alive=alive,
         month_ok=ok,
         fills=fills,
+        daily_ret=r.to_numpy(),
+        days=days,
+        me_day_pos=pos,
+        size=_monthly_on_rows(size_m, cols, me, np.nan),
         **_rolling_signals(r, lv, me, pos),
     )
 
@@ -561,11 +599,14 @@ def _outcomes_from(panel: SignalPanel, name: str, start: pd.Timestamp) -> Signal
     return dataclasses.replace(panel, fill_level=fl, month_ret=mr)
 
 
-def _industries(kf: KFData, er_sleeve: float) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """KF49 and KF10 daily returns net of the sleeve fee, as "kf49:<Ind>" / "kf10:<Ind>"."""
+def _industries(kf: KFData, er_sleeve: float) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """KF49 and KF10 daily returns net of the sleeve fee, as "kf49:<Ind>" / "kf10:<Ind>", their
+    firm counts, and KF49's total size (Average Firm Size x Number of Firms by calendar month,
+    ruling R13; KF10 has no size table)."""
     daily = pd.concat([kf.ind49_d.add_prefix("kf49:"), kf.ind10_d.add_prefix("kf10:")], axis=1)
     firms = pd.concat([kf.firms49_m.add_prefix("kf49:"), kf.firms10_m.add_prefix("kf10:")], axis=1)
-    return net_of_er(daily, er_sleeve), firms
+    size = _by_period(kf.size49_m) * _by_period(kf.firms49_m)
+    return net_of_er(daily, er_sleeve), firms, size.add_prefix("kf49:")
 
 
 def _kf_market(kf: KFData) -> pd.Series:
@@ -613,6 +654,7 @@ def _design_b(
 def _bed(
     daily: pd.DataFrame,
     firms: pd.DataFrame,
+    size: pd.DataFrame,
     cfg: dict,
     *,
     stage: dict,
@@ -621,7 +663,7 @@ def _bed(
     alias: Mapping[str, str],
     outcome_start: Mapping[str, pd.Timestamp],
 ) -> Bed:
-    panel = build_signal_panel(daily, firms, pd.DatetimeIndex(fill_dates(daily.index).index))
+    panel = build_signal_panel(daily, firms, pd.DatetimeIndex(fill_dates(daily.index).index), size)
     for name, start in outcome_start.items():
         panel = _outcomes_from(panel, name, start)
     if panel.fills is None:
@@ -652,13 +694,14 @@ def build_design_bed(kf: KFData, closes: Mapping[str, pd.Series], cfg: dict) -> 
     M = KF VW market net of `er_bench`; RF = KF T-bill. `closes` holds ^NDX, QQQ
     (adjusted) and ^IXIC price series."""
     days = pd.DatetimeIndex(kf.ff_d.index)
-    inds, firms = _industries(kf, float(cfg["er_sleeve"]))
+    inds, firms, size = _industries(kf, float(cfg["er_sleeve"]))
     b, b_start = _design_b(closes, days, cfg)
     m = net_of_er(_kf_market(kf).to_frame("M"), float(cfg["er_bench"]))
     daily = pd.concat([inds, b, m, kf.ff_d["RF"].rename("RF")], axis=1)
     return _bed(
         daily,
         firms,
+        size,
         cfg,
         stage=cfg["design"],
         end_is_last_fill=True,
@@ -673,13 +716,14 @@ def build_confirm_bed(kf: KFData, cfg: dict) -> Bed:
     B = KF `BIG LoBM` net of `er_bench` (the asset rules hold and benchmark B2); B1 = KF
     VW market net of `er_bench`, also used as M; RF = KF T-bill."""
     bench = pd.concat([kf.p6_d["BIG LoBM"].rename("B"), _kf_market(kf).rename("B1")], axis=1)
-    inds, firms = _industries(kf, float(cfg["er_sleeve"]))
+    inds, firms, size = _industries(kf, float(cfg["er_sleeve"]))
     daily = pd.concat(
         [inds, net_of_er(bench, float(cfg["er_bench"])), kf.ff_d["RF"].rename("RF")], axis=1
     )
     return _bed(
         daily,
         firms,
+        size,
         cfg,
         stage=cfg["confirm"],
         end_is_last_fill=False,
