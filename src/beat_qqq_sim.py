@@ -80,12 +80,19 @@ class Rule(Protocol):
     - `path_dependent=False` (the fast path) promises the target depends on t and the bed
       only: such a rule returns a `target` every month and no `buy_only`. The fast path calls
       it with one unit cohort (C = 1) started at the first start row.
+
+    The four attributes are read-only here, so plain fields, frozen dataclass fields and
+    properties all satisfy the protocol.
     """
 
-    name: str
-    universe: str
-    path_dependent: bool
-    lookback: int
+    @property
+    def name(self) -> str: ...
+    @property
+    def universe(self) -> str: ...
+    @property
+    def path_dependent(self) -> bool: ...
+    @property
+    def lookback(self) -> int: ...
 
     def decide(
         self, t: int, bed: Bed, held: np.ndarray, age: np.ndarray, t0: np.ndarray, memo: dict

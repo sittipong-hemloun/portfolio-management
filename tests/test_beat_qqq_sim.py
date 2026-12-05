@@ -59,9 +59,9 @@ def _bed(
     )
 
 
-@dataclass
+@dataclass(frozen=True, eq=False)
 class _Fixed:
-    """Target `w` for every live cohort every month."""
+    """Target `w` for every live cohort every month (frozen, as rules may well be)."""
 
     w: np.ndarray
     path_dependent: bool = True
@@ -126,10 +126,10 @@ class _Recorder:
     name: str = "recorder"
     universe: str = "kf49"
     lookback: int = 0
-    path_dependent: bool = field(init=False)
 
-    def __post_init__(self) -> None:
-        self.path_dependent = self.inner.path_dependent
+    @property
+    def path_dependent(self) -> bool:  # a property satisfies the read-only protocol member
+        return self.inner.path_dependent
 
     def decide(self, t, bed, held, age, t0, memo) -> sim.Decision:
         self.calls.append(
