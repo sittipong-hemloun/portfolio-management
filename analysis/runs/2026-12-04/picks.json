@@ -1,0 +1,78 @@
+{
+  "run_date": "2026-12-04",
+  "base_date": "2026-12-02",
+  "source": "REPORT.md",
+  "picks": [
+    {
+      "ticker": "QQQM",
+      "rank": 1,
+      "base_close": 274.35,
+      "upside": [0.40, 0.90],
+      "horizon_months": [36, 60],
+      "levels": [
+        {"label": "stop", "price": 234.07, "basis": "close"},
+        {"label": "invalidation", "price": 220.00, "basis": "weekly_close"}
+      ],
+      "p_beat_ref": 0.65,
+      "p_upside_before_stop": 0.58,
+      "benchmark": "SPY",
+      "note": "Clean Slate 3-5y study. Core innovation compounder (Nasdaq-100, 0.15% fee). P(profit>0 in 3-5y) opinion: 85% LS / 90% DCA. Macro invalidation: US 10Y real yield > 3.50% or HY OAS > 500bp."
+    },
+    {
+      "ticker": "CIBR",
+      "rank": 2,
+      "base_close": 102.22,
+      "upside": [0.35, 0.85],
+      "horizon_months": [36, 60],
+      "levels": [
+        {"label": "stop", "price": 85.33, "basis": "close"},
+        {"label": "invalidation", "price": 82.00, "basis": "weekly_close"}
+      ],
+      "p_beat_ref": 0.62,
+      "p_upside_before_stop": 0.55,
+      "benchmark": "XLK",
+      "note": "Clean Slate 3-5y study. Non-discretionary cybersecurity compounder, zero macro rate beta (r2=0.007). P(profit>0 in 3-5y) opinion: 82% LS / 88% DCA. Fundamental invalidation: est_eps_up90_1y_share < 0.50."
+    },
+    {
+      "ticker": "PPA",
+      "rank": 3,
+      "base_close": 161.54,
+      "upside": [0.30, 0.70],
+      "horizon_months": [36, 60],
+      "levels": [
+        {"label": "stop", "price": 144.64, "basis": "close"},
+        {"label": "invalidation", "price": 138.00, "basis": "weekly_close"}
+      ],
+      "p_beat_ref": 0.54,
+      "p_upside_before_stop": 0.56,
+      "benchmark": "XLI",
+      "note": "Clean Slate 3-5y study. Real-economy aerospace & defense diversifier (21y history, ENB=3.00 with QQQM/CIBR). P(profit>0 in 3-5y) opinion: 82% LS / 89% DCA. Fundamental invalidation: FY27/28 US defense topline cut below $1.0T."
+    }
+  ],
+  "considered": [
+    "QQQ",
+    "VGT",
+    "XLK",
+    "SCHG",
+    "VUG",
+    "SPY",
+    "VOO",
+    "QUAL",
+    "SPMO",
+    "SMH",
+    "SOXX",
+    "SOXQ",
+    "XSD",
+    "IGV",
+    "BUG",
+    "SKYY",
+    "FDN",
+    "ITA",
+    "XAR",
+    "PAVE",
+    "GRID",
+    "IHI",
+    "XLV",
+    "IBB"
+  ]
+}

@@ -123,6 +123,41 @@ def test_basket_converts_krw_members_with_fx():
     assert b.iloc[-1] == pytest.approx((ss / fx).iloc[-1] / (ss / fx).iloc[0])
 
 
+def test_basket_rejects_a_non_positive_member_price_inside_the_range():
+    # yfinance's adjusted 000660.KS closes are negative before 2002-12-27.
+    idx, mu, hy, ss, fx = _basket_inputs()
+    bad = hy.copy()
+    bad.iloc[5] = -3718.0
+    with pytest.raises(ValueError, match="000660.KS"):
+        ls.memory_basket(
+            {"MU": mu, "000660.KS": bad, "005930.KS": ss},
+            fx,
+            ("000660.KS", "005930.KS"),
+            idx[0].strftime("%Y-%m-%d"),
+        )
+
+
+def test_basket_rejects_a_non_positive_fx_rate_inside_the_range():
+    idx, mu, hy, ss, fx = _basket_inputs()
+    bad_fx = fx.copy()
+    bad_fx.iloc[6] = 0.0
+    with pytest.raises(ValueError, match="fx"):
+        ls.memory_basket({"MU": mu, "S": ss}, bad_fx, ("S",), idx[0].strftime("%Y-%m-%d"))
+
+
+def test_basket_ignores_non_positive_prices_before_start():
+    idx, mu, hy, ss, fx = _basket_inputs()
+    early_bad = hy.copy()
+    early_bad.iloc[:2] = -4000.0
+    b = ls.memory_basket(
+        {"MU": mu, "000660.KS": early_bad, "005930.KS": ss},
+        fx,
+        ("000660.KS", "005930.KS"),
+        idx[3].strftime("%Y-%m-%d"),
+    )
+    assert b.index[0] == idx[3] and (b > 0).all()
+
+
 def test_rule_run_trades_one_bar_after_the_check_and_floats_while_on():
     run = ls.run_rule(LEGS, on=ON_FROM_DAY_5, checks=LEGS.index, size=0.5, cost_side=0.0)
     assert run["w_lev"].iloc[5] == 0 and run["w_lev"].iloc[6] == 0.5  # decided day 5, filled day 6
