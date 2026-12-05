@@ -1,12 +1,23 @@
-"""Data gate for `make beat-qqq-test` (spec section 1, "ด่านตรวจข้อมูล").
+"""Data for `make beat-qqq-test`: the data gate (spec section 1) and the beds (sections 1-4).
 
-Integrity checks only, run on first load and before any result. It never compares a
-strategy with a benchmark, so it is safe on the sealed pre-1985 Ken French sample.
-`gate` raises `DataGateError` on an abort rule and returns the warning lines to print.
-The fix for an abort is the reader or parser, never the thresholds below.
+Part 1, the gate: integrity checks only, run on first load and before any result. It
+never compares a strategy with a benchmark, so it is safe on the sealed pre-1985 Ken
+French sample. `gate` raises `DataGateError` on an abort rule and returns the warning
+lines to print. The fix for an abort is the reader or parser, never the thresholds.
+
+Part 2, the beds: daily total-return series -> a `SignalPanel` of point-in-time
+signals on the month-end grid, plus fill-to-fill outcomes, costs and the allowed cohort
+starts of a stage (`build_design_bed`, `build_confirm_bed`). Time grid (ruling R6): row
+t is the last trading day of calendar month t; its fill is the next trading day;
+`month_ret[t]` runs fill t -> fill t+1. Signals at row t read daily data up to the
+month-end only. Locked values come from `beat_qqq_test:` in config/run.yaml.
 """
 
 from __future__ import annotations
+
+import dataclasses
+from collections.abc import Mapping
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
@@ -186,3 +197,467 @@ def gate(
         }
     )
     return warnings
+
+
+# ---- part 2: beds and point-in-time signals ----------------------------------
+
+# Spec section 1: "252 days" means 365 calendar days and "126 days" 182 (the daily files
+# have Saturday sessions through 1952), so these windows count calendar days, not rows.
+HI_WINDOW = "365D"
+VOL_WINDOW = "182D"
+UNIVERSES = ("kf49", "kf10")
+ETF_UNIVERSES = ("u1", "u2")  # filled by the ETF stage's bed; empty in the KF beds
+
+
+def _year_days(dates: pd.DatetimeIndex, calendar: pd.DatetimeIndex) -> np.ndarray:
+    """Trading days of each date's calendar year, counted on `calendar` (Saturdays included).
+
+    The calendar's first and last years may be cut by its own start and end (Ken French
+    1926 starts in July, 2026 ends in September): with three or more years, those two
+    take the count of the year next to them. A year the calendar lacks gives NaN.
+    """
+    counts = pd.Series(pd.DatetimeIndex(calendar).year).value_counts().sort_index()
+    if len(counts) >= 3:
+        counts.iloc[0] = counts.iloc[1]
+        counts.iloc[-1] = counts.iloc[-2]
+    return counts.reindex(pd.DatetimeIndex(dates).year).to_numpy(dtype=float)
+
+
+def levels(daily_ret: pd.DataFrame) -> pd.DataFrame:
+    """Total-return level per column: NaN before the first valid return, 1 + r on its day.
+
+    A missing day after that holds the level flat (a gap inside the data, or every day
+    after the last valid value; `dead_mask` marks the latter).
+    """
+    r = daily_ret.astype(float)
+    lv = (1.0 + r.fillna(0.0)).cumprod()
+    return lv.where(r.notna().cummax())
+
+
+def dead_mask(daily_ret: pd.DataFrame) -> pd.DataFrame:
+    """True on every day after a column's last valid return (False if it never had one)."""
+    valid = daily_ret.notna()
+    through_last = valid.iloc[::-1].cummax().iloc[::-1]
+    return ~through_last & valid.cummax()
+
+
+def fill_dates(days: pd.DatetimeIndex) -> pd.Series:
+    """Month-end (last trading day of each calendar month in `days`) -> the next trading day.
+
+    The calendar's last month-end maps to NaT: no trading day follows it.
+    """
+    days = pd.DatetimeIndex(days).sort_values().unique()
+    per = days.to_period("M")
+    pos = np.flatnonzero(np.r_[per[1:] != per[:-1], True])
+    nxt = pd.DatetimeIndex([days[i + 1] if i + 1 < len(days) else pd.NaT for i in pos])
+    return pd.Series(nxt, index=days[pos], name="fill")
+
+
+def cost_per_side(dates: pd.DatetimeIndex, cfg: dict, mult: float = 1.0) -> np.ndarray:
+    """Per-side trading cost on each date from `cfg["cost_per_side"]` ([from, to, cost],
+    both ends inclusive, None = open), times `mult`. NaT gives NaN; a date in no range raises.
+    """
+    d = pd.DatetimeIndex(dates).normalize()
+    out = np.full(len(d), np.nan)
+    known = np.asarray(d.notna())
+    for lo, hi, cost in cfg["cost_per_side"]:
+        hit = known.copy()
+        if lo is not None:
+            hit &= np.asarray(d >= pd.Timestamp(lo))
+        if hi is not None:
+            hit &= np.asarray(d <= pd.Timestamp(hi))
+        out[hit] = float(cost) * mult
+    missing = known & np.isnan(out)
+    if missing.any():
+        raise ValueError(f"no cost_per_side range covers {d[missing][0].date()}")
+    return out
+
+
+def net_of_er(daily_ret: pd.DataFrame, er: float) -> pd.DataFrame:
+    """Subtract an annual fee `er` spread over each calendar year's trading days (counted on
+    the frame's own index, not on a column's valid days). NaN stays NaN."""
+    n = _year_days(pd.DatetimeIndex(daily_ret.index), pd.DatetimeIndex(daily_ret.index))
+    return daily_ret.sub(er / n, axis=0)
+
+
+def qqq_proxy(
+    ndx: pd.Series,
+    qqq: pd.Series,
+    *,
+    y: float,
+    er: float,
+    splice: str,
+    calendar: pd.DatetimeIndex | None = None,
+) -> pd.Series:
+    """Daily total-return level of the QQQ proxy (spec section 3), 1.0 on ^NDX's first day.
+
+    Built by chaining daily returns, never by joining levels, so it cannot jump:
+    - before `splice`: ^NDX price return + (y - er) / n, n = trading days of that calendar
+      year counted on `calendar` (default: ^NDX's own index; see `_year_days` for cut years)
+    - from `splice` on: QQQ's adjusted return. If QQQ has no close before the splice day
+      (real QQQ starts on it), the step into the splice day is ^NDX's + (y - er) / n.
+    """
+    ndx, qqq = ndx.dropna().astype(float), qqq.dropna().astype(float)
+    s = pd.Timestamp(splice)
+    cal = pd.DatetimeIndex(ndx.index if calendar is None else calendar)
+    n = _year_days(pd.DatetimeIndex(ndx.index), cal)
+    ndx_ret = ndx / ndx.shift(1) - 1 + (y - er) / n
+    pre = ndx_ret[ndx.index < s]
+    post = (qqq / qqq.shift(1) - 1)[qqq.index >= s].copy()
+    if pre.empty or post.empty:
+        raise ValueError(f"qqq_proxy: need ^NDX before and QQQ from the splice {splice}")
+    if np.isnan(post.iloc[0]):
+        post.iloc[0] = ndx_ret.get(post.index[0], np.nan)
+    ret = pd.concat([pre, post])
+    if ret.iloc[1:].isna().any():
+        bad = ret.iloc[1:][ret.iloc[1:].isna()].index[0]
+        raise ValueError(f"qqq_proxy: no return on {pd.Timestamp(bad).date()}")
+    return (1.0 + ret.fillna(0.0)).cumprod().rename("qqq_proxy")
+
+
+@dataclass(frozen=True, eq=False)
+class SignalPanel:
+    """Point-in-time signals and fill-to-fill outcomes, T month-end rows x N assets.
+
+    - `fill_level`: level at fill t (the trading day after month-end t)
+    - `month_ret`: fill t -> fill t+1. Finite in the window an asset dies in (it runs to
+      the flat-held last valid level); NaN once no valid return follows fill t, and
+      where fill t+1 does not exist (the last two rows: the last fill is NaT)
+    - `me_level`: level at month-end t; `hi365`: max daily level over the 365 calendar
+      days to t; `rv_month`: variance of the daily returns inside calendar month t;
+      `vol182`: SD of daily returns over the 182 calendar days to t, annualized with the
+      trading days of t's calendar year
+    - `firms`: firm count of month t (by calendar month), inf for non-industry assets
+    - `alive`: has a level and reports a return on the month-end day
+    - `month_ok`: month t is complete (level at t-1, no missing day in the month, alive)
+    - `fills`: the fill date of each row (NaT on the last)
+    """
+
+    assets: tuple[str, ...]
+    month_ends: pd.DatetimeIndex
+    fill_level: np.ndarray
+    month_ret: np.ndarray
+    me_level: np.ndarray
+    hi365: np.ndarray
+    rv_month: np.ndarray
+    vol182: np.ndarray
+    firms: np.ndarray
+    alive: np.ndarray
+    month_ok: np.ndarray | None = None
+    fills: pd.DatetimeIndex | None = None
+
+    def __post_init__(self) -> None:
+        if self.month_ok is None:  # a hand-made panel: complete where t-1 and t have levels
+            fin = np.isfinite(self.me_level)
+            ok = np.zeros_like(fin)
+            ok[1:] = fin[1:] & fin[:-1]
+            object.__setattr__(self, "month_ok", ok & self.alive)
+
+    def _nan(self) -> np.ndarray:
+        return np.full(len(self.assets), np.nan)
+
+    def trailing(self, t: int, a: int, b: int) -> np.ndarray:
+        """Return from month-end t-a to month-end t-b (NaN when t-a < 0)."""
+        if t - a < 0 or t - b < 0 or t >= len(self.month_ends):
+            return self._nan()
+        return self.me_level[t - b] / self.me_level[t - a] - 1.0
+
+    def sma(self, t: int, n: int) -> np.ndarray:
+        """Mean of `me_level` over rows t-n+1..t (NaN if any is missing or t-n+1 < 0)."""
+        if t - n + 1 < 0 or t >= len(self.month_ends):
+            return self._nan()
+        return self.me_level[t - n + 1 : t + 1].mean(axis=0)
+
+    def eligible(self, t: int, lookback: int, min_firms: int) -> np.ndarray:
+        """Months t-lookback+1..t complete (so `me_level[t-lookback]` exists), at least
+        `min_firms` firms at t, and alive at t. False everywhere when t-lookback < 0."""
+        ok = np.asarray(self.month_ok, dtype=bool)
+        base = (self.firms[t] >= min_firms) & self.alive[t]
+        if lookback <= 0:
+            return base
+        if t - lookback < 0:
+            return np.zeros(len(self.assets), dtype=bool)
+        return base & ok[t - lookback + 1 : t + 1].all(axis=0)
+
+
+def _month_end_positions(days: pd.DatetimeIndex, month_ends: pd.DatetimeIndex) -> np.ndarray:
+    pos = days.get_indexer(month_ends)
+    if (pos < 0).any():
+        raise ValueError(f"month-end {month_ends[pos < 0][0].date()} is not a day of the data")
+    return pos
+
+
+def _rolling_signals(
+    r: pd.DataFrame, lv: pd.DataFrame, me: pd.DatetimeIndex, pos: np.ndarray
+) -> dict[str, np.ndarray]:
+    """hi365, vol182 and rv_month sampled at the month-end rows (calendar-day windows)."""
+    days = pd.DatetimeIndex(r.index)
+    hi365 = lv.rolling(HI_WINDOW).max().to_numpy()[pos]
+    ann = np.sqrt(_year_days(me, days))[:, None]
+    vol182 = r.rolling(VOL_WINDOW).std().to_numpy()[pos] * ann
+    rv = r.groupby(days.to_period("M")).var().reindex(me.to_period("M")).to_numpy()
+    return {"hi365": hi365, "vol182": vol182, "rv_month": rv}
+
+
+def _firms_on_rows(
+    firms_m: pd.DataFrame | None, cols: list[str], me: pd.DatetimeIndex
+) -> np.ndarray:
+    out = np.full((len(me), len(cols)), np.inf)
+    if firms_m is None:
+        return out
+    f = firms_m.copy()
+    f.index = pd.DatetimeIndex(f.index).to_period("M")
+    f = f.reindex(me.to_period("M"))
+    for j, c in enumerate(cols):
+        if c in f.columns:
+            out[:, j] = f[c].to_numpy(dtype=float)
+    return out
+
+
+def _fill_outcomes(
+    r: pd.DataFrame, lv: pd.DataFrame, pos: np.ndarray
+) -> tuple[pd.DatetimeIndex, np.ndarray, np.ndarray]:
+    """Fill dates, levels at the fills and fill-to-fill returns (NaN once no valid return
+    follows fill t: the asset has stopped reporting)."""
+    days = pd.DatetimeIndex(r.index)
+    fpos = pos + 1
+    has = fpos < len(days)
+    fills = pd.DatetimeIndex([days[i] if ok else pd.NaT for i, ok in zip(fpos, has, strict=True)])
+    vals = lv.to_numpy()
+    fill_level = np.full((len(pos), lv.shape[1]), np.nan)
+    fill_level[has] = vals[fpos[has]]
+    cum_valid = r.notna().to_numpy().cumsum(axis=0)
+    month_ret = np.full_like(fill_level, np.nan)
+    both = has[:-1] & has[1:]
+    a, b = fpos[:-1][both], fpos[1:][both]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ret = fill_level[1:][both] / fill_level[:-1][both] - 1.0
+    ret[(cum_valid[b] - cum_valid[a]) == 0] = np.nan
+    month_ret[:-1][both] = ret
+    return fills, fill_level, month_ret
+
+
+def _alive_and_complete(
+    r: pd.DataFrame, me_level: np.ndarray, pos: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    valid = r.notna().to_numpy()
+    alive = np.isfinite(me_level) & valid[pos]
+    gap = (~valid & r.notna().cummax().to_numpy()).cumsum(axis=0)[pos]
+    ok = np.zeros_like(alive)
+    ok[1:] = alive[1:] & np.isfinite(me_level[:-1]) & (gap[1:] == gap[:-1])
+    return alive, ok
+
+
+def build_signal_panel(
+    daily_ret: pd.DataFrame, firms_m: pd.DataFrame | None, month_ends: pd.DatetimeIndex
+) -> SignalPanel:
+    """`SignalPanel` from daily returns (decimals) on one calendar. `month_ends` must be days
+    of that calendar (normally `fill_dates(days).index`); `firms_m` (monthly, by calendar
+    month) covers the industry columns it names, every other column gets inf."""
+    r = daily_ret.astype(float)
+    days = pd.DatetimeIndex(r.index)
+    me = pd.DatetimeIndex(month_ends)
+    pos = _month_end_positions(days, me)
+    lv = levels(r)
+    me_level = lv.to_numpy()[pos]
+    fills, fill_level, month_ret = _fill_outcomes(r, lv, pos)
+    alive, ok = _alive_and_complete(r, me_level, pos)
+    return SignalPanel(
+        assets=tuple(str(c) for c in r.columns),
+        month_ends=me,
+        fill_level=fill_level,
+        month_ret=month_ret,
+        me_level=me_level,
+        firms=_firms_on_rows(firms_m, [str(c) for c in r.columns], me),
+        alive=alive,
+        month_ok=ok,
+        fills=fills,
+        **_rolling_signals(r, lv, me, pos),
+    )
+
+
+@dataclass(frozen=True, eq=False)
+class Bed:
+    """One stage's panel with its universes, benchmark columns, costs and cohort starts.
+
+    `costs[t]` is the per-side cost of a trade at fill t. `last_outcome` is the last row
+    whose `month_ret` belongs to the stage's outcome period. A cohort starting at row s
+    (first fill = fill s, label = that fill's month) needs `month_ret[s .. s + H - 1]`,
+    H = max(horizons) = 84, so every start satisfies s + H - 1 <= last_outcome.
+    """
+
+    panel: SignalPanel
+    universes: dict[str, np.ndarray]
+    col: dict[str, int]
+    benchmarks: tuple[str, ...]
+    costs: np.ndarray
+    starts: np.ndarray
+    last_outcome: int
+
+
+def _last_outcome(fills: pd.DatetimeIndex, end: str, *, end_is_last_fill: bool) -> int:
+    """Last row t with fills t and t+1 and its outcome inside the stage (ruling R6).
+
+    `end_is_last_fill` (design): the month of fill t+1 <= `end`. Otherwise (confirm):
+    `end` is the month of the last monthly return, i.e. the month of fill t <= `end`.
+    """
+    cur, nxt = fills[:-1], fills[1:]
+    ok = np.asarray(cur.notna() & nxt.notna())
+    month = (nxt if end_is_last_fill else cur).to_period("M")
+    ok &= np.asarray(month <= pd.Period(end, "M"))
+    rows = np.flatnonzero(ok)
+    if not len(rows):
+        raise ValueError(f"no outcome month on or before {end}")
+    return int(rows[-1])
+
+
+def _starts(fills: pd.DatetimeIndex, stage: dict, last_outcome: int, horizon: int) -> np.ndarray:
+    """Rows s whose first-fill month is within [first_start, last_start] and whose
+    `horizon` monthly returns end on or before `last_outcome`."""
+    label = fills.to_period("M")
+    s = np.arange(len(fills))
+    ok = np.asarray(fills.notna()) & np.asarray(label >= pd.Period(stage["first_start"], "M"))
+    if stage.get("last_start") is not None:
+        ok &= np.asarray(label <= pd.Period(stage["last_start"], "M"))
+    ok &= s + horizon - 1 <= last_outcome
+    return np.flatnonzero(ok)
+
+
+def _outcomes_from(panel: SignalPanel, name: str, start: pd.Timestamp) -> SignalPanel:
+    """Blank `fill_level` and `month_ret` of `name` for fills before `start`; its signal
+    fields keep their earlier history."""
+    j = panel.assets.index(name)
+    assert panel.fills is not None
+    fl, mr = panel.fill_level.copy(), panel.month_ret.copy()
+    fl[np.asarray(panel.fills < start), j] = np.nan
+    gone = np.isnan(fl[:, j])
+    mr[gone, j] = np.nan
+    mr[:-1][gone[1:], j] = np.nan
+    return dataclasses.replace(panel, fill_level=fl, month_ret=mr)
+
+
+def _industries(kf: KFData, er_sleeve: float) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """KF49 and KF10 daily returns net of the sleeve fee, as "kf49:<Ind>" / "kf10:<Ind>"."""
+    daily = pd.concat([kf.ind49_d.add_prefix("kf49:"), kf.ind10_d.add_prefix("kf10:")], axis=1)
+    firms = pd.concat([kf.firms49_m.add_prefix("kf49:"), kf.firms10_m.add_prefix("kf10:")], axis=1)
+    return net_of_er(daily, er_sleeve), firms
+
+
+def _kf_market(kf: KFData) -> pd.Series:
+    return kf.ff_d["Mkt-RF"] + kf.ff_d["RF"]
+
+
+def _align_level(level: pd.Series, days: pd.DatetimeIndex) -> pd.Series:
+    """A price level on the KF calendar: forward-filled only inside its own first..last
+    span, never backfilled. Index units are matched first (KF is datetime64[us])."""
+    lv = level.dropna().astype(float)
+    idx = pd.DatetimeIndex(lv.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    lv.index = idx.as_unit("ns")
+    d = pd.DatetimeIndex(days).as_unit("ns")
+    u = d.union(lv.index)
+    out = lv.reindex(u).ffill()
+    out = out.where((u >= lv.index[0]) & (u <= lv.index[-1]))
+    return pd.Series(out.reindex(d).to_numpy(), index=days, name=level.name)
+
+
+def _design_b(
+    closes: Mapping[str, pd.Series], days: pd.DatetimeIndex, cfg: dict
+) -> tuple[pd.Series, pd.Timestamp]:
+    """B's daily returns on the KF calendar and the first day of its outcome history.
+
+    Up to and including ^NDX's first day the returns are ^IXIC's (signal history only);
+    after it they are the QQQ proxy's. Returns are taken from aligned levels.
+    """
+    proxy = qqq_proxy(
+        closes["^NDX"],
+        closes["QQQ"],
+        y=float(cfg["ndx_yield"]),
+        er=float(cfg["qqq_er"]),
+        splice=str(cfg["qqq_splice"]),
+        calendar=days,
+    )
+    start = pd.Timestamp(proxy.index[0])
+    px = _align_level(proxy, days)
+    ix = _align_level(closes["^IXIC"], days)
+    b = (ix / ix.shift(1) - 1).where(days <= start, px / px.shift(1) - 1)
+    return b.rename("B"), start
+
+
+def _bed(
+    daily: pd.DataFrame,
+    firms: pd.DataFrame,
+    cfg: dict,
+    *,
+    stage: dict,
+    end_is_last_fill: bool,
+    benchmarks: tuple[str, ...],
+    alias: Mapping[str, str],
+    outcome_start: Mapping[str, pd.Timestamp],
+) -> Bed:
+    panel = build_signal_panel(daily, firms, pd.DatetimeIndex(fill_dates(daily.index).index))
+    for name, start in outcome_start.items():
+        panel = _outcomes_from(panel, name, start)
+    assert panel.fills is not None
+    names = list(panel.assets)
+    col = {n: names.index(n) for n in ("B", "B1", "M", "RF") if n in names}
+    col.update({a: col[b] for a, b in alias.items()})
+    universes = {
+        u: np.array([j for j, n in enumerate(names) if n.startswith(f"{u}:")], dtype=int)
+        for u in UNIVERSES
+    }
+    universes.update({u: np.array([], dtype=int) for u in ETF_UNIVERSES})
+    last = _last_outcome(panel.fills, str(stage["outcome_end"]), end_is_last_fill=end_is_last_fill)
+    return Bed(
+        panel=panel,
+        universes=universes,
+        col=col,
+        benchmarks=benchmarks,
+        costs=cost_per_side(panel.fills, cfg),
+        starts=_starts(panel.fills, stage, last, max(int(h) for h in cfg["horizons"])),
+        last_outcome=last,
+    )
+
+
+def build_design_bed(kf: KFData, closes: Mapping[str, pd.Series], cfg: dict) -> Bed:
+    """Design stage (spec sections 2-3): KF49 and KF10 net of `er_sleeve`; B = QQQ proxy
+    (no further fee: the proxy subtracts `qqq_er` before the splice, QQQ's price after);
+    M = KF VW market net of `er_bench`; RF = KF T-bill. `closes` holds ^NDX, QQQ
+    (adjusted) and ^IXIC price series."""
+    days = pd.DatetimeIndex(kf.ff_d.index)
+    inds, firms = _industries(kf, float(cfg["er_sleeve"]))
+    b, b_start = _design_b(closes, days, cfg)
+    m = net_of_er(_kf_market(kf).to_frame("M"), float(cfg["er_bench"]))
+    daily = pd.concat([inds, b, m, kf.ff_d["RF"].rename("RF")], axis=1)
+    return _bed(
+        daily,
+        firms,
+        cfg,
+        stage=cfg["design"],
+        end_is_last_fill=True,
+        benchmarks=("B",),
+        alias={},
+        outcome_start={"B": b_start},
+    )
+
+
+def build_confirm_bed(kf: KFData, cfg: dict) -> Bed:
+    """Confirmation stage (sealed 1932-1984 outcomes): KF49 and KF10 net of `er_sleeve`;
+    B = KF `BIG LoBM` net of `er_bench` (the asset rules hold and benchmark B2); B1 = KF
+    VW market net of `er_bench`, also used as M; RF = KF T-bill."""
+    bench = pd.concat([kf.p6_d["BIG LoBM"].rename("B"), _kf_market(kf).rename("B1")], axis=1)
+    inds, firms = _industries(kf, float(cfg["er_sleeve"]))
+    daily = pd.concat(
+        [inds, net_of_er(bench, float(cfg["er_bench"])), kf.ff_d["RF"].rename("RF")], axis=1
+    )
+    return _bed(
+        daily,
+        firms,
+        cfg,
+        stage=cfg["confirm"],
+        end_is_last_fill=False,
+        benchmarks=("B1", "B"),
+        alias={"M": "B1"},
+        outcome_start={},
+    )

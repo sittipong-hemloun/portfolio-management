@@ -154,3 +154,38 @@ leverage_test:
     H2:     {signal: SOXX, lev: USD, leverage: 2, fee_core: 0.0033, fee_lev: 0.0094, scenarios: [real]}
     H3:     {signal: EWY, lev: KORU, leverage: 3, fee_core: 0.0059, fee_lev: 0.0132, scenarios: [real]}
   live: {core: DRAM, lev: RAM}
+
+# make beat-qqq-test: pre-registered test of 43 portfolio procedures against QQQ.
+# Spec: docs/superpowers/specs/2026-12-05-beat-qqq-procedure-test-design.md (blob 765d8af).
+# etf_universe, named and dram_stress join this block with the ETF stage.
+beat_qqq_test:  # locked by spec 765d8af — never tune
+  lump: 0.20
+  months_contrib: 60
+  horizons: [60, 84]
+  min_firms: 10
+  cost_per_side:  # [from, to, cost per side]; both ends inclusive, null = open
+    - [null, "1975-04-30", 0.0050]
+    - ["1975-05-01", "1998-12-31", 0.0025]
+    - ["1999-01-01", null, 0.0015]
+  cost_mult_stress: 2.0
+  er_sleeve: 0.0040
+  er_bench: 0.0020
+  ndx_yield: 0.01
+  ndx_yield_sens: [0.0, 0.02]
+  qqq_er: 0.0020
+  qqq_splice: "1999-03-10"
+  design: {first_start: "1985-11", outcome_end: "2026-09"}
+  confirm: {first_start: "1932-01", last_start: "1978-01", outcome_end: "1984-12"}
+  flex: {trigger: -0.25, recover: -0.10, trail_months: 12}
+  boot: {output_B: 9999, input_B: 1000, cohort_B: 2000, cohort_block: 60,
+         blocks: ["pw", 12, 24, 60], seed: 20261205}
+  stepm_alpha: 0.10
+  spa_max_p: 0.20
+  pbo: {S: 8, S_sens: 16, embargo: 12, max: 0.5}
+  dsr: {min: 0.5, strong: 0.95, m_floor: 100}
+  carry_max: 2
+  alpha: 0.05
+  episode: {dd: -0.20, max_after_trough: 36}
+  concentration: {block: 60, max_share: 0.50}
+  placebo_n: 1000
+  whd_tax: 0.15
