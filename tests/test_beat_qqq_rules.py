@@ -387,6 +387,25 @@ def test_a09_weight_capped_at_one_and_c_uses_only_past() -> None:
     assert _target(100, short, bed)[0] == pytest.approx(_a09_weight(bed, 100))
 
 
+def _realized_sigma(bed: Bed, daily: pd.DataFrame, t: int) -> tuple[float, list[frozenset]]:
+    """Ruling R16, by dates: each day d in (month-end t - 182 days, month-end t] earns the
+    equal-weight return of the A02 picks of the last month-end before d; the SD of those
+    returns, annualized by the trading days of the 365 calendar days to month-end t. Also
+    the pick sets used, oldest first."""
+    a02, me = br.Momentum("A02"), bed.panel.month_ends
+    end = me[t]
+    days = daily.index[(daily.index > end - pd.Timedelta(days=182)) & (daily.index <= end)]
+    rets, used = [], []
+    for d in days:
+        m = int(np.flatnonzero(me < d)[-1])
+        cols = np.flatnonzero(a02.selected(m, bed))
+        rets.append(float(daily.loc[d].iloc[cols].mean()))
+        if not used or used[-1] != frozenset(cols.tolist()):
+            used.append(frozenset(cols.tolist()))
+    n_year = ((daily.index > end - pd.Timedelta(days=365)) & (daily.index <= end)).sum()
+    return float(np.std(rets, ddof=1) * np.sqrt(n_year)), used
+
+
 def test_a10_scale_min_12pct_over_vol182_capped_one_rest_in_b() -> None:
     assets = _assets(6)
     daily = _daily_frame(assets, 3, seed=10)
@@ -399,16 +418,11 @@ def test_a10_scale_min_12pct_over_vol182_capped_one_rest_in_b() -> None:
     pick = a02.selected(t, bed)
     np.testing.assert_array_equal(rule.selected(t, bed), pick)
     np.testing.assert_allclose(rule.score(t, bed), a02.score(t, bed))
-    # sigma-hat: SD of the sleeve's equal-weight daily returns over 182 calendar days to
-    # month-end t, annualized by the trading rows of the 365 calendar days to t (ruling R8)
-    me = bed.panel.month_ends[t]
-    ew = daily.iloc[:, np.flatnonzero(pick)].mean(axis=1)
-    sd = ew[(ew.index > me - pd.Timedelta(days=182)) & (ew.index <= me)].std(ddof=1)
-    n_year = ((daily.index > me - pd.Timedelta(days=365)) & (daily.index <= me)).sum()
-    sigma = sd * np.sqrt(n_year)
+    sigma, _ = _realized_sigma(bed, daily, t)
+    assert rule.sleeve_vol(t, bed) == pytest.approx(sigma, rel=1e-12)
     assert sigma > 0.12
     s = 0.12 / sigma
-    w = _target(t, rule, bed)
+    w = _target(t, rule, bed)  # the scale applies to the picks of month-end t
     np.testing.assert_allclose(w[pick], s / pick.sum())
     assert w[bed.col["B"]] == pytest.approx(1 - s) and w[bed.col["RF"]] == 0
     # a calm sleeve: s = 1, nothing in B
@@ -416,6 +430,43 @@ def test_a10_scale_min_12pct_over_vol182_capped_one_rest_in_b() -> None:
     calm.iloc[:, :6] *= 0.05
     w_calm = _target(t, rule, _daily_bed(calm))
     assert w_calm[bed.col["B"]] == 0 and w_calm[:6].sum() == pytest.approx(1.0)
+
+
+def test_a10_sigma_follows_the_sleeves_realized_picks() -> None:
+    """Ruling R16: inside the 182-day window the sleeve holds the old picks until the month
+    they are replaced and the new ones after; data after month-end t leaves sigma_t alone."""
+    assets = _assets(6)
+    days = pd.bdate_range("1990-01-01", periods=3 * 261)
+    noise = np.random.default_rng(16).normal(0.0, 0.01, (len(days), 2))
+    swing = np.where(np.arange(len(days)) % 2 == 0, 1.0, -1.0)[:, None]  # +a, -a, ...
+    daily = pd.DataFrame(0.0, index=days, columns=list(assets))
+    switch = 520  # day 0..519: industries 0, 1 lead; then 2, 3 take over
+    daily.iloc[:switch, [0, 1]] = 0.004
+    daily.iloc[switch:, [0, 1]] = -0.004
+    daily.iloc[switch:, [2, 3]] = 0.008
+    daily.iloc[:, :2] += swing * 0.03  # the old leaders are stormy
+    daily.iloc[:, 2:6] += swing * 0.004  # the new ones calm
+    daily[["B", "M"]] = noise
+    daily["RF"] = 0.0001
+    bed = _daily_bed(daily)
+    a02, rule = br.Momentum("A02"), br.VolScaledMomentum("A10")
+    first_new = next(m for m in range(13, 36) if a02.selected(m, bed)[2:4].all())
+    assert a02.selected(first_new - 1, bed)[:2].all()
+    t = first_new + 3  # the change sits inside the 182 days to month-end t
+    sigma, used = _realized_sigma(bed, daily, t)
+    assert used == [frozenset({0, 1}), frozenset({2, 3})]
+    assert rule.sleeve_vol(t, bed) == pytest.approx(sigma, rel=1e-12)
+    # neither the old picks nor the current ones alone over the whole window
+    me = bed.panel.month_ends[t]
+    span = (daily.index > me - pd.Timedelta(days=182)) & (daily.index <= me)
+    n_year = ((daily.index > me - pd.Timedelta(days=365)) & (daily.index <= me)).sum()
+    for cols in ([0, 1], [2, 3]):
+        one = daily.iloc[:, cols].mean(axis=1)[span].std(ddof=1) * np.sqrt(n_year)
+        assert abs(one - sigma) > 0.01
+    # later data does not move sigma_t
+    shocked = daily.copy()
+    shocked.loc[shocked.index > me] *= 5.0
+    assert br.VolScaledMomentum("A10").sleeve_vol(t, _daily_bed(shocked)) == rule.sleeve_vol(t, bed)
 
 
 def test_a11_lowest_quintile_by_60m_sd() -> None:
@@ -457,7 +508,7 @@ def _ew_bed(n49: int, n10: int = 0, n_rows: int = 3) -> Bed:
     return _hand_bed(np.ones((n_rows, len(_assets(n49, n10)))), _assets(n49, n10))
 
 
-def test_a12_cashflow_buys_most_underweight_first() -> None:
+def test_a12_cashflow_buys_underweights_by_dollar_shortfall() -> None:
     """A12 trades to 1/N every month; A12_v1's cash between checks goes to the assets under
     target in proportion to their dollar deficit (ruling R15): the most underweight gets the
     most, the overweight nothing."""

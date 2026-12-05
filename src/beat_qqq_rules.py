@@ -210,11 +210,14 @@ class Momentum(RuleBase):
 
 @dataclass(frozen=True, eq=False)
 class VolScaledMomentum(Momentum):
-    """A10 (Barroso & Santa-Clara 2015): the A02 sleeve scaled by s_t = min(target_vol /
-    sigma_t, 1), the rest in B; traded to target monthly, the cash restoring the split first.
-    sigma_t (ruling R8) = SD of the sleeve's equal-weight daily returns (the names selected
-    at t) over the 182 calendar days to month-end t, annualized by the trading rows of the
-    365 calendar days to t, as `vol182`. With no sleeve the whole book is in B.
+    """A10 (Barroso & Santa-Clara 2015): the A02 sleeve picked at t, scaled by s_t =
+    min(target_vol / sigma_t, 1), the rest in B; traded to target monthly, the cash restoring
+    the split first. With no sleeve the whole book is in B.
+
+    sigma_t (ruling R16) = SD of the sleeve's REALIZED daily returns over the 182 calendar
+    days to month-end t: a day d in (month-end m, month-end m+1] earns the equal-weight
+    return of the A02 picks of month-end m (T-bills if A02 had none), each pick rebuilt from
+    rows <= m; annualized by the trading rows of the 365 calendar days to t, as `vol182`.
     """
 
     name: str = "A10"
@@ -223,23 +226,40 @@ class VolScaledMomentum(Momentum):
     window: str = VOL_WINDOW
     year: str = YEAR_WINDOW
 
-    def sleeve_vol(self, t: int, bed: Bed, sel: np.ndarray) -> float:
+    def sleeve_returns(self, t: int, bed: Bed) -> np.ndarray:
+        """The sleeve's daily returns on the window's days (NaN on a day no month-end
+        precedes, or where none of its picks reports)."""
         p = bed.panel
-        if p.daily_ret is None:
+        if p.daily_ret is None or p.me_day_pos is None:
             raise ValueError(f"{self.name}: the panel has no daily returns")
-        rows, year = p.window_rows(t, self.window), p.window_rows(t, self.year)
-        ew = p.daily_ret[rows][:, sel].mean(axis=1)
-        sigma = float(np.std(ew, ddof=1) * math.sqrt(year.stop - year.start))
-        if not math.isfinite(sigma):
+        rows = p.window_rows(t, self.window)
+        day = np.arange(rows.start, rows.stop)
+        owner = np.searchsorted(p.me_day_pos, day, side="left") - 1  # last month-end before d
+        out = np.full(len(day), np.nan)
+        rf = _col(bed, "RF")
+        for m in np.unique(owner[owner >= 0]):
+            on = owner == m
+            cols = np.flatnonzero(_equal(self.selected(int(m), bed), rf))
+            r = p.daily_ret[day[on]][:, cols]
+            n = np.isfinite(r).sum(axis=1)
+            total = np.where(np.isfinite(r), r, 0.0).sum(axis=1)
+            out[on] = np.divide(total, n, out=np.full(len(n), np.nan), where=n > 0)
+        return out
+
+    def sleeve_vol(self, t: int, bed: Bed) -> float:
+        r = self.sleeve_returns(t, bed)
+        r = r[np.isfinite(r)]
+        year = bed.panel.window_rows(t, self.year)
+        if len(r) < 2:
             raise ValueError(f"{self.name}: no sleeve volatility at row {t}")
-        return sigma
+        return float(np.std(r, ddof=1) * math.sqrt(year.stop - year.start))
 
     def target(self, t: int, bed: Bed) -> np.ndarray:
         sel = self.selected(t, bed)
         b = _col(bed, "B")
         if not sel.any():
             return _unit_vec(len(sel), b)
-        sigma = self.sleeve_vol(t, bed, sel)
+        sigma = self.sleeve_vol(t, bed)
         s = 1.0 if sigma <= self.target_vol else self.target_vol / sigma
         w = s * _equal(sel, _col(bed, "RF"))
         w[b] += 1.0 - s
