@@ -127,7 +127,9 @@ fred_release_lag_bdays:
   T5YIE: 1
   BAMLH0A0HYM2: 2  # ICE BofA: same pattern as DFF
   STLFSI4: 5       # week ending Friday, released the following Thursday (4) + 1
-  M2SL: 42         # dated the 1st; H.6 is out the 4th Tuesday of next month: 34-41 bdays, +1
+  NASDAQ100: 1     # FRED posts the index the next business day
+  DEXTHUS: 1       # H.10 daily rate, posted the next business day
+  M2SL: 42        # dated the 1st; H.6 is out the 4th Tuesday of next month: 34-41 bdays, +1
 
 # make leverage-test: RAM-style leveraged sleeve beside a held core. Values LOCKED by the owner's
 # approval of docs/superpowers/specs/2026-11-15-ram-timing-test-design.md - never tune them to a result.
