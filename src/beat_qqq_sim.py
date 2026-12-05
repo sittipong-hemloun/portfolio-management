@@ -21,16 +21,17 @@ cohorts use raises.
 Starts (Review Focus 2): a start whose H monthly returns run past `last_outcome` is excluded
 and counted in `SimResult.n_excluded`, never truncated.
 
-Fast path (`path_dependent=False`, spec section 11): `decide` runs once a month for one unit
-cohort, and each cohort's wealth is a DCA through that unit's monthly series, charging cost
-on each contribution. It equals the full path at zero cost. With costs it charges the
-rebalance of a cohort's holdings and the deployment of its cash separately, where the full
-path nets them, so it is never cheaper: the gap is at most 2 * k * cash a month.
+Fast path (`path_dependent=False`, spec section 11; ruling R11): `decide` runs once a month
+for one unit cohort (C = 1), and that month's target is applied to every live cohort with
+the full-path accounting (the month's cash and the trades to target together, costs on the
+net dollars traded per side). Cohorts differ only through their own holdings and cash, so
+the fast path equals the full path at any cost; it saves the rule's work for C cohorts.
 """
 
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -79,7 +80,8 @@ class Rule(Protocol):
       before each call.
     - `path_dependent=False` (the fast path) promises the target depends on t and the bed
       only: such a rule returns a `target` every month and no `buy_only`. The fast path calls
-      it with one unit cohort (C = 1) started at the first start row.
+      it once a month for one unit cohort (C = 1, cash 1 at the first start row, then none)
+      and every live cohort trades to that target.
 
     The four attributes are read-only here, so plain fields, frozen dataclass fields and
     properties all satisfy the protocol.
@@ -228,19 +230,27 @@ def _apply(
     return new, sold
 
 
-# ---- the two paths --------------------------------------------------------------------
+# ---- the two paths: one book per cohort, decided per cohort or once a month -----------
+
+Decide = Callable[[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray], Decision]
 
 
-def _run_full(
-    rule: Rule, bed: Bed, starts: np.ndarray, cash: np.ndarray, k: np.ndarray, ret: np.ndarray
+def _run_books(
+    bed: Bed,
+    starts: np.ndarray,
+    cash: np.ndarray,
+    k: np.ndarray,
+    ret: np.ndarray,
+    decide: Decide,
+    name: str,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Every cohort's own book, month by month. Returns wealth, the pre-trade base (holdings
-    + cash) and the dollars sold, per cohort and age."""
+    """Every cohort's own book, month by month; `decide(t, held, age, t0, cash)` gives the
+    live cohorts' Decision. Returns wealth, the pre-trade base (holdings + cash) and the
+    dollars sold, per cohort and age."""
     n_c, hz = cash.shape
     rf = bed.col["RF"]
     hold = np.zeros((n_c, ret.shape[1]))
     wealth, base, sold = np.zeros((n_c, hz + 1)), np.zeros((n_c, hz)), np.zeros((n_c, hz))
-    memo: dict = {}
     for t in range(int(starts.min()), int(starts.max()) + hz):
         idx = np.flatnonzero((starts <= t) & (t < starts + hz))
         if not len(idx):
@@ -248,9 +258,8 @@ def _run_full(
         age = t - starts[idx]
         h = _to_rf(hold[idx], ret[t], rf)
         c = cash[idx, age]
-        memo[CASH_KEY] = c.copy()
-        dec = rule.decide(t, bed, h.copy(), age, starts[idx].copy(), memo)
-        new, sold[idx, age] = _apply(dec, h, c, float(k[t]), f"{rule.name} at row {t}")
+        dec = decide(t, h, age, starts[idx], c)
+        new, sold[idx, age] = _apply(dec, h, c, float(k[t]), f"{name} at row {t}")
         new = _to_rf(new, ret[t], rf)
         pre = h.sum(axis=1)
         wealth[idx, age] = np.where(age == 0, new.sum(axis=1), pre)
@@ -258,6 +267,19 @@ def _run_full(
         hold[idx] = new * (1.0 + np.nan_to_num(ret[t]))
     wealth[:, hz] = hold.sum(axis=1)
     return wealth, base, sold
+
+
+def _full_decide(rule: Rule, bed: Bed) -> Decide:
+    """Full path: the rule decides for the live cohorts themselves, one memo for the run."""
+    memo: dict = {}
+
+    def decide(
+        t: int, held: np.ndarray, age: np.ndarray, t0: np.ndarray, cash: np.ndarray
+    ) -> Decision:
+        memo[CASH_KEY] = cash.copy()
+        return rule.decide(t, bed, held.copy(), age, t0.copy(), memo)
+
+    return decide
 
 
 def _unit_target(dec: Decision, n_a: int, what: str) -> np.ndarray:
@@ -270,56 +292,38 @@ def _unit_target(dec: Decision, n_a: int, what: str) -> np.ndarray:
     return _weights(dec.target, (1, n_a), f"{what} target")[0]
 
 
-def _unit_series(
-    rule: Rule, bed: Bed, lo: int, hi: int, k: np.ndarray, ret: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """One unit cohort (cash 1 at row `lo`) through rows lo..hi. Per row: its target, its
-    drifted weights before trading (dead assets already in RF), the turnover sum|T - d| of
-    its holdings and the gross growth of the post-trade book."""
-    n_a, rf, rows = ret.shape[1], bed.col["RF"], hi - lo + 1
-    tgt, drift = np.zeros((rows, n_a)), np.zeros((rows, n_a))
-    tau, growth = np.zeros(rows), np.zeros(rows)
-    memo: dict = {}
-    d, v = np.zeros(n_a), 0.0
-    for i, t in enumerate(range(lo, hi + 1)):
-        d = _to_rf(d[None], ret[t], rf)[0]
-        cash = 1.0 if i == 0 else 0.0
-        memo[CASH_KEY] = np.array([cash])
-        dec = rule.decide(t, bed, (v * d)[None], np.array([i]), np.array([lo]), memo)
-        w = _unit_target(dec, n_a, f"{rule.name} at row {t}")
-        book = _to_rf(w[None], ret[t], rf)[0]
-        r = np.nan_to_num(ret[t])
-        g = float(book @ (1.0 + r))
-        if g <= 0:
-            raise ValueError(f"{rule.name} at row {t}: the unit book lost everything")
-        tgt[i], drift[i], tau[i], growth[i] = w, d, np.abs(w - d).sum(), g
-        v = (v * (1.0 - k[t] * tau[i]) + cash * (1.0 - k[t])) * g
-        d = book * (1.0 + r) / g
-    return tgt, drift, tau, growth
+class _Unit:
+    """Fast path (ruling R11): one unit cohort (cash 1 at row `lo`, then none) kept under the
+    full-path accounting. Its single `decide` call a month gives the target every live cohort
+    trades to; it also steps through rows where no cohort is live."""
 
+    def __init__(self, rule: Rule, bed: Bed, lo: int, k: np.ndarray, ret: np.ndarray) -> None:
+        self.rule, self.bed, self.lo, self.k, self.ret = rule, bed, lo, k, ret
+        self.hold = np.zeros((1, ret.shape[1]))
+        self.memo: dict = {}
+        self.next = lo
+        self.tgt = np.zeros(ret.shape[1])
 
-def _run_fast(
-    rule: Rule, bed: Bed, starts: np.ndarray, cash: np.ndarray, k: np.ndarray, ret: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """DCA through the unit series: V' = (V * (1 - k * tau) + c * (1 - k)) * g. Dollars sold
-    use the full path's netting, sum max(V * d - (V + c) * T, 0), so turnover matches it at
-    zero cost."""
-    n_c, hz = cash.shape
-    lo = int(starts.min())
-    tgt, drift, tau, growth = _unit_series(rule, bed, lo, int(starts.max()) + hz - 1, k, ret)
-    wealth, base, sold = np.zeros((n_c, hz + 1)), np.zeros((n_c, hz)), np.zeros((n_c, hz))
-    v = np.zeros(n_c)
-    for a in range(hz):
-        i = starts + a - lo
-        c, kt = cash[:, a], k[starts + a]
-        base[:, a] = v + c
-        held, want = v[:, None] * drift[i], (v + c)[:, None] * tgt[i]
-        sold[:, a] = np.clip(held - want, 0.0, None).sum(axis=1)
-        after = v * (1.0 - kt * tau[i]) + c * (1.0 - kt)
-        wealth[:, a] = after if a == 0 else v
-        v = after * growth[i]
-    wealth[:, hz] = v
-    return wealth, base, sold
+    def _step(self, t: int) -> None:
+        i, rf, r = t - self.lo, self.bed.col["RF"], self.ret[t]
+        cash = np.array([1.0 if i == 0 else 0.0])
+        h = _to_rf(self.hold, r, rf)
+        self.memo[CASH_KEY] = cash.copy()
+        age, t0 = np.array([i]), np.array([self.lo])
+        dec = self.rule.decide(t, self.bed, h.copy(), age, t0, self.memo)
+        self.tgt = _unit_target(dec, h.shape[1], f"{self.rule.name} at row {t}")
+        book, _ = _rebalance(h, cash, self.tgt[None], float(self.k[t]))
+        self.hold = _to_rf(book, r, rf) * (1.0 + np.nan_to_num(r))
+
+    def decide(
+        self, t: int, held: np.ndarray, age: np.ndarray, t0: np.ndarray, cash: np.ndarray
+    ) -> Decision:
+        if t < self.next - 1:
+            raise RuntimeError(f"fast path: row {t} asked after row {self.next - 1}")
+        while self.next <= t:
+            self._step(self.next)
+            self.next += 1
+        return Decision(target=np.tile(self.tgt, (len(age), 1)))
 
 
 # ---- inputs and the public entry points -----------------------------------------------
@@ -393,8 +397,11 @@ def simulate(
         raise ValueError(f"asset_ret: shape {ret.shape}, expected {bed.panel.month_ret.shape}")
     k = np.asarray(bed.costs, dtype=float) * float(cost_mult)
     _check_rows(bed, ret, k, int(s.min()), int(s.max()) + hz - 1)
-    run = _run_full if rule.path_dependent else _run_fast
-    wealth, base, sold = run(rule, bed, s, cash, k, ret)
+    if rule.path_dependent:
+        decide = _full_decide(rule, bed)
+    else:
+        decide = _Unit(rule, bed, int(s.min()), k, ret).decide
+    wealth, base, sold = _run_books(bed, s, cash, k, ret, decide, rule.name)
     nan = np.full_like(base, np.nan)
     cohort_ret = np.divide(wealth[:, 1:], base, out=nan, where=base > 0) - 1.0
     share = np.divide(sold, base, out=np.zeros_like(base), where=base > 0)

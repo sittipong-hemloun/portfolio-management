@@ -307,29 +307,37 @@ def test_cohorts_past_last_outcome_are_excluded_and_counted():
 
 
 def test_fast_path_equals_full_path_for_path_independent_rule():
+    """Ruling R11: the fast path asks the rule once a month (one unit cohort, C = 1) and every
+    live cohort trades to that target with the full-path accounting, so the two paths agree
+    with costs too."""
     rng = np.random.default_rng(7)
-    n = 130
+    n = 260
     assets = ("X0", "X1", "X2", "RF")
     r = rng.normal(0.008, 0.05, (n, 4))
     r[:, 3] = 0.003
     r[60:, 2] = np.nan  # X2 stops reporting
     r[30:35, 1] = np.nan  # X1 has an internal gap
-    w = rng.dirichlet(np.ones(4), size=n)  # targets keep weight on the dead assets too
-    bed = _bed(r, assets)
-    fast = sim.simulate(_ByRow(w, path_dependent=False), bed)
-    full = sim.simulate(_ByRow(w, path_dependent=True), bed)
-    assert np.isfinite(fast.wealth).all() and np.isfinite(full.wealth).all()
-    np.testing.assert_allclose(fast.wealth, full.wealth, rtol=0, atol=1e-9)
-    np.testing.assert_allclose(fast.cohort_ret, full.cohort_ret, rtol=0, atol=1e-9)
-    np.testing.assert_allclose(fast.turnover, full.turnover, rtol=0, atol=1e-9)
-    assert (full.turnover > 0).all()
+    w = rng.dirichlet(np.ones(4), size=n)  # rebalancing targets, weight on dead assets too
+    gap = np.array([0, 1, 2, 150, 151])  # no cohort is live at rows 87..149
+    for costs in (np.zeros(n), np.full(n, 0.0025)):
+        for starts in (np.arange(20), gap):
+            bed = _bed(r, assets, costs=costs, starts=starts)
+            fast = sim.simulate(_ByRow(w, path_dependent=False), bed)
+            full = sim.simulate(_ByRow(w, path_dependent=True), bed)
+            assert np.isfinite(fast.wealth).all() and np.isfinite(full.wealth).all()
+            np.testing.assert_allclose(fast.wealth, full.wealth, rtol=0, atol=1e-9)
+            np.testing.assert_allclose(fast.cohort_ret, full.cohort_ret, rtol=0, atol=1e-9)
+            np.testing.assert_allclose(fast.turnover, full.turnover, rtol=0, atol=1e-9)
+            assert (full.turnover > 0).all()
+    free = sim.simulate(_ByRow(w), _bed(r, assets, starts=gap))
+    assert (fast.wealth[:, -1] < free.wealth[:, -1]).all()  # the 25 bp costs bite
 
-    costly = _bed(r, assets, costs=np.full(n, 0.0025))
-    fast_c = sim.simulate(_ByRow(w, path_dependent=False), costly)
-    full_c = sim.simulate(_ByRow(w, path_dependent=True), costly)
-    # the unit series charges the month's cash and the rebalance separately (no netting)
-    assert (fast_c.wealth[:, 1:] <= full_c.wealth[:, 1:] * (1 + 1e-12)).all()
-    assert (full_c.wealth[:, -1] < full.wealth[:, -1]).all()
+    rec = _Recorder(_ByRow(w, path_dependent=False))
+    sim.simulate(rec, _bed(r, assets, starts=gap))
+    rows = [call["t"] for call in rec.calls]
+    assert rows == list(range(0, 151 + H))  # once a month, through the rows nobody holds
+    assert all(len(call["age"]) == 1 and call["t0"][0] == 0 for call in rec.calls)
+    assert [float(call["cash"][0]) for call in rec.calls[:2]] == [1.0, 0.0]
 
 
 def test_flex_exit_values_both_arms_on_same_date():
