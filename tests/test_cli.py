@@ -21,6 +21,7 @@ CLIS = [
     "fred.py",
     "outcomes.py",
     "watch.py",
+    "growth_replay.py",
 ]
 
 
