@@ -54,6 +54,8 @@ def memory_basket(
     Prices (never returns) are forward-filled on the union of weekdays from `start`,
     so a holiday in one market is a zero return for that member, not a lost day.
     The level is 1.0 on the first date where every member and `fx` have a price.
+    Raises ValueError on a non-positive price or FX rate on or after `start` (yfinance's
+    adjusted 000660.KS closes are negative before 2002-12-27).
     """
     ends = [s.dropna().index.max() for s in closes.values() if len(s.dropna())]
     if not ends:
@@ -70,9 +72,15 @@ def memory_basket(
         )
 
     fx_d = on_days(fx)
-    usd = pd.DataFrame(
-        {t: on_days(s) / fx_d if t in krw else on_days(s) for t, s in closes.items()}
-    )
+    local = {t: on_days(s) for t, s in closes.items()}
+    for name, s in [("fx", fx_d), *local.items()]:
+        bad = s[s <= 0]
+        if len(bad):
+            raise ValueError(
+                f"memory_basket: {name} has a non-positive value on "
+                f"{bad.index[0].date()} ({bad.iloc[0]}); start after it or clean the series"
+            )
+    usd = pd.DataFrame({t: s / fx_d if t in krw else s for t, s in local.items()})
     first = usd.dropna().index
     if len(first) == 0:
         return pd.Series(dtype=float)
