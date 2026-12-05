@@ -11,8 +11,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 import beat_qqq_data as bd  # noqa: E402
 import kfrench  # noqa: E402
+from etf_universe import load_run_config  # noqa: E402
 
 N_IND, N_MONTHS = 8, 10
+CFG = load_run_config()["beat_qqq_test"]
 
 
 def _daily(cols: list[str], rng: np.random.Generator) -> pd.DataFrame:
@@ -194,9 +196,21 @@ def test_second_source_never_spans_a_missing_month() -> None:
 
 # ---- part 2: beds and point-in-time signals ---------------------------------
 
-from etf_universe import load_run_config  # noqa: E402
 
-CFG = load_run_config()["beat_qqq_test"]
+def _rows365(cal: pd.DatetimeIndex, dates: pd.DatetimeIndex | list[pd.Timestamp]) -> np.ndarray:
+    """Brute force: rows of `cal` in the 365 calendar days up to and including each date."""
+    year = pd.Timedelta(days=365)
+    return np.array([float(((cal > d - year) & (cal <= d)).sum()) for d in dates])
+
+
+def _accrual(cal: pd.DatetimeIndex, dates: pd.DatetimeIndex) -> np.ndarray:
+    """Expected fee divisor: `_rows365`, with the calendar's first full window inside its
+    first 365 days."""
+    full_from = cal[0] + pd.Timedelta(days=365)
+    first_full = cal[cal >= full_from][0]
+    n = _rows365(cal, dates)
+    n[np.asarray(dates < full_from)] = _rows365(cal, [first_full])[0]
+    return n
 
 
 def _panel_daily(seed: int = 3, start: str = "2018-01-01", end: str = "2021-12-31") -> pd.DataFrame:
@@ -304,7 +318,7 @@ def _flat_ndx(idx: pd.DatetimeIndex) -> pd.Series:
 
 def test_qqq_proxy_continuous_at_splice() -> None:
     rng = np.random.default_rng(5)
-    idx = pd.bdate_range("2021-01-04", "2021-06-30")
+    idx = pd.bdate_range("2019-01-01", "2021-06-30")
     ndx = pd.Series(1000 * np.exp(np.cumsum(rng.normal(0, 0.01, len(idx)))), index=idx)
     qqq = pd.Series(50 * np.exp(np.cumsum(rng.normal(0, 0.012, len(idx)))), index=idx)
     splice = "2021-03-10"
@@ -314,21 +328,20 @@ def test_qqq_proxy_continuous_at_splice() -> None:
     assert proxy[s] / proxy[prev] - 1 == pytest.approx(qqq[s] / qqq[prev] - 1, abs=1e-12)
     after = proxy[proxy.index >= s]
     np.testing.assert_allclose(after / after.iloc[0], qqq[qqq.index >= s] / qqq[s], rtol=1e-12)
-    n = len(idx)  # the calendar's only year counts its own rows
-    before = proxy[proxy.index <= prev]
-    exp = ndx[ndx.index <= prev].pct_change().iloc[1:] + (0.01 - 0.002) / n
-    np.testing.assert_allclose(before.pct_change().iloc[1:], exp, rtol=1e-10)
+    pre = idx[(idx > idx[0]) & (idx <= prev)]
+    exp = ndx.pct_change()[pre] + (0.01 - 0.002) / _accrual(idx, pre)
+    np.testing.assert_allclose(proxy.pct_change()[pre], exp, rtol=1e-10)
     assert proxy.notna().all()
 
 
 def test_qqq_proxy_splice_day_without_prior_qqq_close_steps_on_ndx() -> None:
-    idx = pd.bdate_range("2021-01-04", "2021-06-30")
+    idx = pd.bdate_range("2020-01-01", "2021-06-30")
     ndx = pd.Series(np.linspace(1000, 1100, len(idx)), index=idx)
     s = pd.Timestamp("2021-03-10")
     qqq = pd.Series(np.linspace(50, 60, int((idx >= s).sum())), index=idx[idx >= s])
     proxy = bd.qqq_proxy(ndx, qqq, y=0.01, er=0.002, splice="2021-03-10")
     prev = idx[idx.get_loc(s) - 1]
-    n = len(idx)
+    n = _rows365(idx, [s])[0]
     assert proxy[s] / proxy[prev] - 1 == pytest.approx(ndx[s] / ndx[prev] - 1 + 0.008 / n)
     nxt = idx[idx.get_loc(s) + 1]
     assert proxy[nxt] / proxy[s] - 1 == pytest.approx(qqq[nxt] / qqq[s] - 1)
@@ -352,27 +365,36 @@ def test_qqq_proxy_adds_yield_minus_er_before_splice() -> None:
         )
     )
     assert len(days_2021) == 252
+    year = pd.Timedelta(days=365)
+    # a calendar that repeats every 365 days: every trailing 365-day window holds 252 rows
+    cal = (days_2021 - year).append(days_2021).append(days_2021 + year)
+    assert set(_rows365(cal, days_2021)) == {252.0}
     idx = pd.DatetimeIndex([pd.Timestamp("2020-12-31")]).append(days_2021)
     qqq = pd.Series(1.0, index=pd.bdate_range("2021-12-31", "2022-01-10"))
-    ndx = _flat_ndx(idx)
-    proxy = bd.qqq_proxy(ndx, qqq, y=0.01, er=0.002, splice="2022-01-03", calendar=idx)
+    proxy = bd.qqq_proxy(_flat_ndx(idx), qqq, y=0.01, er=0.002, splice="2022-01-03", calendar=cal)
     growth = proxy[pd.Timestamp("2021-12-31")] / proxy[pd.Timestamp("2020-12-31")]
     assert growth == pytest.approx((1 + (0.01 - 0.002) / 252) ** 252, rel=1e-12)
 
 
-def test_qqq_proxy_partial_first_year_uses_the_calendar_count() -> None:
-    cal = pd.bdate_range("2020-01-01", "2023-12-31")
-    n21 = int((cal.year == 2021).sum())
-    ndx = _flat_ndx(cal[(cal >= "2021-10-01") & (cal < "2023-01-01")])
-    qqq = pd.Series(1.0, index=cal[cal >= "2023-01-02"][:5])
-    ndx = pd.concat([ndx, _flat_ndx(qqq.index)])
-    with_cal = bd.qqq_proxy(ndx, qqq, y=0.01, er=0.002, splice="2023-01-02", calendar=cal)
-    oct_step = with_cal.pct_change().loc["2021-10-05"]
-    assert oct_step == pytest.approx(0.008 / n21)
-    # without a calendar the cut first year takes the count of the year after it
-    own = bd.qqq_proxy(ndx, qqq, y=0.01, er=0.002, splice="2023-01-02")
-    n22 = int((ndx.index.year == 2022).sum())
-    assert own.pct_change().loc["2021-10-05"] == pytest.approx(0.008 / n22)
+def _wednesdays_dropped(days: pd.DatetimeIndex, start: str, end: str) -> pd.DatetimeIndex:
+    """A calendar whose years differ in length: Wednesdays closed in [start, end]."""
+    return days[~((days >= start) & (days <= end) & (days.dayofweek == 2))]
+
+
+def test_qqq_proxy_accrual_reads_no_later_calendar() -> None:
+    cal = _wednesdays_dropped(
+        pd.bdate_range("2018-01-01", "2021-12-31"), "2020-07-01", "2020-12-31"
+    )
+    ndx = pd.Series(np.linspace(1000, 1500, len(cal)), index=cal)
+    qqq = pd.Series(1.0, index=pd.bdate_range("2021-12-01", "2021-12-31"))
+    full = bd.qqq_proxy(ndx, qqq, y=0.01, er=0.002, splice="2021-12-02", calendar=cal)
+    cut = pd.Timestamp("2020-05-29")
+    ndx_cut, cal_cut = ndx[:cut], cal[cal <= cut]
+    q_cut = pd.Series(1.0, index=[cut])
+    part = bd.qqq_proxy(ndx_cut, q_cut, y=0.01, er=0.002, splice=str(cut.date()), calendar=cal_cut)
+    np.testing.assert_allclose(part[: ndx_cut.index[-2]], full[: ndx_cut.index[-2]], rtol=1e-13)
+    step = full.pct_change()["2020-11-05"] - ndx.pct_change()["2020-11-05"]
+    assert step == pytest.approx(0.008 / _rows365(cal, [pd.Timestamp("2020-11-05")])[0])
 
 
 def test_cost_schedule_steps_on_locked_dates() -> None:
@@ -431,17 +453,23 @@ def test_levels_nan_before_first_value_and_flat_through_gaps() -> None:
     assert not bd.dead_mask(d)["x"].any()
 
 
-def test_net_of_er_uses_the_calendar_year_count_and_keeps_nan() -> None:
-    days = pd.bdate_range("2019-07-01", "2022-03-31")
+def test_net_of_er_accrues_over_trailing_365_day_rows_and_keeps_nan() -> None:
+    days = _wednesdays_dropped(
+        pd.bdate_range("2019-07-01", "2022-03-31"), "2020-07-01", "2020-12-31"
+    )
     d = pd.DataFrame({"x": 0.001, "y": 0.001}, index=days)
     d.loc[:"2020-06-30", "y"] = np.nan  # y starts later: still the calendar's count
     out = bd.net_of_er(d, 0.004)
-    n20, n21 = int((days.year == 2020).sum()), int((days.year == 2021).sum())
-    assert out.loc["2020-08-03", "y"] == pytest.approx(0.001 - 0.004 / n20)
-    assert out.loc["2020-08-03", "x"] == pytest.approx(0.001 - 0.004 / n20)
-    assert out.loc["2019-08-01", "x"] == pytest.approx(0.001 - 0.004 / n20)  # cut first year
-    assert out.loc["2022-02-01", "x"] == pytest.approx(0.001 - 0.004 / n21)  # cut last year
+    np.testing.assert_allclose(out["x"].to_numpy(), 0.001 - 0.004 / _accrual(days, days))
+    live = days[days > pd.Timestamp("2020-06-30")]
+    np.testing.assert_allclose(out.loc[live, "y"].to_numpy(), 0.001 - 0.004 / _accrual(days, live))
     assert out.loc[:"2020-06-30", "y"].isna().all()
+    # point in time: a later run (more calendar, later closures) leaves earlier days alone
+    cut = pd.Timestamp("2020-08-31")
+    early = bd.net_of_er(d.loc[:cut], 0.004)
+    np.testing.assert_allclose(early.to_numpy(), out.loc[:cut].to_numpy(), equal_nan=True)
+    with pytest.raises(ValueError, match="365 days"):
+        bd.net_of_er(d.loc[:"2020-03-31"], 0.004)
 
 
 def _long_kf(start: str, end: str, seed: int = 11) -> kfrench.KFData:
@@ -527,7 +555,8 @@ def test_design_bed_columns_benchmark_and_starts() -> None:
     on = int(np.flatnonzero(~pre)[0])
     assert fills[on] == pd.Timestamp("1985-10-01") and np.isfinite(p.month_ret[on, b])
     assert np.isinf(p.firms[:, b]).all() and np.isfinite(p.firms[:, 0]).all()
-    np.testing.assert_allclose(bed.costs[:-1], bd.cost_per_side(fills[:-1], cfg))
+    np.testing.assert_allclose(bed.costs[:-1], 0.0025)  # every fill is 1975-05..1998
+    assert np.isnan(bed.costs[-1])
     # starts: labels 1985-11.. while row s + 83 <= last_outcome
     labels = fills[bed.starts].to_period("M")
     assert str(labels[0]) == "1985-11"
@@ -549,10 +578,9 @@ def test_design_bed_market_and_sleeves_are_net_of_their_fees() -> None:
     assert fills is not None
     t = 30
     span = (kf.ff_d.index > fills[t]) & (kf.ff_d.index <= fills[t + 1])
-    n = 261.0  # weekdays in 1986, the synthetic calendar's count
+    n = _rows365(pd.DatetimeIndex(kf.ff_d.index), kf.ff_d.index[span])
     mkt = (kf.ff_d["Mkt-RF"] + kf.ff_d["RF"])[span] - cfg["er_bench"] / n
     chips = kf.ind49_d["Chips"][span] - cfg["er_sleeve"] / n
-    assert fills[t].year == 1986 and fills[t + 1].year == 1986
     assert p.month_ret[t, bed.col["M"]] == pytest.approx(float(np.prod(1 + mkt) - 1))
     assert p.month_ret[t, 1] == pytest.approx(float(np.prod(1 + chips) - 1))
     rf = kf.ff_d["RF"][span]
@@ -579,7 +607,61 @@ def test_confirm_bed_benchmarks_and_starts() -> None:
     assert int(bed.starts[-1]) + max(cfg["horizons"]) - 1 == bed.last_outcome
     t = 40
     span = (kf.p6_d.index > fills[t]) & (kf.p6_d.index <= fills[t + 1])
-    n = float((kf.p6_d.index.year == fills[t].year).sum())
-    assert fills[t].year == fills[t + 1].year
+    n = _rows365(pd.DatetimeIndex(kf.p6_d.index), kf.p6_d.index[span])
     big = kf.p6_d["BIG LoBM"][span] - cfg["er_bench"] / n
     assert p.month_ret[t, bed.col["B"]] == pytest.approx(float(np.prod(1 + big) - 1))
+
+
+def test_confirm_bed_refuses_a_last_start_that_does_not_fit() -> None:
+    kf = _long_kf("1999-01-04", "2010-12-31")
+    cfg = {
+        **CFG,
+        "confirm": {"first_start": "2001-01", "last_start": "2003-01", "outcome_end": "2008-12"},
+    }
+    with pytest.raises(ValueError, match="last_start 2003-01"):
+        bd.build_confirm_bed(kf, cfg)
+
+
+def test_bed_costs_step_at_the_locked_fill_dates() -> None:
+    kf = _long_kf("1974-01-02", "1999-06-30")
+    cfg = {
+        **CFG,
+        "confirm": {"first_start": "1975-01", "last_start": "1975-06", "outcome_end": "1999-01"},
+    }
+    bed = bd.build_confirm_bed(kf, cfg)
+    fills = bed.panel.fills
+    assert fills is not None
+    want = {"1975-04-01": 0.005, "1975-05-01": 0.0025, "1998-12-01": 0.0025, "1999-01-01": 0.0015}
+    for day, cost in want.items():
+        t = int(np.flatnonzero(fills == pd.Timestamp(day))[0])
+        assert bed.costs[t] == pytest.approx(cost), day
+
+
+def test_signal_panel_truncation_equivalence() -> None:
+    rng = np.random.default_rng(17)
+    wk = pd.bdate_range("2017-01-02", "2020-12-31")
+    sats = pd.date_range("2017-01-07", "2017-12-30", freq="W-SAT")  # Saturday sessions
+    days = _wednesdays_dropped(wk.union(sats), "2019-07-01", "2019-12-31")
+    daily = pd.DataFrame(
+        rng.normal(0.0003, 0.01, (len(days), 3)), index=days, columns=["a", "b", "c"]
+    )
+    daily.loc[:"2017-05-15", "b"] = np.nan  # starts later
+    daily.loc["2018-03-14", "c"] = np.nan  # an internal gap
+    firms = pd.DataFrame(
+        15.0, index=pd.date_range("2017-01-31", "2020-12-31", freq="ME"), columns=["a", "b"]
+    )
+    me = _month_ends(days)
+    full = bd.build_signal_panel(daily, firms, me)
+    signals = ("me_level", "hi365", "rv_month", "vol182", "firms", "alive", "month_ok")
+    for when in ("2017-11-30", "2019-09-30", "2019-12-31"):
+        t = int(np.flatnonzero(me == pd.Timestamp(when))[0])
+        part = bd.build_signal_panel(daily.loc[: me[t]], firms, me[: t + 1])
+        for field in signals:
+            np.testing.assert_array_equal(
+                getattr(part, field), getattr(full, field)[: t + 1], err_msg=f"{field} {when}"
+            )
+        # a fill lies after its month-end: only fills up to month-end t exist in `part`
+        np.testing.assert_array_equal(part.fill_level[:t], full.fill_level[:t])
+        np.testing.assert_array_equal(part.month_ret[: t - 1], full.month_ret[: t - 1])
+        assert part.fills is not None and full.fills is not None
+        assert part.fills[:t].equals(full.fills[:t])

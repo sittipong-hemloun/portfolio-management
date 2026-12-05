@@ -205,22 +205,38 @@ def gate(
 # have Saturday sessions through 1952), so these windows count calendar days, not rows.
 HI_WINDOW = "365D"
 VOL_WINDOW = "182D"
+# Annual rates are spread, and vols annualized, over the trading rows of the 365 calendar
+# days to each day (ruling R10: point in time, so a year's later closures are not read).
+YEAR_WINDOW = "365D"
 UNIVERSES = ("kf49", "kf10")
 ETF_UNIVERSES = ("u1", "u2")  # filled by the ETF stage's bed; empty in the KF beds
 
 
-def _year_days(dates: pd.DatetimeIndex, calendar: pd.DatetimeIndex) -> np.ndarray:
-    """Trading days of each date's calendar year, counted on `calendar` (Saturdays included).
+def _rows_in_year(dates: pd.DatetimeIndex, calendar: pd.DatetimeIndex) -> np.ndarray:
+    """Rows of `calendar` in the `YEAR_WINDOW` (365 calendar days) up to and including each
+    date: Saturday sessions count, days after the date never do."""
+    cal = pd.DatetimeIndex(calendar).sort_values().as_unit("ns")
+    d = pd.DatetimeIndex(dates).as_unit("ns")
+    hi = cal.searchsorted(d, side="right")
+    lo = cal.searchsorted(d - pd.Timedelta(YEAR_WINDOW), side="right")
+    return (hi - lo).astype(float)
 
-    The calendar's first and last years may be cut by its own start and end (Ken French
-    1926 starts in July, 2026 ends in September): with three or more years, those two
-    take the count of the year next to them. A year the calendar lacks gives NaN.
-    """
-    counts = pd.Series(pd.DatetimeIndex(calendar).year).value_counts().sort_index()
-    if len(counts) >= 3:
-        counts.iloc[0] = counts.iloc[1]
-        counts.iloc[-1] = counts.iloc[-2]
-    return counts.reindex(pd.DatetimeIndex(dates).year).to_numpy(dtype=float)
+
+def _accrual_rows(dates: pd.DatetimeIndex, calendar: pd.DatetimeIndex) -> np.ndarray:
+    """Divisor for a per-day share of an annual rate: `_rows_in_year` on `calendar`. Dates
+    inside the calendar's first 365 days (whose window the calendar cuts) take the count of
+    its first full window; no cohort or signal reads those days. A date with no calendar row
+    in its window gives NaN."""
+    cal = pd.DatetimeIndex(calendar).sort_values().as_unit("ns")
+    d = pd.DatetimeIndex(dates).as_unit("ns")
+    full_from = cal[0] + pd.Timedelta(YEAR_WINDOW)
+    if cal[-1] < full_from:
+        raise ValueError(f"calendar {cal[0].date()}..{cal[-1].date()} spans under 365 days")
+    first_full = cal[cal.searchsorted(full_from, side="left")]
+    n = _rows_in_year(d, cal)
+    n[np.asarray(d < full_from)] = _rows_in_year(pd.DatetimeIndex([first_full]), cal)[0]
+    n[n == 0] = np.nan
+    return n
 
 
 def levels(daily_ret: pd.DataFrame) -> pd.DataFrame:
@@ -274,9 +290,11 @@ def cost_per_side(dates: pd.DatetimeIndex, cfg: dict, mult: float = 1.0) -> np.n
 
 
 def net_of_er(daily_ret: pd.DataFrame, er: float) -> pd.DataFrame:
-    """Subtract an annual fee `er` spread over each calendar year's trading days (counted on
-    the frame's own index, not on a column's valid days). NaN stays NaN."""
-    n = _year_days(pd.DatetimeIndex(daily_ret.index), pd.DatetimeIndex(daily_ret.index))
+    """Subtract an annual fee `er` as `er / n` a day, n = trading rows of the frame's own
+    index in the 365 calendar days to that day (`_accrual_rows`; not a column's valid days).
+    NaN stays NaN."""
+    idx = pd.DatetimeIndex(daily_ret.index)
+    n = _accrual_rows(idx, idx)
     return daily_ret.sub(er / n, axis=0)
 
 
@@ -292,15 +310,15 @@ def qqq_proxy(
     """Daily total-return level of the QQQ proxy (spec section 3), 1.0 on ^NDX's first day.
 
     Built by chaining daily returns, never by joining levels, so it cannot jump:
-    - before `splice`: ^NDX price return + (y - er) / n, n = trading days of that calendar
-      year counted on `calendar` (default: ^NDX's own index; see `_year_days` for cut years)
+    - before `splice`: ^NDX price return + (y - er) / n, n = trading rows of `calendar`
+      (default: ^NDX's own index) in the 365 calendar days to that day (`_accrual_rows`)
     - from `splice` on: QQQ's adjusted return. If QQQ has no close before the splice day
       (real QQQ starts on it), the step into the splice day is ^NDX's + (y - er) / n.
     """
     ndx, qqq = ndx.dropna().astype(float), qqq.dropna().astype(float)
     s = pd.Timestamp(splice)
     cal = pd.DatetimeIndex(ndx.index if calendar is None else calendar)
-    n = _year_days(pd.DatetimeIndex(ndx.index), cal)
+    n = _accrual_rows(pd.DatetimeIndex(ndx.index), cal)
     ndx_ret = ndx / ndx.shift(1) - 1 + (y - er) / n
     pre = ndx_ret[ndx.index < s]
     post = (qqq / qqq.shift(1) - 1)[qqq.index >= s].copy()
@@ -326,7 +344,7 @@ class SignalPanel:
     - `me_level`: level at month-end t; `hi365`: max daily level over the 365 calendar
       days to t; `rv_month`: variance of the daily returns inside calendar month t;
       `vol182`: SD of daily returns over the 182 calendar days to t, annualized with the
-      trading days of t's calendar year
+      trading rows of the 365 calendar days to t
     - `firms`: firm count of month t (by calendar month), inf for non-industry assets
     - `alive`: has a level and reports a return on the month-end day
     - `month_ok`: month t is complete (level at t-1, no missing day in the month, alive)
@@ -393,7 +411,7 @@ def _rolling_signals(
     """hi365, vol182 and rv_month sampled at the month-end rows (calendar-day windows)."""
     days = pd.DatetimeIndex(r.index)
     hi365 = lv.rolling(HI_WINDOW).max().to_numpy()[pos]
-    ann = np.sqrt(_year_days(me, days))[:, None]
+    ann = np.sqrt(_rows_in_year(me, days))[:, None]
     vol182 = r.rolling(VOL_WINDOW).std().to_numpy()[pos] * ann
     rv = r.groupby(days.to_period("M")).var().reindex(me.to_period("M")).to_numpy()
     return {"hi365": hi365, "vol182": vol182, "rv_month": rv}
@@ -517,17 +535,24 @@ def _starts(fills: pd.DatetimeIndex, stage: dict, last_outcome: int, horizon: in
     label = fills.to_period("M")
     s = np.arange(len(fills))
     ok = np.asarray(fills.notna()) & np.asarray(label >= pd.Period(stage["first_start"], "M"))
+    fits = s + horizon - 1 <= last_outcome
     if stage.get("last_start") is not None:
-        ok &= np.asarray(label <= pd.Period(stage["last_start"], "M"))
-    ok &= s + horizon - 1 <= last_outcome
-    return np.flatnonzero(ok)
+        last = pd.Period(stage["last_start"], "M")
+        ok &= np.asarray(label <= last)
+        if not (ok & fits & np.asarray(label == last)).any():
+            raise ValueError(
+                f"last_start {last}: no first fill that month with {horizon} monthly returns "
+                f"by row {last_outcome}"
+            )
+    return np.flatnonzero(ok & fits)
 
 
 def _outcomes_from(panel: SignalPanel, name: str, start: pd.Timestamp) -> SignalPanel:
     """Blank `fill_level` and `month_ret` of `name` for fills before `start`; its signal
     fields keep their earlier history."""
     j = panel.assets.index(name)
-    assert panel.fills is not None
+    if panel.fills is None:
+        raise ValueError("panel has no fill dates")
     fl, mr = panel.fill_level.copy(), panel.month_ret.copy()
     fl[np.asarray(panel.fills < start), j] = np.nan
     gone = np.isnan(fl[:, j])
@@ -599,7 +624,8 @@ def _bed(
     panel = build_signal_panel(daily, firms, pd.DatetimeIndex(fill_dates(daily.index).index))
     for name, start in outcome_start.items():
         panel = _outcomes_from(panel, name, start)
-    assert panel.fills is not None
+    if panel.fills is None:
+        raise ValueError("panel has no fill dates")
     names = list(panel.assets)
     col = {n: names.index(n) for n in ("B", "B1", "M", "RF") if n in names}
     col.update({a: col[b] for a, b in alias.items()})
