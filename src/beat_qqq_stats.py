@@ -516,14 +516,19 @@ class _Joint:
     n: int
 
 
-def _joint_draws(C: np.ndarray, B: int, block: float, seed: int) -> _Joint:
+def _joint_draws(
+    C: np.ndarray, B: int, block: float, seed: int, *, min_rows: int = 2, who: str = "stepm"
+) -> _Joint:
     """Rows NaN in any column dropped (ruling R23: the caller stacks C(60) and C(84), so only
-    rows live at both horizons stay), then B resamples of whole rows with the caller's one
-    mean block length (ruling R22), the same rows for every column. A column with no variance
-    (range <= ZERO_VAR_TOL, e.g. the benchmark twin) is dead: never divided by."""
+    rows live at both horizons stay), checked against `min_rows`, then B resamples of whole
+    rows with the caller's one mean block length (ruling R22), the same rows for every
+    column. A column with no variance (range <= ZERO_VAR_TOL, e.g. the benchmark twin) is
+    dead: never divided by."""
     if int(B) < 2:
         raise ValueError(f"B = {B}: need at least 2 draws")
     x = _complete_rows(C)
+    if len(x) < min_rows:
+        raise ValueError(f"{who}: {len(x)} complete rows; need at least {min_rows}")
     bm = bootstrap_means(x, float(block), int(B), np.random.default_rng(int(seed)))
     mean = x.mean(axis=0)
     sd = bm.std(axis=0, ddof=1)
@@ -584,11 +589,9 @@ def spa(C: np.ndarray, B: int, block: float, seed: int) -> dict[str, float]:
     One departure from the paper: p = (1 + #{T*_b >= T}) / (B + 1) (the R21 convention)
     instead of #{T*_b > T} / B, so that T = 0 (no column above 0) gives p = 1 rather than a
     lower p near 0. Rows, block and seed as in `stepm`; a dead column enters no max. Needs
-    n >= 3 rows (ln ln n).
+    n >= 3 rows (ln ln n), checked before any draw.
     """
-    j = _joint_draws(C, B, block, seed)
-    if j.n < 3:
-        raise ValueError(f"spa: {j.n} complete rows; need at least 3")
+    j = _joint_draws(C, B, block, seed, min_rows=3, who="spa")
     if not j.live.any():
         return dict.fromkeys(SPA_VERSIONS, 1.0)
     t, z = j.t[j.live], j.z[:, j.live]
@@ -677,8 +680,10 @@ def expected_max_sharpe(ir_var: float, n_trials: float, rho_bar: float) -> float
     ratios with variance `ir_var` across trials,
         sqrt(ir_var) ((1 - g) PhiInv(1 - 1/N-hat) + g PhiInv(1 - 1/(N-hat e))),
     g = Euler-Mascheroni, N-hat = rho_bar + (1 - rho_bar) n_trials (correlated trials count
-    as fewer). N-hat <= 1 (one effective trial, nothing to deflate) gives 0; the bracket is
-    floored at 0 (it dips below for N-hat just above 1, where the asymptotic form fails)."""
+    as fewer). N-hat <= 1 (one effective trial, nothing to deflate) gives 0.
+    Departure from the paper: the bracket is floored at 0. The asymptotic form goes negative
+    for N-hat in (1, about 1.28), while the expected maximum of N-hat >= 1 null Sharpe
+    ratios is never below 0, so there SR_0 = 0 rather than a negative hurdle."""
     v, n, rho = float(ir_var), float(n_trials), float(rho_bar)
     if not (np.isfinite(v) and v >= 0.0 and np.isfinite(n) and n >= 1.0 and 0.0 <= rho <= 1.0):
         raise ValueError(f"ir_var = {v}, n_trials = {n}, rho_bar = {rho}: out of range")
@@ -726,9 +731,11 @@ def episodes(bench_level_m: np.ndarray, dd: float, max_after: int) -> list[tuple
     level is <= (1 + dd) x that peak. The episode starts at the peak month and ends at the
     earlier of the recovery month (the first back at the peak, included) and `max_after`
     months after the trough (the spell's first lowest month), and at the last row when the
-    data end first. Episodes that share a row (a recovery month that is also the next peak)
-    merge. Defined from the benchmark alone; rows are those of `bench_level_m`, which the
-    caller aligns with C's calendar rows.
+    data end first. Each fall is its own event and episodes are never merged (ruling R25):
+    when a recovery month is also the next peak, two consecutive episodes share that row,
+    the only overlap possible (an episode ends by b + 1, the next spell starts after it).
+    Defined from the benchmark alone; rows are those of `bench_level_m`, which the caller
+    aligns with C's calendar rows.
     """
     lv = np.asarray(bench_level_m, dtype=float)
     if lv.ndim != 1 or len(lv) < 2 or not np.isfinite(lv).all() or (lv <= 0).any():
@@ -742,21 +749,21 @@ def episodes(bench_level_m: np.ndarray, dd: float, max_after: int) -> list[tuple
         trough = a + int(np.argmin(lv[a : b + 1]))
         if lv[trough] > (1.0 + float(dd)) * peak[a]:
             continue
-        end = min(b + 1, last, trough + int(max_after))
-        if out and a - 1 <= out[-1][1]:
-            out[-1] = (out[-1][0], max(out[-1][1], end))
-        else:
-            out.append((a - 1, end))
+        out.append((a - 1, min(b + 1, last, trough + int(max_after))))
     return out
 
 
 def loeo(C: np.ndarray, episodes: list[tuple[int, int]]) -> np.ndarray:
     """For each episode (start, end inclusive, rows of C), the mean of C without that
     episode's rows, NaN rows ignored (per column when C is T x K). NaN when no finite row is
-    left. Returns one value per episode (len(episodes) x K for a 2-D C)."""
+    left. Returns one value per episode (len(episodes) x K for a 2-D C). With no episode the
+    result is empty, shape (0,) or (0, K), and a gate "positive after removing any one
+    episode" (R1) holds vacuously."""
     x = np.asarray(C, dtype=float)
     if x.ndim not in (1, 2):
         raise ValueError(f"C: {x.ndim} dimensions, expected T or T x K")
+    if not episodes:
+        return np.empty((0, *x.shape[1:]))
     out = []
     for s, e in episodes:
         if not 0 <= int(s) <= int(e) < len(x):

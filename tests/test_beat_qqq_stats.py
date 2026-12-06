@@ -457,6 +457,15 @@ def test_spa_bounds():
         assert v == pytest.approx(1 / 200)
 
 
+def test_spa_checks_rows_before_bootstrapping(monkeypatch):
+    def no_draws(*args, **kwargs):
+        raise AssertionError("bootstrap_means called before the row check")
+
+    monkeypatch.setattr(st, "bootstrap_means", no_draws)
+    with pytest.raises(ValueError, match="spa: 2 complete rows"):
+        st.spa(np.array([[0.1, 0.2], [0.3, np.nan], [0.2, 0.1]]), 99, 3.0, SEED)
+
+
 def test_joint_tests_skip_zero_variance_column_and_drop_incomplete_rows():
     """A benchmark twin (C == 0) is never rejected and never divides by zero; rows NaN in any
     column are dropped from all (ruling R23: C(60) and C(84) stacked on common rows)."""
@@ -538,7 +547,9 @@ def test_deflated_sharpe_matches_worked_example():
     trials has an annualized SR of 2.5 on T = 1250 daily returns (five years, 250 days a
     year), V[SR_n] = 1/2 annualized, skewness -3, kurtosis 10. Expected: SR_0 = 0.1132 a day
     (1.7894 annualized) and DSR = 0.9004, the paper's values as recalled and recomputed from
-    its formula (not checked against the PDF here)."""
+    its formula (not checked against the PDF here). The same formula at 252 days a year gives
+    0.89967, matching a third-party implementation run on these inputs: that corroborates the
+    formula, not the paper's printed values."""
     sr, var = 2.5 / np.sqrt(250), 0.5 / 250
     assert st.expected_max_sharpe(var, 100, 0.0) == pytest.approx(0.1132, abs=5e-5)
     dsr = st.deflated_sharpe(sr, 1250, -3.0, 10.0, var, 100, 0.0)
@@ -589,9 +600,14 @@ def test_episode_runs_from_peak_to_recovery_or_36m_after_trough():
     assert st.episodes(short, EP_DD, EP_AFTER)[-1] == (34, 59)
 
 
-def test_episodes_merge_when_recovery_is_the_next_peak():
+def test_episodes_sharing_a_row_stay_separate():
+    """Ruling R25: each fall is its own event for LOEO, never merged, even when the recovery
+    month (row 10) is also the next episode's peak."""
     lv = _level([(0, 100), (5, 70), (10, 100), (15, 75), (20, 100), (25, 101)])
-    assert st.episodes(lv, EP_DD, EP_AFTER) == [(0, 20)]
+    eps = st.episodes(lv, EP_DD, EP_AFTER)
+    assert eps == [(0, 10), (10, 20)]
+    C = np.arange(26, dtype=float)
+    np.testing.assert_allclose(st.loeo(C, eps), [C[11:].mean(), np.r_[C[:10], C[21:]].mean()])
     assert st.episodes(lv, -0.35, EP_AFTER) == []
 
 
@@ -604,6 +620,13 @@ def test_loeo_drops_episode_months():
     assert np.isnan(st.loeo(C, [(0, 9)])[0])
     with pytest.raises(ValueError):
         st.loeo(C, [(5, 10)])
+
+
+def test_loeo_without_episodes_is_empty():
+    """No episode: nothing to leave out, so R1's "after removing any one" holds vacuously."""
+    C = np.arange(10, dtype=float)
+    assert st.loeo(C, []).shape == (0,)
+    assert st.loeo(np.column_stack([C, -C, C]), []).shape == (0, 3)
 
 
 def test_top2_block_share():
