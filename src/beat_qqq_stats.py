@@ -22,27 +22,37 @@
 - `cohort_block_ci`: approximate 90% CIs of E1 and E2 from circular blocks of cohorts, and
   `n_eff` = p(1 - p) / Var_boot(p) for p = P(beat).
 - `hac_se`: Newey-West / Hansen-Hodrick standard error of a mean, a cross-check only.
+- `make_placebo_rule` / `placebo`: matched-mechanics random procedures for spec §7 / §8 R4.
+- `ConfirmBedBuilder` / `make_confirm_bed_builder` / `input_bootstrap`: stationary whole-month
+  block resampling preserving intra-month daily returns & firm counts for 90% CIs and `n_eff`.
 
-Pure numpy; no I/O and no verdicts (those are `beat_qqq_test`'s). Bootstrap sizes, block
-lengths and seeds are arguments: the CLI reads them from `beat_qqq_test.boot` in run.yaml.
+No I/O and no verdicts (those are `beat_qqq_test`'s). Bootstrap sizes, block lengths and seeds
+are arguments: the CLI reads them from `beat_qqq_test.boot` in run.yaml.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import math
 import sys
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import NormalDist
+from typing import Any
 
 import numpy as np
+import pandas as pd
 
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "config"))
 
+import beat_qqq_data as bd  # noqa: E402
+import beat_qqq_rules as br  # noqa: E402
+import beat_qqq_sim as sim  # noqa: E402
 from beat_qqq_sim import SimResult, cash_schedule  # noqa: E402
+from kfrench import KFData  # noqa: E402
 
 # Spec section 5 definitions (not tunable): a beat needs W_k > W_B (1 + TIE_TOL); the
 # scorecard's regret tail is the 10th percentile of W_k / W_B and the shares above 1.10 and
@@ -798,3 +808,629 @@ def top2_block_share(C: np.ndarray, block: int) -> float:
     if not total > 0.0:
         return float("inf")
     return float(np.sort(sums)[-2:].sum() / total)
+
+
+# ---- placebo procedures (spec section 7 & section 8 R4) --------------------------------
+
+
+@dataclass(frozen=True, eq=False)
+class _HoldBenchCol(br.RuleBase):
+    """Hold 100% of one named bed column (`B` or `B1`) for placebo / bootstrap comparisons."""
+
+    name: str = "BENCH_HOLD"
+    col_name: str = "B"
+
+    def target(self, t: int, bed: bd.Bed) -> np.ndarray:
+        w = np.zeros(len(bed.panel.assets))
+        w[bed.col[self.col_name]] = 1.0
+        return w
+
+
+@dataclass(frozen=True, eq=False)
+class _RandScoreMixin:
+    """Replaces `score(t, bed)` with pre-drawn point-in-time uniform random scores."""
+
+    rand_scores: np.ndarray = field(kw_only=True)
+
+    def score(self, t: int, bed: bd.Bed) -> np.ndarray:
+        return self.rand_scores[t]
+
+
+@dataclass(frozen=True, eq=False)
+class _RandMomentum(_RandScoreMixin, br.Momentum):
+    pass
+
+
+@dataclass(frozen=True, eq=False)
+class _RandVolScaled(_RandScoreMixin, br.VolScaledMomentum):
+    pass
+
+
+@dataclass(frozen=True, eq=False)
+class _RandFaber(_RandScoreMixin, br.Faber):
+    pass
+
+
+@dataclass(frozen=True, eq=False)
+class _RandFaberHedge(_RandScoreMixin, br.FaberHedge):
+    below_mask: np.ndarray = field(kw_only=True)
+
+    def _below(self, t: int, bed: bd.Bed, cols: np.ndarray) -> np.ndarray:
+        return self.below_mask[t, cols]
+
+
+@dataclass(frozen=True, eq=False)
+class _RandLowVol(_RandScoreMixin, br.LowVol):
+    pass
+
+
+@dataclass(frozen=True, eq=False)
+class _RandShortMom(_RandScoreMixin, br.ShortMomentum):
+    pass
+
+
+@dataclass(frozen=True, eq=False)
+class _RandHighProx(_RandScoreMixin, br.HighProximity):
+    pass
+
+
+@dataclass(frozen=True, eq=False)
+class _RandReversal(_RandScoreMixin, br.Reversal):
+    pass
+
+
+@dataclass(frozen=True, eq=False)
+class _RandRepoSleeves(_RandScoreMixin, br.RepoSleeves):
+    """Random initial 4 sleeves at t0 + random `dip_pick` among active dip candidates."""
+
+    dip_scores: np.ndarray = field(kw_only=True)
+
+    def dip_pick(self, t: int, bed: bd.Bed, held: np.ndarray, ws: np.ndarray) -> np.ndarray:
+        cand = self.dip_candidates(t, bed, held, ws)
+        sc = np.where(cand, self.dip_scores[t][None, :], -np.inf)
+        pick = np.argmax(sc, axis=1)
+        pick[~cand.any(axis=1)] = -1
+        return pick
+
+
+@dataclass(frozen=True, eq=False)
+class _RandRunupExit(br.RunupExit):
+    """Random run-up exit flags preserving the empirical trigger rate on the active span."""
+
+    runup_mask: np.ndarray = field(kw_only=True)
+
+    def runup(self, lo: int, t: int, bed: bd.Bed) -> np.ndarray:
+        return self.runup_mask[lo : t + 1]
+
+
+@dataclass(frozen=True, eq=False)
+class _PermutedTargets(br.RuleBase):
+    """Path-independent placebo holding pre-permuted monthly target weights."""
+
+    targets: np.ndarray = field(kw_only=True)
+    lb: int = field(default=0, kw_only=True)
+
+    @property
+    def lookback(self) -> int:
+        return self.lb
+
+    def target(self, t: int, bed: bd.Bed) -> np.ndarray:
+        return self.targets[t]
+
+
+def _init_fields(rule: Any) -> dict[str, Any]:
+    return {f.name: getattr(rule, f.name) for f in dataclasses.fields(rule) if f.init}
+
+
+def _active_span(bed: bd.Bed) -> tuple[int, int]:
+    hz = sim.horizon()
+    return int(bed.starts.min()), int(bed.starts.max()) + hz - 1
+
+
+def _placebo_faber_hedge(
+    rule: br.FaberHedge,
+    bed: bd.Bed,
+    rng: np.random.Generator,
+    cache: dict[Any, Any],
+    scores: np.ndarray,
+) -> sim.Rule:
+    T, N = bed.panel.me_level.shape
+    lo, hi = _active_span(bed)
+    key = ("faber_hedge", rule.name, id(bed))
+    mask = np.zeros((T, N), dtype=bool)
+    if rule.hedge == "market":
+        m_col = bed.col[rule.market]
+        if key not in cache:
+            cache[key] = np.array(
+                [bool(rule._below(t, bed, np.array([m_col]))[0]) for t in range(lo, hi + 1)],
+                dtype=bool,
+            )
+        mask[lo : hi + 1, m_col] = rng.permutation(cache[key])
+    else:
+        univ = bed.universes[rule.universe]
+        if key not in cache:
+            real = np.zeros((hi - lo + 1, len(univ)), dtype=bool)
+            for i, t in enumerate(range(lo, hi + 1)):
+                lv = bed.panel.me_level[t, univ]
+                sma = bed.panel.sma(t, rule.sma_months)[univ]
+                ok = np.isfinite(lv) & np.isfinite(sma)
+                real[i, ok] = lv[ok] < sma[ok]
+            cache[key] = real
+        flat = rng.permutation(cache[key].ravel()).reshape(cache[key].shape)
+        mask[lo : hi + 1, univ] = flat
+    return _RandFaberHedge(**_init_fields(rule), rand_scores=scores, below_mask=mask)
+
+
+def _placebo_tsmom(
+    rule: br.IndustryTSMOM, bed: bd.Bed, rng: np.random.Generator, cache: dict[Any, Any]
+) -> sim.Rule:
+    T, N = bed.panel.me_level.shape
+    lo, hi = _active_span(bed)
+    key = ("tsmom", rule.name, id(bed))
+    if key not in cache:
+        sigs: list[np.ndarray] = []
+        sels: list[np.ndarray] = []
+        for t in range(lo, hi + 1):
+            s = rule.signal(t, bed)
+            sel = np.flatnonzero(np.isfinite(s))
+            sigs.append(s[sel].copy())
+            sels.append(sel)
+        cache[key] = (sigs, sels)
+    sigs, sels = cache[key]
+    order = rng.permutation(len(sigs))
+    rf = bed.col["RF"]
+    targets = np.zeros((T, N))
+    targets[:, rf] = 1.0
+    for i, src_i in enumerate(order):
+        sel = sels[i]
+        w = np.zeros(N)
+        if len(sel) and len(sigs[src_i]):
+            vals = rng.permutation(sigs[src_i])
+            vals = np.resize(vals, len(sel)) if len(vals) < len(sel) else vals[: len(sel)]
+            w[sel] = vals / float(len(sel))
+        w[rf] += max(0.0, 1.0 - float(w.sum()))
+        targets[lo + i] = w
+    return _PermutedTargets(
+        name=rule.name,
+        universe=rule.universe,
+        min_firms=rule.min_firms,
+        targets=targets,
+        lb=rule.lookback,
+    )
+
+
+def _placebo_permuted_timing(
+    rule: br.RuleBase, bed: bd.Bed, rng: np.random.Generator, cache: dict[Any, Any]
+) -> sim.Rule:
+    T, N = bed.panel.me_level.shape
+    lo, hi = _active_span(bed)
+    key = ("timing", rule.name, id(bed))
+    if key not in cache:
+        cache[key] = np.vstack([rule.target(t, bed) for t in range(lo, hi + 1)])
+    real_w = cache[key]
+    targets = np.zeros((T, N))
+    targets[:, bed.col["RF"]] = 1.0
+    targets[lo : hi + 1] = real_w[rng.permutation(len(real_w))]
+    return _PermutedTargets(
+        name=rule.name,
+        universe=rule.universe,
+        min_firms=rule.min_firms,
+        targets=targets,
+        lb=rule.lookback,
+    )
+
+
+def make_placebo_rule(
+    rule: sim.Rule, bed: bd.Bed, rng: np.random.Generator, cache: dict[Any, Any]
+) -> sim.Rule:
+    """Wrap `rule` with seeded point-in-time random selection/timing keeping exact mechanics."""
+    T, N = bed.panel.me_level.shape
+    if isinstance(rule, br.CoreSatellite):
+        return dataclasses.replace(
+            rule, satellite=make_placebo_rule(rule.satellite, bed, rng, cache)
+        )
+    if isinstance(rule, br.ValueMomentum):
+        return dataclasses.replace(
+            rule,
+            momentum=make_placebo_rule(rule.momentum, bed, rng, cache),  # type: ignore[arg-type]
+            value=make_placebo_rule(rule.value, bed, rng, cache),  # type: ignore[arg-type]
+        )
+    if isinstance(rule, br.RunupExit):
+        lo, hi = _active_span(bed)
+        key = ("runup", rule.name, id(bed))
+        univ = bed.universes[rule.universe]
+        if key not in cache:
+            cache[key] = rule.runup(lo, hi, bed)[:, univ].copy()
+        mask = np.zeros((T, N), dtype=bool)
+        mask[lo : hi + 1, univ] = rng.permutation(cache[key].ravel()).reshape(cache[key].shape)
+        inner_p = make_placebo_rule(rule.inner, bed, rng, cache)
+        fields = _init_fields(rule)
+        fields["inner"] = inner_p
+        return _RandRunupExit(**fields, runup_mask=mask)
+    if isinstance(rule, br.FaberHedge):
+        return _placebo_faber_hedge(rule, bed, rng, cache, rng.random((T, N)))
+    if isinstance(rule, br.VolScaledMomentum):
+        return _RandVolScaled(**_init_fields(rule), rand_scores=rng.random((T, N)))
+    if isinstance(rule, br.Momentum):
+        return _RandMomentum(**_init_fields(rule), rand_scores=rng.random((T, N)))
+    if isinstance(rule, br.Faber):
+        return _RandFaber(**_init_fields(rule), rand_scores=rng.random((T, N)))
+    if isinstance(rule, br.LowVol):
+        return _RandLowVol(**_init_fields(rule), rand_scores=rng.random((T, N)))
+    if isinstance(rule, br.ShortMomentum):
+        return _RandShortMom(**_init_fields(rule), rand_scores=rng.random((T, N)))
+    if isinstance(rule, br.HighProximity):
+        return _RandHighProx(**_init_fields(rule), rand_scores=rng.random((T, N)))
+    if isinstance(rule, br.Reversal):
+        return _RandReversal(**_init_fields(rule), rand_scores=rng.random((T, N)))
+    if isinstance(rule, br.RepoSleeves):
+        return _RandRepoSleeves(
+            **_init_fields(rule),
+            rand_scores=rng.random((T, N)),
+            dip_scores=rng.random((T, N)),
+        )
+    if isinstance(rule, br.IndustryTSMOM):
+        return _placebo_tsmom(rule, bed, rng, cache)
+    if isinstance(rule, br.DualMomentum | br.TrendOnBenchmark | br.VolManaged):
+        return _placebo_permuted_timing(rule, bed, rng, cache)
+    if isinstance(rule, br.EqualWeight | br.HoldBenchmark):
+        return rule
+    raise TypeError(f"placebo: unsupported rule type {type(rule).__name__}")
+
+
+def _bench_sims(
+    bed: bd.Bed, res_benchmarks: Mapping[str, SimResult] | None
+) -> dict[str, SimResult]:
+    out: dict[str, SimResult] = {}
+    for bname in bed.benchmarks:
+        if res_benchmarks is not None and bname in res_benchmarks:
+            out[bname] = res_benchmarks[bname]
+        elif bname == "B":
+            out[bname] = sim.simulate(br.NULL_RULE, bed)
+        else:
+            out[bname] = sim.simulate(_HoldBenchCol(f"{bname}_HOLD", col_name=bname), bed)
+    return out
+
+
+def placebo(
+    rule_key: str,
+    bed: bd.Bed,
+    n: int,
+    seed: int,
+    *,
+    cfg: dict | None = None,
+    rule: sim.Rule | None = None,
+    res_benchmarks: Mapping[str, SimResult] | None = None,
+) -> dict[str, Any]:
+    """Run `n` matched-mechanics random procedures for `rule_key` on `bed` (spec §7, §8 R4).
+
+    Returns E1 and E2 arrays (length `n`) and medians at m = 60 and 84 against every
+    benchmark in `bed.benchmarks` (`B1` and `B` in confirm; `B` in design), with `"B"`
+    surfaced at top level as `E1_60`, `E2_60`, `E1_84`, `E2_84`, `medians`.
+    """
+    n_draws = int(n)
+    if n_draws < 1:
+        raise ValueError(f"placebo: n = {n_draws}, need >= 1")
+    cfg_use = sim._locked() if cfg is None else cfg
+    m0, m1 = sorted(int(h) for h in cfg_use["horizons"])
+    base_rule = br.CONFIGS[rule_key] if rule is None else rule
+    b_sims = _bench_sims(bed, res_benchmarks)
+
+    metrics = ("E1_60", "E2_60", "E1_84", "E2_84")
+    store: dict[str, dict[str, np.ndarray]] = {
+        b: {m: np.empty(n_draws) for m in metrics} for b in bed.benchmarks
+    }
+    cache: dict[Any, Any] = {}
+    rng = np.random.default_rng(int(seed))
+    for i in range(n_draws):
+        p_rule = make_placebo_rule(base_rule, bed, rng, cache)
+        res_i = sim.simulate(p_rule, bed)
+        for bname, res_b in b_sims.items():
+            e0 = endpoints(res_i.wealth[:, m0], res_b.wealth[:, m0])
+            e1 = endpoints(res_i.wealth[:, m1], res_b.wealth[:, m1])
+            store[bname]["E1_60"][i] = e0["E1"]
+            store[bname]["E2_60"][i] = e0["E2"]
+            store[bname]["E1_84"][i] = e1["E1"]
+            store[bname]["E2_84"][i] = e1["E2"]
+
+    by_bench: dict[str, dict[str, Any]] = {}
+    for bname, cols in store.items():
+        by_bench[bname] = {
+            **cols,
+            "medians": {m: float(np.median(arr)) for m, arr in cols.items()},
+        }
+    primary = "B" if "B" in by_bench else bed.benchmarks[0]
+    return {
+        "rule_key": rule_key,
+        "n": n_draws,
+        "seed": int(seed),
+        "benchmarks": tuple(bed.benchmarks),
+        "E1_60": by_bench[primary]["E1_60"],
+        "E2_60": by_bench[primary]["E2_60"],
+        "E1_84": by_bench[primary]["E1_84"],
+        "E2_84": by_bench[primary]["E2_84"],
+        "medians": by_bench[primary]["medians"],
+        "by_benchmark": by_bench,
+    }
+
+
+# ---- input bootstrap (spec sections 5 & 7) ---------------------------------------------
+
+
+def _month_dates(period: pd.Period, n: int) -> pd.DatetimeIndex:
+    """`n` strictly increasing calendar dates inside `period`, starting day 1 and ending month-end."""
+    dim = int(period.days_in_month)
+    if n < 1 or n > dim:
+        raise ValueError(f"cannot map {n} daily rows into {period} ({dim} calendar days)")
+    if n == 1:
+        day_nums = np.array([dim], dtype=int)
+    else:
+        day_nums = 1 + (np.arange(n, dtype=int) * (dim - 1)) // (n - 1)
+    base = period.to_timestamp("D")
+    return pd.DatetimeIndex(base + pd.to_timedelta(day_nums - 1, unit="D"))
+
+
+class ConfirmBedBuilder:
+    """Rebuilds a confirmation `Bed` from a whole-month index permutation `month_order`.
+
+    Donor months are strictly restricted to `<= confirm.outcome_end` (e.g. `1984-12`), so no
+    post-1984 month is ever resampled into confirmation CIs. Only the single closing-fill row
+    (first trading day of `outcome_end + 1`, e.g. `1985-01-02`) is stored separately and
+    appended to close the final month's fill-to-fill return identically to `build_confirm_bed`.
+    Each donor month carries its exact net-of-ER daily return matrix, firm counts and sizes whole.
+    """
+
+    def __init__(self, kf: KFData, cfg: dict) -> None:
+        self.cfg = cfg
+        bench = pd.concat([kf.p6_d["BIG LoBM"].rename("B"), bd._kf_market(kf).rename("B1")], axis=1)
+        inds, firms, size = bd._industries(kf, float(cfg["er_sleeve"]))
+        daily = pd.concat(
+            [inds, bd.net_of_er(bench, float(cfg["er_bench"])), kf.ff_d["RF"].rename("RF")],
+            axis=1,
+        )
+        end_month = pd.Period(str(cfg["confirm"]["outcome_end"]), "M")
+        next_month = end_month + 1
+        d_per = pd.DatetimeIndex(daily.index).to_period("M")
+
+        next_rows = daily.loc[np.asarray(d_per == next_month)]
+        if next_rows.empty:
+            raise ValueError(f"ConfirmBedBuilder: missing closing fill day in {next_month}")
+        self._close_fill_row: np.ndarray = next_rows.iloc[:1].to_numpy(dtype=float).copy()
+        self._close_fill_date: pd.DatetimeIndex = pd.DatetimeIndex([next_rows.index[0]])
+
+        daily = daily.loc[np.asarray(d_per <= end_month)]
+        d_per = pd.DatetimeIndex(daily.index).to_period("M")
+        self.periods: pd.PeriodIndex = pd.PeriodIndex(d_per.unique().sort_values(), freq="M")
+        self.n_months: int = len(self.periods)
+        self.daily_cols: list[str] = [str(c) for c in daily.columns]
+        vals = daily.to_numpy(dtype=float)
+        self._donor_daily: list[np.ndarray] = [
+            vals[np.asarray(d_per == p)].copy() for p in self.periods
+        ]
+        f_aligned = bd._by_period(firms).reindex(self.periods)
+        s_aligned = bd._by_period(size).reindex(self.periods)
+        self._firms_cols: list[str] = [str(c) for c in f_aligned.columns]
+        self._size_cols: list[str] = [str(c) for c in s_aligned.columns]
+        self._firms_arr: np.ndarray = f_aligned.to_numpy(dtype=float)
+        self._size_arr: np.ndarray = s_aligned.to_numpy(dtype=float)
+        self._date_cache: dict[tuple[pd.Period, int], pd.DatetimeIndex] = {}
+
+    def _dates(self, period: pd.Period, n: int) -> pd.DatetimeIndex:
+        key = (period, n)
+        if key not in self._date_cache:
+            self._date_cache[key] = _month_dates(period, n)
+        return self._date_cache[key]
+
+    def __call__(self, month_order: np.ndarray) -> bd.Bed:
+        order = np.asarray(month_order, dtype=int)
+        if order.ndim != 1 or len(order) != self.n_months:
+            raise ValueError(f"month_order: shape {order.shape}, expected ({self.n_months},)")
+        if (order < 0).any() or (order >= self.n_months).any():
+            raise ValueError("month_order contains an out-of-range donor month")
+        daily_parts = [self._donor_daily[int(d)] for d in order]
+        date_parts = [
+            self._dates(self.periods[k], len(daily_parts[k])) for k in range(self.n_months)
+        ]
+        daily_parts.append(self._close_fill_row)
+        date_parts.append(self._close_fill_date)
+        new_daily = pd.DataFrame(
+            np.vstack(daily_parts),
+            index=pd.DatetimeIndex(np.concatenate(date_parts)),
+            columns=self.daily_cols,
+        )
+        new_firms = pd.DataFrame(
+            self._firms_arr[order], index=self.periods, columns=self._firms_cols
+        )
+        new_size = pd.DataFrame(self._size_arr[order], index=self.periods, columns=self._size_cols)
+        return bd._bed(
+            new_daily,
+            new_firms,
+            new_size,
+            self.cfg,
+            stage=self.cfg["confirm"],
+            end_is_last_fill=False,
+            benchmarks=("B1", "B"),
+            alias={"M": "B1"},
+            outcome_start={},
+        )
+
+
+def make_confirm_bed_builder(kf: KFData, cfg: dict) -> ConfirmBedBuilder:
+    """Create a whole-month resampling `ConfirmBedBuilder` for confirmation input bootstrap."""
+    return ConfirmBedBuilder(kf, cfg)
+
+
+def _sample_p_beats(
+    base_rule: sim.Rule, bed: bd.Bed, horizons: tuple[int, int]
+) -> dict[str, dict[int, float]]:
+    res_k = sim.simulate(base_rule, bed)
+    b_sims = _bench_sims(bed, None)
+    return {
+        bname: {
+            m: float(endpoints(res_k.wealth[:, m], res_b.wealth[:, m])["E2"] + COIN)
+            for m in horizons
+        }
+        for bname, res_b in b_sims.items()
+    }
+
+
+def _summarize_input_block(
+    e1_draws: np.ndarray, e2_draws: np.ndarray, p_hat: float
+) -> dict[str, float]:
+    lo, hi = CI_PCTS
+    p_draws = e2_draws + COIN
+    var = float(p_draws.var(ddof=1))
+    return {
+        "E1_lo": float(np.percentile(e1_draws, lo)),
+        "E1_hi": float(np.percentile(e1_draws, hi)),
+        "E2_lo": float(np.percentile(e2_draws, lo)),
+        "E2_hi": float(np.percentile(e2_draws, hi)),
+        "p_beat": float(p_hat),
+        "n_eff": p_hat * (1.0 - p_hat) / var if var > 0.0 else float("nan"),
+    }
+
+
+def _run_input_boot_block(
+    base_rule: sim.Rule,
+    bed_builder: Callable[[np.ndarray], bd.Bed],
+    M: int,
+    blk: float,
+    B_n: int,
+    rng: np.random.Generator,
+    benchmarks: tuple[str, ...],
+    horizons: tuple[int, int],
+    p_beats: Mapping[str, Mapping[int, float]],
+) -> dict[str, dict[int, dict[str, float]]]:
+    """Run B whole-month stationary resamples at block length `blk` and summarize CIs + n_eff."""
+    e1_buf = {b: {m: np.empty(B_n) for m in horizons} for b in benchmarks}
+    e2_buf = {b: {m: np.empty(B_n) for m in horizons} for b in benchmarks}
+    for i in range(B_n):
+        bed_i = bed_builder(stationary_indices(M, blk, rng))
+        res_k = sim.simulate(base_rule, bed_i)
+        b_sims = _bench_sims(bed_i, None)
+        for bname in benchmarks:
+            res_b = b_sims[bname]
+            for m in horizons:
+                ep = endpoints(res_k.wealth[:, m], res_b.wealth[:, m])
+                e1_buf[bname][m][i] = ep["E1"]
+                e2_buf[bname][m][i] = ep["E2"]
+    return {
+        bname: {
+            m: _summarize_input_block(e1_buf[bname][m], e2_buf[bname][m], p_beats[bname][m])
+            for m in horizons
+        }
+        for bname in benchmarks
+    }
+
+
+def _aggregate_input_boot(
+    per_blk: Mapping[str, Mapping[int, Mapping[float, dict[str, float]]]],
+    p_beats: Mapping[str, Mapping[int, float]],
+    benchmarks: tuple[str, ...],
+    horizons: tuple[int, int],
+    longest: float,
+) -> dict[str, dict[int, dict[str, Any]]]:
+    """Envelope widest 90% CI across blocks and select `n_eff` at the longest block."""
+    by_bench: dict[str, dict[int, dict[str, Any]]] = {}
+    for bname in benchmarks:
+        by_bench[bname] = {}
+        for m in horizons:
+            bmap = dict(per_blk[bname][m])
+            by_bench[bname][m] = {
+                "E1_lo": min(d["E1_lo"] for d in bmap.values()),
+                "E1_hi": max(d["E1_hi"] for d in bmap.values()),
+                "E2_lo": min(d["E2_lo"] for d in bmap.values()),
+                "E2_hi": max(d["E2_hi"] for d in bmap.values()),
+                "p_beat": p_beats[bname][m],
+                "n_eff": bmap[longest]["n_eff"],
+                "by_block": bmap,
+            }
+    return by_bench
+
+
+def input_bootstrap(
+    rule_key: str,
+    bed_builder: Callable[[np.ndarray], bd.Bed],
+    B: int,
+    seed: int,
+    *,
+    cfg: dict | None = None,
+    mean_block: float = 60.0,
+    blocks: Sequence[float] | None = None,
+    n_months: int | None = None,
+    rule: sim.Rule | None = None,
+    sample_p_beat: Mapping[str, Mapping[int, float]] | None = None,
+) -> dict[str, Any]:
+    """Stationary whole-month input bootstrap for 90% CIs of E1/E2 and `n_eff` (spec §5, §7).
+
+    Resamples blocks of whole calendar months via `stationary_indices`, rebuilds the bed via
+    `bed_builder(month_order)`, re-simulates `rule_key` and every benchmark in `bed.benchmarks`,
+    and reports per-block 90% CIs plus the widest CI across `blocks` and `n_eff` at the longest
+    block length.
+    """
+    B_n = int(B)
+    if B_n < 2:
+        raise ValueError(f"input_bootstrap: B = {B_n}, need >= 2")
+    m_count = n_months if n_months is not None else getattr(bed_builder, "n_months", None)
+    if m_count is None or int(m_count) < 2:
+        raise ValueError("input_bootstrap: pass n_months or a bed_builder with .n_months >= 2")
+    M = int(m_count)
+
+    cfg_use = sim._locked() if cfg is None else cfg
+    m0, m1 = sorted(int(h) for h in cfg_use["horizons"])
+    horizons = (m0, m1)
+    base_rule = br.CONFIGS[rule_key] if rule is None else rule
+    block_list = [float(mean_block)] if blocks is None else [float(b) for b in blocks]
+    if not block_list or any(not (np.isfinite(b) and b >= 1.0) for b in block_list):
+        raise ValueError(f"input_bootstrap: invalid blocks {block_list!r}")
+
+    if sample_p_beat is None:
+        id_bed = bed_builder(np.arange(M, dtype=int))
+        p_beats = _sample_p_beats(base_rule, id_bed, horizons)
+        benchmarks = tuple(id_bed.benchmarks)
+    else:
+        p_beats = {b: {int(m): float(v) for m, v in dm.items()} for b, dm in sample_p_beat.items()}
+        benchmarks = tuple(p_beats.keys())
+
+    per_blk: dict[str, dict[int, dict[float, dict[str, float]]]] = {
+        b: {m0: {}, m1: {}} for b in benchmarks
+    }
+    seqs = np.random.SeedSequence(int(seed)).spawn(len(block_list))
+    for blk, sub in zip(block_list, seqs, strict=True):
+        blk_res = _run_input_boot_block(
+            base_rule,
+            bed_builder,
+            M,
+            blk,
+            B_n,
+            np.random.default_rng(sub),
+            benchmarks,
+            horizons,
+            p_beats,
+        )
+        for bname in benchmarks:
+            for m in horizons:
+                per_blk[bname][m][blk] = blk_res[bname][m]
+
+    longest = float(max(block_list))
+    by_bench = _aggregate_input_boot(per_blk, p_beats, benchmarks, horizons, longest)
+    primary = "B" if "B" in by_bench else benchmarks[0]
+    return {
+        "rule_key": rule_key,
+        "B": B_n,
+        "seed": int(seed),
+        "blocks": block_list,
+        "longest_block": longest,
+        "benchmarks": benchmarks,
+        "by_benchmark": by_bench,
+        "E1_lo_60": by_bench[primary][m0]["E1_lo"],
+        "E1_hi_60": by_bench[primary][m0]["E1_hi"],
+        "E2_lo_60": by_bench[primary][m0]["E2_lo"],
+        "E2_hi_60": by_bench[primary][m0]["E2_hi"],
+        "n_eff_60": by_bench[primary][m0]["n_eff"],
+        "E1_lo_84": by_bench[primary][m1]["E1_lo"],
+        "E1_hi_84": by_bench[primary][m1]["E1_hi"],
+        "E2_lo_84": by_bench[primary][m1]["E2_lo"],
+        "E2_hi_84": by_bench[primary][m1]["E2_hi"],
+        "n_eff_84": by_bench[primary][m1]["n_eff"],
+    }

@@ -640,3 +640,290 @@ def test_top2_block_share():
     assert st.top2_block_share(hole, 5) == pytest.approx((4 + 3) / (9 - 0.2))
     assert st.top2_block_share(-C, 5) == np.inf  # total <= 0
     assert st.top2_block_share(C, 100) == 1.0  # one block
+
+
+# ---- placebo & input bootstrap (Task 10: spec sections 5, 7 & 8 R4) --------------------
+
+
+def _synthetic_confirm_kf(
+    seed: int = 101,
+    start: str = "1962-01-02",
+    end: str = "1986-06-30",
+    *,
+    tag_months: bool = False,
+) -> tuple[object, dict]:
+    """Small synthetic KFData + confirm cfg (never real 1932-1984 data)."""
+    import pandas as pd
+
+    import beat_qqq_data as bd
+    import kfrench
+
+    rng = np.random.default_rng(seed)
+    idx = pd.bdate_range(start, end)
+    n_days = len(idx)
+    n49, n10 = 9, 5
+    ind49_cols = [f"I{i}" for i in range(n49)]
+    ind10_cols = [f"J{i}" for i in range(n10)]
+
+    if tag_months:
+        # Give each calendar month a unique daily return signature and unique firm count
+        per = idx.to_period("M")
+        uniq = per.unique()
+        code = pd.Series(np.arange(len(uniq)), index=uniq)
+        m_id = per.map(code).to_numpy(dtype=float)
+        # Keep daily returns small (-0.03..+0.03) but uniquely tagged by month + day offset
+        day_pos = np.arange(n_days, dtype=float) % 25
+        base = 0.0002 + 1e-5 * m_id + 1e-4 * np.sin(day_pos)
+        ind49_d = pd.DataFrame(
+            {
+                c: base + (i + 1) * 0.0003 * np.cos(day_pos + i) + rng.normal(0, 0.004, n_days)
+                for i, c in enumerate(ind49_cols)
+            },
+            index=idx,
+        )
+        ind10_d = pd.DataFrame(
+            {
+                c: base + (i + 1) * 0.0002 * np.sin(day_pos + i) + rng.normal(0, 0.004, n_days)
+                for i, c in enumerate(ind10_cols)
+            },
+            index=idx,
+        )
+    else:
+        dr49 = np.linspace(0.0006, 0.0001, n49)
+        ind49_d = pd.DataFrame(
+            rng.normal(dr49, 0.012, (n_days, n49)), index=idx, columns=ind49_cols
+        )
+        dr10 = np.linspace(0.0005, 0.0001, n10)
+        ind10_d = pd.DataFrame(
+            rng.normal(dr10, 0.011, (n_days, n10)), index=idx, columns=ind10_cols
+        )
+
+    p6_d = pd.DataFrame(
+        rng.normal(0.0003, 0.010, (n_days, 2)), index=idx, columns=["BIG LoBM", "SMALL LoBM"]
+    )
+    ff_d = pd.DataFrame(
+        {
+            "Mkt-RF": rng.normal(0.00025, 0.009, n_days),
+            "SMB": rng.normal(0.0, 0.004, n_days),
+            "HML": rng.normal(0.0, 0.004, n_days),
+            "RF": np.full(n_days, 0.00015),
+        },
+        index=idx,
+    )
+    ind49_m = bd.compound_monthly(ind49_d)
+    ind10_m = bd.compound_monthly(ind10_d)
+    p6_m = bd.compound_monthly(p6_d)
+    ff_m = bd.compound_monthly(ff_d)
+
+    firms49_vals = (
+        np.arange(len(ind49_m), dtype=float)[:, None] + 20.0 + np.arange(n49)[None, :] * 0.0
+        if tag_months
+        else np.full((len(ind49_m), n49), 40.0)
+    )
+    firms49 = pd.DataFrame(firms49_vals, index=ind49_m.index, columns=ind49_cols)
+    size49 = pd.DataFrame(1000.0, index=ind49_m.index, columns=ind49_cols)
+    firms10 = pd.DataFrame(50.0, index=ind10_m.index, columns=ind10_cols)
+
+    kf = kfrench.KFData(
+        ind49_d=ind49_d,
+        ind49_m=ind49_m,
+        ind49_m_xd=ind49_m - 0.002,
+        firms49_m=firms49,
+        size49_m=size49,
+        ind10_d=ind10_d,
+        ind10_m=ind10_m,
+        ind10_m_xd=ind10_m - 0.002,
+        firms10_m=firms10,
+        p6_d=p6_d,
+        p6_m=p6_m,
+        p6_m_xd=p6_m - 0.002,
+        ff_d=ff_d,
+        ff_m=ff_m,
+    )
+    cfg = {
+        **CFG,
+        "confirm": {"first_start": "1968-01", "last_start": "1972-01", "outcome_end": "1978-12"},
+    }
+    return kf, cfg
+
+
+def test_placebo_keeps_mechanics_and_varies_picks():
+    """Placebo preserves universe/sleeve count/maintenance/hedge rate while randomizing picks."""
+    import beat_qqq_data as bd
+    import beat_qqq_rules as br
+    import beat_qqq_sim as sim
+
+    kf, cfg = _synthetic_confirm_kf(seed=101)
+    bed = bd.build_confirm_bed(kf, cfg)
+
+    # Selection (A02), overlapping (A01), fixed-t0 deep_dip (A17_ii), timing (A06),
+    # hedged selection (A04), core+sat (A13), split books (A16_v1), runup exit (A18_on_A01).
+    for key in ("A02", "A01", "A17_ii", "A06", "A04", "A13", "A16_v1", "A18_on_A01"):
+        res = st.placebo(key, bed, n=6, seed=SEED, cfg=cfg)
+        assert res["n"] == 6
+        assert set(res["by_benchmark"]) == {"B1", "B"}
+        for bname in ("B1", "B"):
+            arm = res["by_benchmark"][bname]
+            for col in ("E1_60", "E2_60", "E1_84", "E2_84"):
+                arr = arm[col]
+                assert arr.shape == (6,) and np.isfinite(arr).all()
+                assert arm["medians"][col] == pytest.approx(float(np.median(arr)))
+        # Random picks must vary across draws (never degenerate identical draws)
+        assert float(np.ptp(res["E1_60"])) > 1e-9
+
+    # Deterministic given same seed
+    r_a = st.placebo("A02", bed, n=4, seed=777, cfg=cfg)
+    r_b = st.placebo("A02", bed, n=4, seed=777, cfg=cfg)
+    np.testing.assert_array_equal(r_a["E1_60"], r_b["E1_60"])
+    np.testing.assert_array_equal(
+        r_a["by_benchmark"]["B1"]["E2_84"], r_b["by_benchmark"]["B1"]["E2_84"]
+    )
+
+    # Verify mechanics directly on individual placebo rules:
+    # 1) A02 placebo selects exact same tercile count of eligible kf49 industries at every start
+    rng = np.random.default_rng(123)
+    p_a02 = st.make_placebo_rule(br.CONFIGS["A02"], bed, rng, {})
+    t_check = int(bed.starts[0])
+    w_real = (
+        br.CONFIGS["A02"]
+        .decide(
+            t_check,
+            bed,
+            np.zeros((1, len(bed.panel.assets))),
+            np.array([0]),
+            np.array([t_check]),
+            {},
+        )
+        .target[0]
+    )
+    w_rand = p_a02.decide(
+        t_check, bed, np.zeros((1, len(bed.panel.assets))), np.array([0]), np.array([t_check]), {}
+    ).target[0]
+    assert int((w_rand > 0).sum()) == int((w_real > 0).sum())
+    assert set(np.flatnonzero(w_rand > 0)).issubset(set(bed.universes["kf49"]))
+
+    # 2) A17_ii placebo fixes 4 sleeves with 35/30/20/15 weights at t0 and never sells (turnover == 0)
+    p_a17 = st.make_placebo_rule(br.CONFIGS["A17_ii"], bed, np.random.default_rng(456), {})
+    sim_a17 = sim.simulate(p_a17, bed)
+    assert float(sim_a17.turnover.max()) == pytest.approx(0.0, abs=1e-12)
+    base_w = p_a17.pick(int(bed.starts[0]), bed)
+    np.testing.assert_allclose(np.sort(base_w[base_w > 0])[::-1], [0.35, 0.30, 0.20, 0.15])
+
+    # 3) A06 placebo preserves exact risk-on count across the simulated rows
+    lo, hi = int(bed.starts.min()), int(bed.starts.max()) + H - 1
+    real_on = sum(br.CONFIGS["A06"].risk_on(t, bed) for t in range(lo, hi + 1))
+    p_a06 = st.make_placebo_rule(br.CONFIGS["A06"], bed, np.random.default_rng(789), {})
+    b_col = bed.col["B"]
+    rand_on = sum(
+        bool(
+            p_a06.decide(
+                t, bed, np.zeros((1, len(bed.panel.assets))), np.array([0]), np.array([t]), {}
+            ).target[0, b_col]
+            > 0.5
+        )
+        for t in range(lo, hi + 1)
+    )
+    assert rand_on == real_on
+
+    # 4) Smoke-test every remaining rule class (all 18 families covered)
+    import dataclasses
+
+    for key in (
+        "A03",
+        "A04_v1",
+        "A05",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11_v1",
+        "A12",
+        "A14_c",
+        "A15_v1",
+        "A16",
+        "A17_iii",
+        "A18_on_A17_ii",
+    ):
+        r_obj = br.CONFIGS[key]
+        if isinstance(r_obj, br.VolManaged):
+            r_obj = dataclasses.replace(r_obj, min_months=60)
+        res_k = st.placebo(key, bed, n=2, seed=SEED + 1, cfg=cfg, rule=r_obj)
+        assert (
+            np.isfinite(res_k["E1_60"]).all()
+            and np.isfinite(res_k["by_benchmark"]["B1"]["E2_84"]).all()
+        )
+
+
+def test_input_bootstrap_keeps_months_whole():
+    """Input bootstrap resamples blocks of whole calendar months with daily returns & firms intact."""
+    import pandas as pd
+
+    import beat_qqq_rules as br
+
+    kf, cfg = _synthetic_confirm_kf(seed=202, tag_months=True)
+    builder = st.make_confirm_bed_builder(kf, cfg)
+
+    # Confirm donor pool must NOT leak any month after confirm.outcome_end (1978-12)
+    end_per = pd.Period(str(cfg["confirm"]["outcome_end"]), "M")
+    assert builder.periods[-1] == end_per
+    assert all(p <= end_per for p in builder.periods)
+
+    # Inspect donor daily returns & firms via identity order (and 1 closing-fill day in next month)
+    base_bed = builder(np.arange(builder.n_months))
+    base_p = base_bed.panel
+    assert base_p.daily_ret is not None and base_p.days is not None
+    base_per = base_p.days.to_period("M")
+    assert int((base_per == (end_per + 1)).sum()) == 1  # only the 1 closing-fill day appended
+    donor_daily = [base_p.daily_ret[np.asarray(base_per == p)] for p in builder.periods]
+    donor_firms = [base_p.firms[i].copy() for i in range(builder.n_months)]
+
+    seen_orders: list[np.ndarray] = []
+
+    def tracking_builder(order: np.ndarray):
+        seen_orders.append(order.copy())
+        bed = builder(order)
+        # Check every month slot in the first 3 resamples keeps donor daily returns & firms whole
+        if len(seen_orders) <= 3:
+            p = bed.panel
+            assert p.daily_ret is not None and p.days is not None
+            per = p.days.to_period("M")
+            assert int((per == (end_per + 1)).sum()) == 1
+            for k, donor_idx in enumerate(order):
+                slot_rows = p.daily_ret[np.asarray(per == builder.periods[k])]
+                np.testing.assert_allclose(slot_rows, donor_daily[int(donor_idx)], equal_nan=True)
+                np.testing.assert_array_equal(p.firms[k], donor_firms[int(donor_idx)])
+        return bed
+
+    tracking_builder.n_months = builder.n_months  # type: ignore[attr-defined]
+
+    out = st.input_bootstrap("A02", tracking_builder, B=6, seed=SEED, cfg=cfg, blocks=[6.0, 12.0])
+    assert len(seen_orders) >= 12  # 6 draws per block x 2 blocks
+    assert out["longest_block"] == 12.0
+    assert set(out["by_benchmark"]) == {"B1", "B"}
+    for bname in ("B1", "B"):
+        for m in (60, 84):
+            cell = out["by_benchmark"][bname][m]
+            assert cell["E1_lo"] <= cell["E1_hi"]
+            assert cell["E2_lo"] <= cell["E2_hi"]
+            # Widest CI must envelope every per-block CI
+            for blk in (6.0, 12.0):
+                bcell = cell["by_block"][blk]
+                assert cell["E1_lo"] <= bcell["E1_lo"] + 1e-12
+                assert cell["E1_hi"] >= bcell["E1_hi"] - 1e-12
+                assert cell["E2_lo"] <= bcell["E2_lo"] + 1e-12
+                assert cell["E2_hi"] >= bcell["E2_hi"] - 1e-12
+            # n_eff at top level matches the longest block (12.0)
+            long_neff = cell["by_block"][12.0]["n_eff"]
+            if np.isnan(long_neff):
+                assert np.isnan(cell["n_eff"])
+            else:
+                assert cell["n_eff"] == pytest.approx(long_neff)
+
+    # Zero-variance benchmark twin (A00 vs B): n_eff is NaN cleanly, no warning or ZeroDivisionError
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out_zero = st.input_bootstrap(
+            "A00", builder, B=4, seed=SEED, cfg=cfg, blocks=[6.0], rule=br.NULL_RULE
+        )
+    assert np.isnan(out_zero["by_benchmark"]["B"][60]["n_eff"])
+    assert np.isnan(out_zero["by_benchmark"]["B"][84]["n_eff"])

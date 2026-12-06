@@ -10,7 +10,9 @@ Stages:
   (StepM, SPA, PBO, DSR), flexible-exit rows, R3/dividend-tax sensitivities, writes
   `data/beat_qqq_test_design.{md,csv,csv.meta.json}`, `data/beat_qqq_carried.json`, and
   appends a row to `analysis/beat_qqq_trials.csv`.
-- `confirm`: sealed 1932-1984 confirmation (Task 10).
+- `confirm`: sealed 1932-1984 confirmation (spec lock, vintage SHA-256 check, rerun guard,
+  zero-carried fast path, C1/C2/R1-R4 gates, input bootstrap, placebo, R5 exploratory,
+  `data/beat_qqq_test_confirm.{md,csv,csv.meta.json}`, `data/beat_qqq_confirm.json`).
 - `etf`: Part B ETF stage & named hypotheses H1-H4 (Task 11).
 """
 
@@ -19,6 +21,7 @@ from __future__ import annotations
 import argparse
 import csv
 import dataclasses
+import fnmatch
 import json
 import math
 import subprocess
@@ -52,6 +55,10 @@ SPEC_PATH = (
 )
 TRIALS_PATH = _ROOT / "analysis" / "beat_qqq_trials.csv"
 CARRIED_PATH = _ROOT / "data" / "beat_qqq_carried.json"
+CONFIRM_PATH = _ROOT / "data" / "beat_qqq_confirm.json"
+CONFIRM_A09_MIN_MONTHS = 60  # spec appendix ก & decision #11: A09 uses 60m min window in confirm
+R5_DEFAULT_EVAL_START = "1945-01"
+R5_STEP_MONTHS = 60
 TRIALS_COLUMNS: tuple[str, ...] = (
     "run_utc",
     "stage",
@@ -1663,6 +1670,1423 @@ def _load_design_inputs(
     return kf, vdir, closes, warnings, qqq_divs
 
 
+# ---- confirmation stage: spec lock, carried validation, rerun guard (spec §8, §11) -----
+
+
+def _parse_porcelain_paths(stdout: str) -> list[str]:
+    """Extract repo-relative POSIX paths from `git status --porcelain` lines."""
+    paths: list[str] = []
+    for raw in stdout.splitlines():
+        if len(raw) < 4:
+            continue
+        body = raw[3:].strip()
+        for part in body.split(" -> "):
+            p = part.strip().strip('"').replace("\\", "/")
+            if p:
+                paths.append(p)
+    return paths
+
+
+def check_spec_lock(
+    spec_path: Path = SPEC_PATH,
+    src_glob: str = "src/beat_qqq*.py",
+    *,
+    repo_root: Path | None = None,
+    expected_sha: str = SPEC_BLOB_SHA,
+) -> None:
+    """Verify spec blob SHA matches `expected_sha` and `src_glob` has no uncommitted edits."""
+    root = Path(repo_root) if repo_root is not None else _ROOT
+    sp = Path(spec_path)
+    if not sp.is_absolute():
+        sp = root / sp
+    if not sp.exists():
+        raise RuntimeError(f"spec lock: spec file not found at {sp}")
+
+    ho = subprocess.run(
+        ["git", "hash-object", str(sp)], capture_output=True, text=True, timeout=5, cwd=root
+    )
+    if ho.returncode != 0:
+        raise RuntimeError(f"spec lock: git hash-object failed for {sp}: {ho.stderr.strip()}")
+    got_sha = ho.stdout.strip()
+    if got_sha != expected_sha:
+        raise RuntimeError(f"spec lock mismatch: {sp} has blob {got_sha}, expected {expected_sha}")
+
+    st_proc = subprocess.run(
+        ["git", "status", "--porcelain", "-uall"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        cwd=root,
+    )
+    if st_proc.returncode != 0:
+        raise RuntimeError(f"spec lock: git status failed in {root}: {st_proc.stderr.strip()}")
+    dirty = sorted(
+        {p for p in _parse_porcelain_paths(st_proc.stdout) if fnmatch.fnmatch(p, src_glob)}
+    )
+    if dirty:
+        raise RuntimeError(
+            f"spec lock: uncommitted changes matching {src_glob}: {', '.join(dirty)}"
+        )
+
+
+def validate_carried_json(
+    carried_path: Path,
+    *,
+    expected_kf_shas: Mapping[str, str] | None = None,
+    expected_spec_sha: str = SPEC_BLOB_SHA,
+) -> dict[str, Any]:
+    """Load `beat_qqq_carried.json` and refuse if missing, spec_sha differs, or kf_shas differ."""
+    p = Path(carried_path)
+    if not p.exists():
+        raise RuntimeError(
+            f"missing carried file {p}: run `--stage design` before `--stage confirm`"
+        )
+    try:
+        payload = json.loads(p.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"unreadable carried JSON {p}: {exc}") from exc
+    if not isinstance(payload, dict) or "carried" not in payload:
+        raise RuntimeError(f"invalid carried JSON schema in {p}")
+    got_spec = payload.get("spec_sha")
+    if got_spec != expected_spec_sha:
+        raise RuntimeError(
+            f"carried JSON spec_sha mismatch: got {got_spec!r}, expected {expected_spec_sha!r}"
+        )
+    if expected_kf_shas is not None:
+        got_shas = payload.get("kf_shas")
+        if (
+            not isinstance(got_shas, dict)
+            or not got_shas
+            or dict(got_shas) != dict(expected_kf_shas)
+        ):
+            raise RuntimeError(
+                "carried JSON kf_shas mismatch: confirmation vintage differs from design vintage"
+            )
+    return payload
+
+
+def check_confirm_rerun(trials_path: Path, *, rerun: bool = False) -> bool:
+    """Refuse a second `--stage confirm` run unless `--rerun` is passed (Review Focus 5)."""
+    p = Path(trials_path)
+    prior_confirm = False
+    if p.exists() and p.stat().st_size > 0:
+        with p.open(newline="") as f:
+            for row in csv.DictReader(f):
+                if row.get("stage", "").strip() == "confirm":
+                    prior_confirm = True
+                    break
+    if prior_confirm and not rerun:
+        raise RuntimeError(
+            f"confirm stage already recorded in {p}; pass --rerun to run a new trial "
+            "(will be flagged RE-RUN in report and ledger)"
+        )
+    return bool(rerun or prior_confirm)
+
+
+def _rule_for_confirm(rule_key: str, configs_map: Mapping[str, sim.Rule] | None = None) -> sim.Rule:
+    """Lookup rule for confirm stage (spec appendix ก: A09 uses min_months=60 in confirm)."""
+    rule = (br.CONFIGS if configs_map is None else configs_map)[rule_key]
+    if isinstance(rule, br.VolManaged):
+        return dataclasses.replace(rule, min_months=CONFIRM_A09_MIN_MONTHS)
+    return rule
+
+
+# ---- confirmation verdict logic (spec section 8) ---------------------------------------
+
+
+_CONFIRM_SIGN_COLS: tuple[str, ...] = (
+    "E1_60_B1",
+    "E2_60_B1",
+    "E1_84_B1",
+    "E2_84_B1",
+    "E1_60_B2",
+    "E2_60_B2",
+    "E1_84_B2",
+    "E2_84_B2",
+)
+_CONFIRM_P_COLS: tuple[str, ...] = (
+    "p_C60_worst_B1",
+    "p_C84_worst_B1",
+    "p_C60_worst_B2",
+    "p_C84_worst_B2",
+)
+
+
+def _to_float(val: Any) -> float:
+    """Coerce scalar/None to float (None or non-numeric -> NaN, never TypeError)."""
+    if val is None:
+        return float("nan")
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def _strict_bool(val: Any) -> bool:
+    """True only for explicit Python/numpy booleans (NaN and None -> False)."""
+    return bool(val) if isinstance(val, bool | np.bool_) else False
+
+
+def _finite_pos(val: Any) -> bool:
+    fv = _to_float(val)
+    return math.isfinite(fv) and fv > 0.0
+
+
+def _eval_confirm_fail_reasons(row: pd.Series) -> list[str]:
+    bad: list[str] = []
+    if str(row.get("design_verdict", "")).upper() == "FAIL":
+        bad.append("design FAIL")
+    for col in _CONFIRM_SIGN_COLS:
+        if not _finite_pos(row[col]):
+            bad.append(f"{col}<=0")
+    for col in ("C60_mean_B1", "C60_mean_B2"):
+        if not _finite_pos(row[col]):
+            bad.append(f"{col}<=0")
+    return bad
+
+
+def _eval_r1_pass(row: pd.Series, max_share: float) -> bool:
+    has_detail = all(
+        c in row.index
+        for c in ("R1_loeo_min_B1", "R1_top2_share_B1", "R1_loeo_min_B2", "R1_top2_share_B2")
+    )
+    if not has_detail:
+        return _strict_bool(row.get("R1_pass", False))
+    for tag in ("B1", "B2"):
+        raw_ep = _to_float(row.get(f"R1_n_episodes_{tag}", 1))
+        n_ep = int(raw_ep) if math.isfinite(raw_ep) else 1
+        loeo_ok = n_ep == 0 or _finite_pos(row[f"R1_loeo_min_{tag}"])
+        sh = _to_float(row[f"R1_top2_share_{tag}"])
+        conc_ok = math.isfinite(sh) and sh <= max_share
+        if not (loeo_ok and conc_ok):
+            return False
+    return True
+
+
+def _eval_r2_pass(row: pd.Series, cfg: dict) -> tuple[bool, bool]:
+    if "R2_pbo" not in row.index or "R2_dsr" not in row.index:
+        return _strict_bool(row.get("R2_pass", False)), _strict_bool(row.get("R2_strong", False))
+    pbo, dsr = _to_float(row["R2_pbo"]), _to_float(row["R2_dsr"])
+    ok = (
+        math.isfinite(pbo)
+        and math.isfinite(dsr)
+        and pbo < float(cfg["pbo"]["max"])
+        and dsr >= float(cfg["dsr"]["min"])
+    )
+    strong = (
+        math.isfinite(pbo)
+        and math.isfinite(dsr)
+        and pbo <= 0.25
+        and dsr >= float(cfg["dsr"]["strong"])
+    )
+    return ok, strong
+
+
+def _verdict_one_confirm_row(
+    key: str, row: pd.Series, alpha_k: float, max_share: float, cfg: dict
+) -> dict[str, Any]:
+    """Compute C1, C2, R1-R4 booleans and final PASS/FAIL/UNPROVEN/REF verdict for one row."""
+    if key == br.NULL_RULE.name:
+        return {
+            "alpha_k": alpha_k,
+            "C1_pass": False,
+            "C2_pass": False,
+            "R1_pass": False,
+            "R2_pass": False,
+            "R2_strong": False,
+            "R3_pass": False,
+            "R4_pass": False,
+            "r6_pending": False,
+            "verdict": "REF",
+            "reason": "reference (no verdict)",
+        }
+
+    c2 = all(_finite_pos(row[c]) for c in _CONFIRM_SIGN_COLS)
+    c1 = all(
+        math.isfinite(_to_float(row[c])) and _to_float(row[c]) <= alpha_k for c in _CONFIRM_P_COLS
+    )
+    r1 = _eval_r1_pass(row, max_share)
+    r2, r2_strong = _eval_r2_pass(row, cfg)
+    r3 = _strict_bool(row.get("R3_pass", False))
+    r4 = _strict_bool(row.get("R4_pass", False))
+    fail_reasons = _eval_confirm_fail_reasons(row)
+
+    if fail_reasons:
+        verdict, r6_pending = "FAIL", False
+        reason = "FAIL: " + ", ".join(fail_reasons)
+    elif c1 and c2 and r1 and r2 and r3 and r4:
+        verdict, r6_pending = "PASS", True
+        tag = " [R2 strong]" if r2_strong else ""
+        reason = f"PASS (provisional pending R6 in --stage etf){tag}"
+    else:
+        failed = [
+            lbl
+            for lbl, ok in (
+                ("C1", c1),
+                ("C2", c2),
+                ("R1", r1),
+                ("R2", r2),
+                ("R3", r3),
+                ("R4", r4),
+            )
+            if not ok
+        ]
+        verdict, r6_pending = "UNPROVEN", False
+        reason = "UNPROVEN: failed " + ", ".join(failed)
+
+    return {
+        "alpha_k": alpha_k,
+        "C1_pass": c1,
+        "C2_pass": c2,
+        "R1_pass": r1,
+        "R2_pass": r2,
+        "R2_strong": r2_strong,
+        "R3_pass": r3,
+        "R4_pass": r4,
+        "r6_pending": r6_pending,
+        "verdict": verdict,
+        "reason": reason,
+    }
+
+
+def confirm_verdicts(rows: pd.DataFrame, *, carried_count: int, cfg: dict) -> pd.DataFrame:
+    """Apply locked spec section 8 confirmation verdicts (provisional pending R6 in Task 11).
+
+    - K_c = `carried_count`, alpha_k = cfg["alpha"] / K_c (one-sided).
+    - C1: worst p across all blocks <= alpha_k for C(60) and C(84) vs BOTH B1 and B2.
+    - C2: E1 > 0 and E2 > 0 at m = 60 and 84 vs BOTH B1 and B2.
+    - R1: LOEO > 0 and top-2 60m block share <= 0.50 on BOTH pooled 1932-2026 series.
+    - R2: design PBO < 0.50 and DSR >= 0.50 (strong: PBO <= 0.25 and DSR >= 0.95).
+    - R3: design sensitivity grid pass.
+    - R4: confirm E1 & E2 strictly > placebo medians (m=60, 84 vs B1, B2).
+    - FAIL: wrong sign at either m vs B1 or B2, C_k(60) <= 0 vs B1 or B2, or design FAIL.
+    - PASS (provisional pending R6): C1 & C2 & R1 & R2 & R3 & R4.
+    - UNPROVEN: all other cases.
+    """
+    out = rows.copy()
+    alpha_k = float(cfg["alpha"]) / max(int(carried_count), 1)
+    max_share = float(cfg["concentration"]["max_share"])
+    keys = [str(k) for k in (out["config"] if "config" in out.columns else out.index)]
+    recs = [
+        _verdict_one_confirm_row(k, out.iloc[i], alpha_k, max_share, cfg)
+        for i, k in enumerate(keys)
+    ]
+    if recs:
+        for col_name in recs[0]:
+            out[col_name] = [r[col_name] for r in recs]
+    return out
+
+
+# ---- confirmation evaluation: R1 pooled, R4 placebo, input bootstrap, R5 exploratory ---
+
+
+def _splice_pooled_series(
+    c_confirm: np.ndarray,
+    c_design: np.ndarray,
+    confirm_bed: bd.Bed,
+    design_bed: bd.Bed,
+    bench_col: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Splice confirm C(60) + design C(60) and confirm bench + QQQ proxy onto shared calendar."""
+    d_per = design_bed.panel.month_ends.to_period("M")
+    c_per = confirm_bed.panel.month_ends.to_period("M")
+    T_d = len(d_per)
+    c_pos = c_per.get_indexer(d_per)
+
+    c_pool = np.full(T_d, np.nan)
+    has_c = c_pos >= 0
+    c_vals_on_d = np.where(has_c, c_confirm[np.maximum(c_pos, 0)], np.nan)
+    c_pool = np.where(np.isfinite(c_vals_on_d), c_vals_on_d, c_pool)
+    c_pool = np.where(np.isfinite(c_design), c_design, c_pool)
+
+    r_design_b = design_bed.panel.month_ret[:, design_bed.col["B"]]
+    r_conf_b = confirm_bed.panel.month_ret[:, confirm_bed.col[bench_col]]
+    r_conf_on_d = np.where(has_c, r_conf_b[np.maximum(c_pos, 0)], np.nan)
+    r_pool = np.where(np.isfinite(r_design_b), r_design_b, r_conf_on_d)
+    return c_pool, r_pool
+
+
+def _eval_r1_one_pool(c_pool: np.ndarray, r_pool: np.ndarray, cfg: dict) -> dict[str, Any]:
+    """Evaluate R1 LOEO and top-2 60m block concentration strictly over [lo_c..hi_c] (1932-2026)."""
+    live_c = np.flatnonzero(np.isfinite(c_pool))
+    if not len(live_c):
+        return {"n_episodes": 0, "loeo_min": float("nan"), "top2_share": float("inf")}
+    lo_c, hi_c = int(live_c[0]), int(live_c[-1])
+    r_seg = r_pool[lo_c : hi_c + 1]
+    if not np.isfinite(r_seg).all():
+        raise ValueError("R1 pooled benchmark return series has a non-finite value in [lo_c..hi_c]")
+    c_seg = c_pool[lo_c : hi_c + 1]
+    lv = np.cumprod(1.0 + r_seg)
+    eps = st.episodes(lv, float(cfg["episode"]["dd"]), int(cfg["episode"]["max_after_trough"]))
+    loeo_vals = st.loeo(c_seg, eps)
+    loeo_min = (
+        float("nan")
+        if not len(loeo_vals)
+        else (float("nan") if not np.isfinite(loeo_vals).all() else float(loeo_vals.min()))
+    )
+    top2 = st.top2_block_share(c_seg, int(cfg["concentration"]["block"]))
+    return {"n_episodes": len(eps), "loeo_min": loeo_min, "top2_share": top2}
+
+
+def _compute_r1_pooled(
+    key: str,
+    design_rule: sim.Rule,
+    confirm_bed: bd.Bed,
+    design_bed: bd.Bed,
+    c60_b1: np.ndarray,
+    c60_b2: np.ndarray,
+    res_design_b: sim.SimResult,
+    cfg: dict,
+) -> dict[str, Any]:
+    """Compute spec §8 R1 on BOTH pooled 1932-2026 series (B1+QQQ proxy and B2+QQQ proxy)."""
+    m0 = min(int(h) for h in cfg["horizons"])
+    res_d_k = res_design_b if key == br.NULL_RULE.name else sim.simulate(design_rule, design_bed)
+    c60_d = st.calendar_series(res_d_k, res_design_b, m0, len(design_bed.panel.month_ends))
+    out: dict[str, Any] = {}
+    for tag, c_conf, bcol in (("B1", c60_b1, "B1"), ("B2", c60_b2, "B")):
+        c_pool, r_pool = _splice_pooled_series(c_conf, c60_d, confirm_bed, design_bed, bcol)
+        r1 = _eval_r1_one_pool(c_pool, r_pool, cfg)
+        out[f"R1_n_episodes_{tag}"] = int(r1["n_episodes"])
+        out[f"R1_loeo_min_{tag}"] = float(r1["loeo_min"])
+        out[f"R1_top2_share_{tag}"] = float(r1["top2_share"])
+    return out
+
+
+def _resolve_input_boot_blocks(blocks_cfg: Sequence[float | str], pw_val: float) -> list[float]:
+    """Convert block grid (`['pw', 12, 24, 60]`) into ordered unique numeric block lengths."""
+    out: list[float] = []
+    for entry in blocks_cfg:
+        val = max(float(pw_val), st.PW_FLOOR) if isinstance(entry, str) else float(entry)
+        if not any(abs(val - prev) < 1e-9 for prev in out):
+            out.append(val)
+    return out
+
+
+def _attach_confirm_boot_block(
+    row: dict[str, Any], boot: st.OutputBoot, h: int, tag: str, blocks: Sequence[float | str]
+) -> float:
+    labels = [_blk_label(b) for b in blocks]
+    mean_j = float(boot.mean[0])
+    se_worst = float(boot.se[0].max())
+    row[f"C{h}_mean_{tag}"] = mean_j
+    row[f"p_C{h}_worst_{tag}"] = float(boot.p[0].max())
+    row[f"se_C{h}_worst_{tag}"] = se_worst
+    row[f"t_C{h}_{tag}"] = mean_j / se_worst if se_worst > 0.0 else 0.0
+    pw_val = st.PW_FLOOR
+    for g, lbl in enumerate(labels):
+        row[f"p_C{h}_{lbl}_{tag}"] = float(boot.p[0, g])
+        if lbl == "pw":
+            pw_val = float(boot.block[0, g])
+            row[f"pw_block_C{h}_{tag}"] = pw_val
+    return pw_val
+
+
+def _attach_input_boot_row(row: dict[str, Any], ib: Mapping[str, Any], m0: int, m1: int) -> None:
+    for tag, bkey in (("B1", "B1"), ("B2", "B")):
+        for m in (m0, m1):
+            cell = ib["by_benchmark"][bkey][m]
+            row[f"E1_lo_{m}_{tag}"] = float(cell["E1_lo"])
+            row[f"E1_hi_{m}_{tag}"] = float(cell["E1_hi"])
+            row[f"E2_lo_{m}_{tag}"] = float(cell["E2_lo"])
+            row[f"E2_hi_{m}_{tag}"] = float(cell["E2_hi"])
+            row[f"n_eff_{m}_{tag}"] = float(cell["n_eff"])
+
+
+def _attach_placebo_row(row: dict[str, Any], plac: Mapping[str, Any], m0: int, m1: int) -> None:
+    r4_ok = True
+    for tag, bkey in (("B1", "B1"), ("B2", "B")):
+        med = plac["by_benchmark"][bkey]["medians"]
+        for m in (m0, m1):
+            for ep in ("E1", "E2"):
+                m_val = float(med[f"{ep}_{m}"])
+                row[f"placebo_med_{ep}_{m}_{tag}"] = m_val
+                actual = float(row[f"{ep}_{m}_{tag}"])
+                if not (math.isfinite(actual) and math.isfinite(m_val) and actual > m_val):
+                    r4_ok = False
+    row["R4_pass"] = r4_ok
+
+
+def _null_confirm_extras(row: dict[str, Any], m0: int, m1: int) -> None:
+    """Populate NaN/False placeholders for the A00 reference row in confirm_table."""
+    row.update(
+        {
+            "R1_n_episodes_B1": 0,
+            "R1_loeo_min_B1": np.nan,
+            "R1_top2_share_B1": np.nan,
+            "R1_n_episodes_B2": 0,
+            "R1_loeo_min_B2": np.nan,
+            "R1_top2_share_B2": np.nan,
+            "R2_pbo": np.nan,
+            "R2_dsr": np.nan,
+            "R3_pass": False,
+            "R4_pass": False,
+        }
+    )
+    for tag in ("B1", "B2"):
+        for m in (m0, m1):
+            for pref in ("E1_lo", "E1_hi", "E2_lo", "E2_hi", "n_eff"):
+                row[f"{pref}_{m}_{tag}"] = np.nan
+
+
+def _eval_confirm_endpoints_boot(
+    key: str,
+    res_k: sim.SimResult,
+    res_b1: sim.SimResult,
+    res_b2: sim.SimResult,
+    confirm_bed: bd.Bed,
+    carried_payload: Mapping[str, Any],
+    confirm_rule: sim.Rule,
+    cfg: dict,
+    boot_cfg: dict,
+    seqs: Sequence[np.random.SeedSequence],
+) -> tuple[dict[str, Any], dict[str, dict[int, float]], np.ndarray, np.ndarray, float]:
+    """Compute confirm endpoints, scorecard, C(60)/C(84), and output bootstrap vs B1 and B2."""
+    m0, m1 = sorted(int(h) for h in cfg["horizons"])
+    T = len(confirm_bed.panel.month_ends)
+    row: dict[str, Any] = {
+        "config": key,
+        "universe": confirm_rule.universe,
+        "design_verdict": str(
+            carried_payload.get("design_verdicts", {}).get(key, {}).get("verdict", "CARRY")
+        ),
+    }
+    sample_p: dict[str, dict[int, float]] = {}
+    for tag, bkey, res_b in (("B1", "B1", res_b1), ("B2", "B", res_b2)):
+        sample_p[bkey] = {}
+        for m in (m0, m1):
+            ep = st.endpoints(res_k.wealth[:, m], res_b.wealth[:, m])
+            row.update({f"{k}_{m}_{tag}": v for k, v in ep.items()})
+            sample_p[bkey][m] = float(ep["E2"] + st.COIN)
+            row.update({f"{k}_{m}_{tag}": v for k, v in st.scorecard(res_k, res_b, m=m).items()})
+
+    c60_b1 = st.calendar_series(res_k, res_b1, m0, T)
+    c84_b1 = st.calendar_series(res_k, res_b1, m1, T)
+    c60_b2 = st.calendar_series(res_k, res_b2, m0, T)
+    c84_b2 = st.calendar_series(res_k, res_b2, m1, T)
+
+    blocks, out_B = list(boot_cfg["blocks"]), int(boot_cfg["output_B"])
+    pw1 = _attach_confirm_boot_block(
+        row,
+        st.output_bootstrap(c60_b1, blocks, out_B, int(seqs[0].generate_state(1)[0])),
+        m0,
+        "B1",
+        blocks,
+    )
+    pw2 = _attach_confirm_boot_block(
+        row,
+        st.output_bootstrap(c84_b1, blocks, out_B, int(seqs[1].generate_state(1)[0])),
+        m1,
+        "B1",
+        blocks,
+    )
+    pw3 = _attach_confirm_boot_block(
+        row,
+        st.output_bootstrap(c60_b2, blocks, out_B, int(seqs[2].generate_state(1)[0])),
+        m0,
+        "B2",
+        blocks,
+    )
+    pw4 = _attach_confirm_boot_block(
+        row,
+        st.output_bootstrap(c84_b2, blocks, out_B, int(seqs[3].generate_state(1)[0])),
+        m1,
+        "B2",
+        blocks,
+    )
+    return row, sample_p, c60_b1, c60_b2, max(pw1, pw2, pw3, pw4)
+
+
+def _eval_confirm_config(
+    key: str,
+    confirm_rule: sim.Rule,
+    design_rule: sim.Rule,
+    confirm_bed: bd.Bed,
+    design_bed: bd.Bed,
+    res_b1: sim.SimResult,
+    res_b2: sim.SimResult,
+    res_design_b: sim.SimResult,
+    bed_builder: st.ConfirmBedBuilder,
+    carried_payload: Mapping[str, Any],
+    cfg: dict,
+    boot_cfg: dict,
+    placebo_n: int,
+    seq: np.random.SeedSequence,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Evaluate one carried config on the confirmation bed (endpoints, C1, input boot, R1-R4)."""
+    m0, m1 = sorted(int(h) for h in cfg["horizons"])
+    res_k = res_b2 if key == br.NULL_RULE.name else sim.simulate(confirm_rule, confirm_bed)
+    seqs = seq.spawn(6)
+    row, sample_p, c60_b1, c60_b2, pw_max = _eval_confirm_endpoints_boot(
+        key,
+        res_k,
+        res_b1,
+        res_b2,
+        confirm_bed,
+        carried_payload,
+        confirm_rule,
+        cfg,
+        boot_cfg,
+        seqs[:4],
+    )
+    if key == br.NULL_RULE.name:
+        _null_confirm_extras(row, m0, m1)
+        return row, _eval_flex(key, res_k, res_b2, res_b1, cfg)
+
+    ib_blocks = _resolve_input_boot_blocks(list(boot_cfg["blocks"]), pw_max)
+    ib = st.input_bootstrap(
+        key,
+        bed_builder,
+        B=int(boot_cfg["input_B"]),
+        seed=int(seqs[4].generate_state(1)[0]),
+        cfg=cfg,
+        blocks=ib_blocks,
+        rule=confirm_rule,
+        sample_p_beat=sample_p,
+    )
+    _attach_input_boot_row(row, ib, m0, m1)
+    row.update(
+        _compute_r1_pooled(
+            key, design_rule, confirm_bed, design_bed, c60_b1, c60_b2, res_design_b, cfg
+        )
+    )
+    fam = carried_payload.get("family", {})
+    row["R2_pbo"] = _to_float(fam.get("pbo"))
+    row["R2_dsr"] = _to_float(fam.get("dsr", {}).get("by_config", {}).get(key, {}).get("dsr"))
+    row["R3_pass"] = _strict_bool(carried_payload.get("r3", {}).get(key, {}).get("pass", False))
+    plac = st.placebo(
+        key,
+        confirm_bed,
+        n=int(placebo_n),
+        seed=int(seqs[5].generate_state(1)[0]),
+        cfg=cfg,
+        rule=confirm_rule,
+        res_benchmarks={"B1": res_b1, "B": res_b2},
+    )
+    _attach_placebo_row(row, plac, m0, m1)
+    return row, _eval_flex(key, res_k, res_b2, res_b1, cfg)
+
+
+def _build_pooled_r5_bed(kf: kfrench.KFData, closes: Mapping[str, pd.Series], cfg: dict) -> bd.Bed:
+    """Pooled 1926-2026 bed for exploratory R5 walk-forward (BIG LoBM -> QQQ proxy splice)."""
+    days = pd.DatetimeIndex(kf.ff_d.index)
+    inds, firms, size = bd._industries(kf, float(cfg["er_sleeve"]))
+    b_design, b_start = bd._design_b(closes, days, cfg)
+    b_early = bd.net_of_er(kf.p6_d["BIG LoBM"].to_frame("B"), float(cfg["er_bench"]))["B"]
+    b_pool = b_early.where(days <= b_start, b_design).rename("B")
+    m = bd.net_of_er(bd._kf_market(kf).to_frame("M"), float(cfg["er_bench"]))
+    daily = pd.concat([inds, b_pool, m, kf.ff_d["RF"].rename("RF")], axis=1)
+    stage = {
+        "first_start": cfg["confirm"]["first_start"],
+        "outcome_end": cfg["design"]["outcome_end"],
+    }
+    return bd._bed(
+        daily,
+        firms,
+        size,
+        cfg,
+        stage=stage,
+        end_is_last_fill=True,
+        benchmarks=("B",),
+        alias={},
+        outcome_start={},
+    )
+
+
+def run_r5_walkforward(
+    kf: kfrench.KFData,
+    closes: Mapping[str, pd.Series],
+    cfg: dict,
+    *,
+    configs: Mapping[str, sim.Rule] | None = None,
+    eval_start: str = R5_DEFAULT_EVAL_START,
+    step_months: int = R5_STEP_MONTHS,
+) -> dict[str, Any]:
+    """Spec §8 R5 walk-forward meta-selection (EXPLORATORY ONLY — never gating).
+
+    Every `step_months` (60) from `eval_start` (1945-01), picks the config with the highest
+    mean 60m log active wealth over cohorts strictly completed by that decision month, then
+    records that pick's out-of-sample 60m outcome.
+    """
+    m0 = min(int(h) for h in cfg["horizons"])
+    bed = _build_pooled_r5_bed(kf, closes, cfg)
+    fills = bed.panel.fills
+    if fills is None:
+        raise ValueError("R5 bed has no fill dates")
+    first_per = pd.Period(str(cfg["confirm"]["first_start"]), "M")
+    s_all = np.arange(len(fills))
+    ok = (
+        np.asarray(fills.notna())
+        & np.asarray(fills.to_period("M") >= first_per)
+        & (s_all + m0 - 1 <= bed.last_outcome)
+    )
+    starts = np.flatnonzero(ok)
+
+    raw_cfgs = br.CONFIGS if configs is None else configs
+    cand_keys = [k for k in raw_cfgs if k != br.NULL_RULE.name]
+    wb = _simulate_horizon(br.NULL_RULE, bed, starts, m0, cfg)
+    log_act: dict[str, np.ndarray] = {}
+    for k in cand_keys:
+        wk = _simulate_horizon(_rule_for_confirm(k, raw_cfgs), bed, starts, m0, cfg)
+        log_act[k] = np.log(wk) - np.log(wb)
+
+    eval_p = pd.Period(eval_start, "M")
+    start_periods = fills[starts].to_period("M")
+    after_eval = np.flatnonzero(np.asarray(start_periods >= eval_p))
+    blocks: list[dict[str, Any]] = []
+    if len(after_eval):
+        cur = int(after_eval[0])
+        while cur < len(starts):
+            s_dec = int(starts[cur])
+            hist_mask = starts + m0 < s_dec
+            if hist_mask.any():
+                scores = {k: float(np.mean(log_act[k][hist_mask])) for k in cand_keys}
+                best_k = min(cand_keys, key=lambda k: (-scores[k], k))
+                oos_val = float(log_act[best_k][cur])
+                blocks.append(
+                    {
+                        "block_start": str(start_periods[cur]),
+                        "picked": best_k,
+                        "is_mean_log_active": scores[best_k],
+                        "oos_log_active": oos_val,
+                        "oos_beat": bool(oos_val > math.log1p(st.TIE_TOL)),
+                    }
+                )
+            nxt = np.flatnonzero(starts >= s_dec + int(step_months))
+            if not len(nxt):
+                break
+            cur = int(nxt[0])
+
+    oos_arr = np.array([b["oos_log_active"] for b in blocks], dtype=float)
+    return {
+        "exploratory": True,
+        "eval_start": eval_start,
+        "step_months": int(step_months),
+        "n_configs": len(cand_keys),
+        "n_blocks": len(blocks),
+        "mean_oos_log_active": float(oos_arr.mean()) if len(oos_arr) else float("nan"),
+        "share_blocks_beat": float(np.mean([b["oos_beat"] for b in blocks]))
+        if blocks
+        else float("nan"),
+        "blocks": blocks,
+    }
+
+
+# ---- confirmation report formatting (spec section 10) ----------------------------------
+
+
+def _rerun_banner(rerun: bool) -> list[str]:
+    if not rerun:
+        return []
+    return [
+        "> **[RE-RUN WARNING]** This is a **RE-RUN** of `--stage confirm` (`rerun=true` in "
+        "`analysis/beat_qqq_trials.csv`). Per spec section 11, any second confirmation run "
+        "counts as a new trial and must not be quoted as a clean first-look confirmation.",
+        "",
+    ]
+
+
+def _format_zero_carried_report(
+    final_table: pd.DataFrame, carried_payload: Mapping[str, Any], meta: dict[str, Any]
+) -> str:
+    vc = final_table[final_table["verdict"] != "REF"]["verdict"].value_counts().to_dict()
+    n_fail, n_pass, n_unp = vc.get("FAIL", 0), vc.get("PASS", 0), vc.get("UNPROVEN", 0)
+    fam = carried_payload.get("family", {})
+    title = (
+        "# [RE-RUN] Beat-QQQ Procedure Test — Confirmation Stage (`confirm`)"
+        if meta["rerun"]
+        else "# Beat-QQQ Procedure Test — Confirmation Stage (`confirm`)"
+    )
+    lines = [
+        title,
+        "",
+        *_rerun_banner(bool(meta["rerun"])),
+        "> **เพื่อการศึกษาเชิงทฤษฎีเท่านั้น ไม่ถือเป็นคำแนะนำทางการเงิน** — "
+        "ผลต่อไปนี้คือข้อเท็จจริงและคำตัดสินตามเกณฑ์ที่ล็อกไว้ล่วงหน้า ไม่ใช่การจัดอันดับหรือน้ำหนักเป้าหมายของวันนี้.",
+        "",
+        "## อ่านก่อนอ้าง (Read Before Quoting)",
+        "",
+        f"- **Outcome:** **ZERO CARRIED CONFIGS** — confirmation data (1932–1984) untouched; "
+        f"design verdicts are final (**{n_fail} FAIL, {n_pass} PASS, {n_unp} UNPROVEN**).",
+        f"- **Spec lock:** `SPEC_BLOB_SHA = {meta['spec_sha']}`.",
+        f"- **Run UTC / git:** `{meta['generated_utc']}` | `git_sha = {meta['git_sha']}` | `rerun = {meta['rerun']}`.",
+        f"- **Design provenance:** `seed = {carried_payload.get('seed')}`, `M = {carried_payload.get('M')}`, "
+        f"`PBO = {_fmt_num(fam.get('pbo'), 4)}`, `SPA consistent p = {_fmt_num(fam.get('spa_consistent'), 4)}`.",
+        "- **Confirmation data integrity:** `confirm_data_touched = False` (no 1932–1984 bed built, "
+        "no 1932–1984 simulation, placebo, input bootstrap, or R5 walk-forward executed).",
+        "- **Next stage (`--stage etf`, Part B):** R6 has 0 provisional PASS configs to downgrade; "
+        "Part B runs descriptive ETF facts and named hypotheses H1–H4 under locked DRAM/cash-flow stresses.",
+        "",
+        *_sec_provenance(
+            {
+                "kf_vintage": carried_payload.get("kf_vintage", "unknown"),
+                "kf_shas": carried_payload.get("kf_shas", {}),
+                "gate_warnings": ["KF vintage SHA-256 verified identical to design stage."],
+            }
+        ),
+        "## Final Verdict Summary (Carried Over Unchanged from Design Stage)",
+        "",
+    ]
+    tbl = final_table.set_index("config")
+    disp = pd.DataFrame(
+        {
+            "verdict": tbl["verdict"],
+            "source": tbl["source_stage"],
+            "E1_60": tbl["E1_60"].map(lambda v: _fmt_num(v, 3)),
+            "E2_60": tbl["E2_60"].map(lambda v: _fmt_num(v, 3)),
+            "E1_84": tbl["E1_84"].map(lambda v: _fmt_num(v, 3)),
+            "E2_84": tbl["E2_84"].map(lambda v: _fmt_num(v, 3)),
+            "min_t": tbl["min_t"].map(lambda v: _fmt_num(v, 2)),
+            "reason": tbl["reason"],
+        },
+        index=tbl.index,
+    )
+    lines += [frame_md(disp, digits=4), ""]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _sec_confirm_gates(confirm_table: pd.DataFrame) -> list[str]:
+    tbl = confirm_table.set_index("config")
+    disp = pd.DataFrame(
+        {
+            "verdict": tbl["verdict"],
+            "alpha_k": tbl["alpha_k"].map(lambda v: _fmt_num(v, 4)),
+            "C1": tbl["C1_pass"],
+            "C2": tbl["C2_pass"],
+            "R1": tbl["R1_pass"],
+            "R2": tbl["R2_pass"],
+            "R2_str": tbl["R2_strong"],
+            "R3": tbl["R3_pass"],
+            "R4": tbl["R4_pass"],
+            "R6_pend": tbl["r6_pending"],
+            "reason": tbl["reason"],
+        },
+        index=tbl.index,
+    )
+    return [
+        "## Confirmation Gate-by-Gate Verdicts (C1, C2, R1–R4; R6 Pending ETF Stage)",
+        "",
+        frame_md(disp, digits=4),
+        "",
+    ]
+
+
+def _sec_confirm_bench_tables(confirm_table: pd.DataFrame) -> list[str]:
+    tbl = confirm_table.set_index("config")
+    lines = ["## Confirmation Endpoints, Input-Bootstrap 90% CIs & Output Bootstrap p-values", ""]
+    for tag, label in (("B1", "B1 = KF VW Market"), ("B2", "B2 = KF BIG LoBM")):
+        for m in (60, 84):
+            disp = pd.DataFrame(
+                {
+                    "verdict": tbl["verdict"],
+                    f"E1_{m}": tbl[f"E1_{m}_{tag}"].map(lambda v: _fmt_num(v, 3)),
+                    "E1_ci(90%)": [
+                        f"[{_fmt_num(lo, 3)}, {_fmt_num(hi, 3)}]"
+                        for lo, hi in zip(
+                            tbl[f"E1_lo_{m}_{tag}"], tbl[f"E1_hi_{m}_{tag}"], strict=True
+                        )
+                    ],
+                    f"E2_{m}": tbl[f"E2_{m}_{tag}"].map(lambda v: _fmt_num(v, 3)),
+                    "E2_ci(90%)": [
+                        f"[{_fmt_num(lo, 3)}, {_fmt_num(hi, 3)}]"
+                        for lo, hi in zip(
+                            tbl[f"E2_lo_{m}_{tag}"], tbl[f"E2_hi_{m}_{tag}"], strict=True
+                        )
+                    ],
+                    "n_eff": tbl[f"n_eff_{m}_{tag}"].map(lambda v: _fmt_num(v, 1)),
+                    f"C{m}_mo": tbl[f"C{m}_mean_{tag}"].map(lambda v: _fmt_num(v, 4)),
+                    f"p_C{m}_worst": tbl[f"p_C{m}_worst_{tag}"].map(lambda v: _fmt_num(v, 4)),
+                },
+                index=tbl.index,
+            )
+            lines += [f"### {label} — m = {m}", "", frame_md(disp, digits=4), ""]
+    return lines
+
+
+def _sec_confirm_r1_r4_r5(confirm_table: pd.DataFrame, r5: Mapping[str, Any] | None) -> list[str]:
+    cand = confirm_table[confirm_table["verdict"] != "REF"].set_index("config")
+    lines: list[str] = []
+    if not cand.empty:
+        r1_disp = pd.DataFrame(
+            {
+                "ep_B1": cand["R1_n_episodes_B1"].map(lambda v: _fmt_num(v, 0)),
+                "loeo_min_B1": cand["R1_loeo_min_B1"].map(lambda v: _fmt_num(v, 4)),
+                "top2_B1": cand["R1_top2_share_B1"].map(lambda v: _fmt_num(v, 3)),
+                "ep_B2": cand["R1_n_episodes_B2"].map(lambda v: _fmt_num(v, 0)),
+                "loeo_min_B2": cand["R1_loeo_min_B2"].map(lambda v: _fmt_num(v, 4)),
+                "top2_B2": cand["R1_top2_share_B2"].map(lambda v: _fmt_num(v, 3)),
+                "R1_pass": cand["R1_pass"],
+            },
+            index=cand.index,
+        )
+        lines += [
+            "## R1 — Pooled 1932–2026 LOEO & Concentration (<= 50%)",
+            "",
+            frame_md(r1_disp, digits=4),
+            "",
+        ]
+
+        r4_disp = pd.DataFrame(
+            {
+                "medE1_60_B1": cand["placebo_med_E1_60_B1"].map(lambda v: _fmt_num(v, 3)),
+                "medE2_60_B1": cand["placebo_med_E2_60_B1"].map(lambda v: _fmt_num(v, 3)),
+                "medE1_84_B1": cand["placebo_med_E1_84_B1"].map(lambda v: _fmt_num(v, 3)),
+                "medE2_84_B1": cand["placebo_med_E2_84_B1"].map(lambda v: _fmt_num(v, 3)),
+                "medE1_60_B2": cand["placebo_med_E1_60_B2"].map(lambda v: _fmt_num(v, 3)),
+                "medE2_60_B2": cand["placebo_med_E2_60_B2"].map(lambda v: _fmt_num(v, 3)),
+                "medE1_84_B2": cand["placebo_med_E1_84_B2"].map(lambda v: _fmt_num(v, 3)),
+                "medE2_84_B2": cand["placebo_med_E2_84_B2"].map(lambda v: _fmt_num(v, 3)),
+                "R4_pass": cand["R4_pass"],
+            },
+            index=cand.index,
+        )
+        lines += [
+            "## R4 — Placebo Medians (Matched Mechanics)",
+            "",
+            frame_md(r4_disp, digits=4),
+            "",
+        ]
+
+    if r5 is not None:
+        lines += [
+            "## R5 — Walk-Forward Meta-Selection (EXPLORATORY ONLY — NON-GATING)",
+            "",
+            f"- **Scope:** `eval_start = {r5['eval_start']}`, `step = {r5['step_months']}m`, "
+            f"`n_configs = {r5['n_configs']}`, `n_blocks = {r5['n_blocks']}`, "
+            f"`mean_oos_log_active = {_fmt_num(r5['mean_oos_log_active'], 4)}`, "
+            f"`share_blocks_beat = {_fmt_num(r5['share_blocks_beat'], 1, pct=True, signed=False)}`.",
+            "",
+        ]
+        if r5["blocks"]:
+            b_df = pd.DataFrame(r5["blocks"]).set_index("block_start")
+            lines += [frame_md(b_df, digits=4), ""]
+    return lines
+
+
+def _sec_confirm_pblocks(confirm_table: pd.DataFrame, blocks: Sequence[float | str]) -> list[str]:
+    tbl = confirm_table.set_index("config")
+    labels = [_blk_label(b) for b in blocks]
+    lines = ["## Per-Block Output Bootstrap p-values (Confirm)", ""]
+    for tag, label in (("B1", "B1 = KF VW Market"), ("B2", "B2 = KF BIG LoBM")):
+        cols: dict[str, Any] = {}
+        for h in (60, 84):
+            cols[f"C{h}_mo"] = tbl[f"C{h}_mean_{tag}"].map(lambda v: _fmt_num(v, 4))
+            if f"pw_block_C{h}_{tag}" in tbl.columns:
+                cols[f"pw{h}"] = tbl[f"pw_block_C{h}_{tag}"].map(lambda v: _fmt_num(v, 1))
+            for lbl in labels:
+                cols[f"p{h}_{lbl}"] = tbl[f"p_C{h}_{lbl}_{tag}"].map(lambda v: _fmt_num(v, 4))
+        lines += [
+            f"### Per-Block p-values vs {label}",
+            "",
+            frame_md(pd.DataFrame(cols, index=tbl.index), digits=4),
+            "",
+        ]
+    return lines
+
+
+def _sec_confirm_scorecard_and_flex(
+    confirm_table: pd.DataFrame, flex: pd.DataFrame, final_table: pd.DataFrame
+) -> list[str]:
+    tbl = confirm_table.set_index("config")
+    lines = ["## Path Scorecard (Confirm — m = 60 and m = 84)", ""]
+    for tag, label in (("B2", "B2 = KF BIG LoBM"), ("B1", "B1 = KF VW Market")):
+        for m in (60, 84):
+            disp = pd.DataFrame(
+                {
+                    "med_W": tbl[f"median_w_{m}_{tag}"].map(lambda v: _fmt_num(v, 3)),
+                    "p10_W/B": tbl[f"p10_ratio_{m}_{tag}"].map(lambda v: _fmt_num(v, 3)),
+                    "P>1.10": tbl[f"p_ratio_gt_110_{m}_{tag}"].map(
+                        lambda v: _fmt_num(v, 1, pct=True, signed=False)
+                    ),
+                    "P<0.80": tbl[f"p_ratio_lt_080_{m}_{tag}"].map(
+                        lambda v: _fmt_num(v, 1, pct=True, signed=False)
+                    ),
+                    "twrDD_min": tbl[f"twr_maxdd_worst_{m}_{tag}"].map(
+                        lambda v: _fmt_num(v, 1, pct=True)
+                    ),
+                    "basis_min": tbl[f"basis_loss_worst_{m}_{tag}"].map(
+                        lambda v: _fmt_num(v, 1, pct=True)
+                    ),
+                    "relDD_min": tbl[f"rel_maxdd_worst_{m}_{tag}"].map(
+                        lambda v: _fmt_num(v, 1, pct=True)
+                    ),
+                    "trail_max": tbl[f"rel_trail_months_worst_{m}_{tag}"].map(
+                        lambda v: _fmt_num(v, 0)
+                    ),
+                    "below1_max": tbl[f"rel_below_parity_months_worst_{m}_{tag}"].map(
+                        lambda v: _fmt_num(v, 0)
+                    ),
+                    "P(rel<0.8)": tbl[f"p_trail_gt_20_{m}_{tag}"].map(
+                        lambda v: _fmt_num(v, 1, pct=True, signed=False)
+                    ),
+                    "turn/yr": tbl[f"turnover_mean_{m}_{tag}"].map(
+                        lambda v: _fmt_num(v, 1, pct=True, signed=False)
+                    ),
+                },
+                index=tbl.index,
+            )
+            lines += [f"### Scorecard vs {label} — m = {m}", "", frame_md(disp, digits=3), ""]
+    if not flex.empty:
+        f_disp = flex.set_index("config")[
+            [
+                "tau_s_E1",
+                "tau_s_E2",
+                "tau_s_mean_tau",
+                "tau_B_E1",
+                "tau_B_E2",
+                "tau_B_mean_tau",
+                "tau_mkt_E1",
+                "tau_mkt_E2",
+                "exit_dependent",
+            ]
+        ]
+        lines += [
+            "## Flexible Exit (Confirm — Descriptive Only, Same-Date Valuation vs B2)",
+            "",
+            frame_md(f_disp, digits=4),
+            "",
+        ]
+    if not final_table.empty:
+        ft = final_table.set_index("config")
+        f_sum = pd.DataFrame(
+            {
+                "verdict": ft["verdict"],
+                "source": ft["source_stage"],
+                "r6_pending": ft["r6_pending"],
+                "reason": ft["reason"],
+            },
+            index=ft.index,
+        )
+        lines += ["## Full Final Verdict Summary (All Configs)", "", frame_md(f_sum, digits=4), ""]
+    return lines
+
+
+def format_confirm_report(
+    confirm_table: pd.DataFrame,
+    final_table: pd.DataFrame,
+    flex: pd.DataFrame,
+    r5: Mapping[str, Any] | None,
+    carried_payload: Mapping[str, Any],
+    meta: dict[str, Any],
+    cfg: dict,
+) -> str:
+    """Assemble spec section 10 confirmation-stage report."""
+    if not meta["confirm_data_touched"]:
+        return _format_zero_carried_report(final_table, carried_payload, meta)
+    title = (
+        "# [RE-RUN] Beat-QQQ Procedure Test — Confirmation Stage (`confirm`)"
+        if meta["rerun"]
+        else "# Beat-QQQ Procedure Test — Confirmation Stage (`confirm`)"
+    )
+    boot = meta["boot"]
+    lines = [
+        title,
+        "",
+        *_rerun_banner(bool(meta["rerun"])),
+        "> **เพื่อการศึกษาเชิงทฤษฎีเท่านั้น ไม่ถือเป็นคำแนะนำทางการเงิน** — "
+        "ผลต่อไปนี้คือข้อเท็จจริงและคำตัดสินตามเกณฑ์ที่ล็อกไว้ล่วงหน้า ไม่ใช่การจัดอันดับหรือน้ำหนักเป้าหมายของวันนี้.",
+        "",
+        "## อ่านก่อนอ้าง (Read Before Quoting)",
+        "",
+        f"- **Stage:** `confirm` (sealed out-of-sample period `{cfg['confirm']['first_start']}`.."
+        f"`{cfg['confirm']['last_start']}`, outcomes through `{cfg['confirm']['outcome_end']}`, "
+        f"**{meta['n_cohorts_84']}** 84m-complete cohorts; `K_c = {meta['k_carried']}`, "
+        f"`alpha_k = {meta['alpha_k']:.4f}` one-sided).",
+        f"- **Spec lock:** `SPEC_BLOB_SHA = {meta['spec_sha']}`.",
+        f"- **Run UTC / git:** `{meta['generated_utc']}` | `git_sha = {meta['git_sha']}` | `rerun = {meta['rerun']}`.",
+        f"- **Universe & survivorship:** Ken French value-weighted industry portfolios (`KF49`, `KF10`; "
+        f"CRSP survivorship-free; pre-1962 NYSE only, pre-1973 no NASDAQ; sleeve fee "
+        f"`{float(cfg['er_sleeve']):.2%}/yr`, bench fee `{float(cfg['er_bench']):.2%}/yr`, "
+        "per-side costs 50/25/15 bp).",
+        "- **Benchmarks:** `B1 = KF VW market` (net of ER), `B2 = KF BIG LoBM` (large growth, net of ER). "
+        "C1 and C2 must hold against **BOTH** B1 and B2 at **EVERY** block length.",
+        f"- **Bootstrap, placebo & DSR `M`:** `seed = {boot['seed']}`, `M = {carried_payload.get('M')}`, "
+        f"`output_B = {boot['output_B']}`, `input_B = {boot['input_B']}`, `placebo_n = {meta['placebo_n']}`, "
+        f"block grid = `{boot['blocks']}`. 90% CIs are from whole-month input bootstrap (widest across "
+        "blocks) and `n_eff` at longest block.",
+        "- **R6 note:** Any `PASS` here is provisional pending R6 on ETF universe U1 in `--stage etf` "
+        "(which can only downgrade `PASS -> UNPROVEN`).",
+        "",
+        *_sec_provenance(
+            {
+                "kf_vintage": carried_payload.get("kf_vintage", "unknown"),
+                "kf_shas": carried_payload.get("kf_shas", {}),
+                "gate_warnings": ["KF vintage SHA-256 verified identical to design stage."],
+            }
+        ),
+        *_sec_confirm_gates(confirm_table),
+        *_sec_confirm_bench_tables(confirm_table),
+        *_sec_confirm_pblocks(confirm_table, boot["blocks"]),
+        *_sec_confirm_r1_r4_r5(confirm_table, r5),
+        *_sec_confirm_scorecard_and_flex(confirm_table, flex, final_table),
+    ]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+# ---- confirmation stage entry point, persistence & orchestrator ------------------------
+
+
+def _final_verdicts_from_design(carried_payload: Mapping[str, Any]) -> pd.DataFrame:
+    dv = carried_payload.get("design_verdicts", {})
+    rows = [
+        {
+            "config": str(k),
+            "verdict": str(info.get("verdict", "UNPROVEN")),
+            "source_stage": "design",
+            "r6_pending": False,
+            "E1_60": info.get("E1_60", np.nan),
+            "E2_60": info.get("E2_60", np.nan),
+            "E1_84": info.get("E1_84", np.nan),
+            "E2_84": info.get("E2_84", np.nan),
+            "min_t": info.get("min_t", np.nan),
+            "reason": str(info.get("reason", "")),
+        }
+        for k, info in dv.items()
+    ]
+    return pd.DataFrame(rows)
+
+
+def _merge_final_verdicts(
+    carried_payload: Mapping[str, Any], confirm_table: pd.DataFrame
+) -> pd.DataFrame:
+    base = _final_verdicts_from_design(carried_payload)
+    if base.empty or confirm_table.empty:
+        return confirm_table.copy() if base.empty else base
+    by_conf = confirm_table.set_index("config")
+    out = base.copy()
+    for i, r in out.iterrows():
+        k = str(r["config"])
+        if k in by_conf.index and k != br.NULL_RULE.name:
+            out.loc[i, "verdict"] = str(by_conf.loc[k, "verdict"])
+            out.loc[i, "source_stage"] = "confirm"
+            out.loc[i, "r6_pending"] = bool(by_conf.loc[k, "r6_pending"])
+            out.loc[i, "reason"] = str(by_conf.loc[k, "reason"])
+    return out
+
+
+def _build_confirm_payload(
+    final_table: pd.DataFrame,
+    confirm_table: pd.DataFrame,
+    carried_payload: Mapping[str, Any],
+    meta: dict[str, Any],
+) -> dict[str, Any]:
+    verdicts_map = {
+        str(r["config"]): {
+            "verdict": str(r["verdict"]),
+            "reason": str(r["reason"]),
+            "r6_pending": bool(r["r6_pending"]),
+            "source_stage": str(r["source_stage"]),
+        }
+        for _, r in final_table.iterrows()
+    }
+    prov_pass = [k for k, v in verdicts_map.items() if v["verdict"] == "PASS"]
+    return _json_safe(
+        {
+            "spec_sha": meta["spec_sha"],
+            "git_sha": meta["git_sha"],
+            "generated_utc": meta["generated_utc"],
+            "rerun": bool(meta["rerun"]),
+            "kf_vintage": carried_payload.get("kf_vintage", "unknown"),
+            "kf_shas": carried_payload.get("kf_shas", {}),
+            "seed": carried_payload.get("seed"),
+            "M": carried_payload.get("M"),
+            "carried": list(carried_payload.get("carried", [])),
+            "confirm_data_touched": bool(meta["confirm_data_touched"]),
+            "provisional_pass": prov_pass,
+            "verdicts": verdicts_map,
+            "confirm_rows": (
+                confirm_table.to_dict(orient="records") if not confirm_table.empty else []
+            ),
+        }
+    )
+
+
+def _run_confirm_zero_carried(
+    cfg: dict,
+    carried_payload: Mapping[str, Any],
+    boot_cfg: dict,
+    *,
+    rerun: bool,
+    spec_sha: str,
+) -> dict[str, Any]:
+    """Zero-carried fast path: finalize design verdicts without touching confirmation data."""
+    final_table = _final_verdicts_from_design(carried_payload)
+    meta: dict[str, Any] = {
+        "stage": "confirm",
+        "generated_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+        "git_sha": _git_sha(),
+        "spec_sha": spec_sha,
+        "rerun": bool(rerun),
+        "confirm_data_touched": False,
+        "k_carried": 0,
+        "alpha_k": float(cfg["alpha"]),
+        "n_cohorts_84": 0,
+        "boot": boot_cfg,
+        "placebo_n": 0,
+    }
+    empty = pd.DataFrame()
+    return {
+        "confirm_data_touched": False,
+        "carried": [],
+        "confirm_table": empty,
+        "table": final_table,
+        "flex": empty,
+        "r5": None,
+        "report_md": format_confirm_report(
+            empty, final_table, empty, None, carried_payload, meta, cfg
+        ),
+        "confirm_payload": _build_confirm_payload(final_table, empty, carried_payload, meta),
+        "meta": meta,
+    }
+
+
+def run_confirm(
+    cfg: dict,
+    *,
+    carried_payload: Mapping[str, Any],
+    kf: kfrench.KFData | None = None,
+    closes: Mapping[str, pd.Series] | None = None,
+    configs: Mapping[str, sim.Rule] | None = None,
+    boot_override: dict[str, Any] | None = None,
+    placebo_override: int | None = None,
+    run_r5: bool = True,
+    r5_configs: Mapping[str, sim.Rule] | None = None,
+    r5_eval_start: str = R5_DEFAULT_EVAL_START,
+    rerun: bool = False,
+    spec_sha: str = SPEC_BLOB_SHA,
+) -> dict[str, Any]:
+    """Run confirmation stage (pure, no disk writes).
+
+    Zero-carried fast path: when `carried_payload["carried"] == []`, returns final design
+    verdicts directly and touches NO confirmation data (`kf` and `closes` are never read).
+    """
+    carried = [str(k) for k in carried_payload.get("carried", [])]
+    boot_cfg = {**cfg["boot"], **(boot_override or {})}
+    placebo_n = int(cfg["placebo_n"] if placebo_override is None else placebo_override)
+    if not carried:
+        return _run_confirm_zero_carried(
+            cfg, carried_payload, boot_cfg, rerun=rerun, spec_sha=spec_sha
+        )
+    if kf is None or closes is None:
+        raise ValueError("run_confirm requires `kf` and `closes` when carried configs is non-empty")
+
+    raw_cfgs = br.CONFIGS if configs is None else configs
+    confirm_bed = bd.build_confirm_bed(kf, cfg)
+    design_bed = bd.build_design_bed(kf, closes, cfg)
+    bed_builder = st.make_confirm_bed_builder(kf, cfg)
+
+    res_b2 = sim.simulate(br.NULL_RULE, confirm_bed)
+    res_b1 = sim.simulate(_HoldCol("B1_HOLD", col_name="B1"), confirm_bed)
+    res_design_b = sim.simulate(br.NULL_RULE, design_bed)
+
+    eval_keys = [br.NULL_RULE.name, *carried]
+    seq = np.random.SeedSequence(int(boot_cfg["seed"]))
+    c_rows: list[dict[str, Any]] = []
+    flex_rows: list[dict[str, Any]] = []
+    for key, sub in zip(eval_keys, seq.spawn(len(eval_keys)), strict=True):
+        c_rule = br.NULL_RULE if key == br.NULL_RULE.name else _rule_for_confirm(key, raw_cfgs)
+        d_rule = br.NULL_RULE if key == br.NULL_RULE.name else raw_cfgs[key]
+        row, flx = _eval_confirm_config(
+            key,
+            c_rule,
+            d_rule,
+            confirm_bed,
+            design_bed,
+            res_b1,
+            res_b2,
+            res_design_b,
+            bed_builder,
+            carried_payload,
+            cfg,
+            boot_cfg,
+            placebo_n,
+            sub,
+        )
+        c_rows.append(row)
+        flex_rows.append(flx)
+
+    confirm_table = confirm_verdicts(pd.DataFrame(c_rows), carried_count=len(carried), cfg=cfg)
+    final_table = _merge_final_verdicts(carried_payload, confirm_table)
+    flex_df = pd.DataFrame(flex_rows)
+    r5 = (
+        run_r5_walkforward(
+            kf, closes, cfg, configs=r5_configs or raw_cfgs, eval_start=r5_eval_start
+        )
+        if run_r5
+        else None
+    )
+    meta = {
+        "stage": "confirm",
+        "generated_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+        "git_sha": _git_sha(),
+        "spec_sha": spec_sha,
+        "rerun": bool(rerun),
+        "confirm_data_touched": True,
+        "k_carried": len(carried),
+        "alpha_k": float(cfg["alpha"]) / len(carried),
+        "n_cohorts_84": len(confirm_bed.starts),
+        "boot": boot_cfg,
+        "placebo_n": placebo_n,
+    }
+    return {
+        "confirm_data_touched": True,
+        "carried": carried,
+        "confirm_table": confirm_table,
+        "table": final_table,
+        "flex": flex_df,
+        "r5": r5,
+        "report_md": format_confirm_report(
+            confirm_table, final_table, flex_df, r5, carried_payload, meta, cfg
+        ),
+        "confirm_payload": _build_confirm_payload(
+            final_table, confirm_table, carried_payload, meta
+        ),
+        "meta": meta,
+    }
+
+
+def write_confirm_outputs(
+    res: Mapping[str, Any],
+    *,
+    stem: Path,
+    confirm_json_path: Path | None = CONFIRM_PATH,
+    trials_path: Path | None = TRIALS_PATH,
+    as_of: str | None = None,
+    rerun: bool = False,
+) -> None:
+    """Persist confirmation `.md`, `.csv`, `.csv.meta.json`, `beat_qqq_confirm.json` & ledger row."""
+    stem = Path(stem)
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    csv_path = stem.with_suffix(".csv")
+    csv_df = res["confirm_table"] if res["confirm_data_touched"] else res["table"]
+    csv_df.to_csv(csv_path, index=False)
+    stem.with_suffix(".md").write_text(str(res["report_md"]))
+
+    meta = res["meta"]
+    payload = res["confirm_payload"]
+    sidecar = runmeta.run_meta(
+        as_of=as_of,
+        stage="confirm",
+        spec_sha=meta["spec_sha"],
+        rerun=bool(meta["rerun"]),
+        kf_vintage=payload["kf_vintage"],
+        kf_shas=payload["kf_shas"],
+        seed=payload["seed"],
+        M=payload["M"],
+        carried=list(res["carried"]),
+        confirm_data_touched=bool(res["confirm_data_touched"]),
+        provisional_pass=list(payload["provisional_pass"]),
+        n_cohorts_84=int(meta["n_cohorts_84"]),
+    )
+    runmeta.write_sidecar(csv_path, sidecar)
+
+    if confirm_json_path is not None:
+        cp = Path(confirm_json_path)
+        cp.parent.mkdir(parents=True, exist_ok=True)
+        cp.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n")
+
+    if trials_path is not None:
+        note = (
+            "carried=" + ",".join(res["carried"])
+            if res["carried"]
+            else "carried=NONE; confirm_data_untouched"
+        )
+        if payload["provisional_pass"]:
+            note += "; prov_pass=" + ",".join(payload["provisional_pass"])
+        append_trial(
+            Path(trials_path),
+            stage="confirm",
+            configs=int(meta["k_carried"]),
+            spec_sha=str(meta["spec_sha"]),
+            git_sha=str(meta["git_sha"]),
+            rerun=bool(rerun or meta["rerun"]),
+            notes=note,
+        )
+
+
+def _load_design_closes(as_of: str | None = None) -> dict[str, pd.Series]:
+    import collect
+
+    px = collect._download(["^NDX", "^IXIC", "QQQ"], "max")
+    closes = collect.completed_closes(px, as_of)
+    missing = [t for t in ("^NDX", "^IXIC", "QQQ") if t not in closes]
+    if missing:
+        raise bd.DataGateError(f"missing Yahoo close series for: {', '.join(missing)}")
+    return closes
+
+
+def execute_confirm(
+    cfg: dict,
+    *,
+    spec_path: Path = SPEC_PATH,
+    src_glob: str = "src/beat_qqq*.py",
+    repo_root: Path | None = None,
+    expected_spec_sha: str = SPEC_BLOB_SHA,
+    carried_path: Path = CARRIED_PATH,
+    trials_path: Path = TRIALS_PATH,
+    confirm_json_path: Path | None = CONFIRM_PATH,
+    stem: Path | None = None,
+    rerun: bool = False,
+    download: bool = False,
+    as_of: str | None = None,
+    kf_shas_override: Mapping[str, str] | None = None,
+    kf_override: kfrench.KFData | None = None,
+    closes_override: Mapping[str, pd.Series] | None = None,
+    boot_override: dict[str, Any] | None = None,
+    placebo_override: int | None = None,
+) -> dict[str, Any]:
+    """Locked 7-step `--stage confirm` pipeline (spec lock -> carried/SHA -> rerun -> run -> write)."""
+    check_spec_lock(
+        spec_path, src_glob=src_glob, repo_root=repo_root, expected_sha=expected_spec_sha
+    )
+    vdir: Path | None = None
+    if kf_shas_override is not None:
+        current_shas = dict(kf_shas_override)
+    else:
+        vdir = (
+            kfrench.download(datetime.now(UTC).strftime("%Y-%m-%d"))
+            if download
+            else kfrench.latest_vintage()
+        )
+        current_shas = kfrench.sha256s(vdir)
+
+    carried_payload = validate_carried_json(
+        carried_path, expected_kf_shas=current_shas, expected_spec_sha=expected_spec_sha
+    )
+    is_rerun = check_confirm_rerun(trials_path, rerun=rerun)
+
+    carried = carried_payload.get("carried", [])
+    kf: kfrench.KFData | None = None
+    closes: Mapping[str, pd.Series] | None = None
+    if carried:
+        kf = (
+            kf_override
+            if kf_override is not None
+            else kfrench.load(vdir or kfrench.latest_vintage())
+        )
+        closes = closes_override if closes_override is not None else _load_design_closes(as_of)
+
+    res = run_confirm(
+        cfg,
+        carried_payload=carried_payload,
+        kf=kf,
+        closes=closes,
+        boot_override=boot_override,
+        placebo_override=placebo_override,
+        rerun=is_rerun,
+        spec_sha=expected_spec_sha,
+    )
+    out_stem = Path(stem or _ROOT / "data" / "beat_qqq_test_confirm")
+    write_confirm_outputs(
+        res,
+        stem=out_stem,
+        confirm_json_path=confirm_json_path,
+        trials_path=trials_path,
+        as_of=as_of,
+        rerun=is_rerun,
+    )
+    return res
+
+
 # ---- CLI -------------------------------------------------------------------------------
 
 
@@ -1702,12 +3126,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
-    if args.stage == "confirm":
-        raise NotImplementedError("stage 'confirm' is sealed and implemented in Task 10")
     if args.stage == "etf":
         raise NotImplementedError("stage 'etf' (Part B) is implemented in Task 11")
 
     cfg = load_run_config()["beat_qqq_test"]
+    if args.stage == "confirm":
+        stem = Path(args.stem or _ROOT / "data" / "beat_qqq_test_confirm")
+        res = execute_confirm(
+            cfg,
+            stem=stem,
+            rerun=bool(args.rerun),
+            download=bool(args.download),
+            as_of=args.as_of,
+        )
+        print(res["report_md"])
+        return
+
     kf, vdir, closes, warnings, qqq_divs = _load_design_inputs(
         cfg, download=bool(args.download), as_of=args.as_of
     )
