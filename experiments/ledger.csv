@@ -1,0 +1,12 @@
+id,date_utc,slug,channel,verdict,hindsight,trials_added,span,starts_60m,n_eff_60m,E1_36m,E2_36m,E1_60m,E2_60m,E1_84m,E2_84m,twr_dd_max_60m,abandon_60m,ab_bqqq_60m,E1_60m_thb,turnover_py,notes
+B001,2026-12-06T05:43:59Z,beat_qqq_43_procedures,thematic_1x,FAIL,False,43,1985-11..2026-09,407.0,11.6,,,-0.024,-0.048,-0.039,-0.05,,,,,,43/43 FAIL on KF design (SPA p=1.000; sealed 1932-1984 untouched) and U1/U2 ETFs (best E1=A13_v1; best E2=A03_v2)
+B002,2026-11-15T00:00:00Z,ram_2x_memory_rules_r1_r6,leverage,FAIL,True,18,2006-10..2026-11,,,,,,,,,,,,,,R1-R5 FAIL and R6 UNPROVEN; memory sigma~74% + 17%/yr RAM observed extra cost
+B003,2026-11-14T00:00:00Z,sec_trailing_rev_growth,thematic_1x,NO_EVIDENCE,False,1,2019-12..2026-11,,,,,,,,,,,,,,3m IC -0.03 (t -0.5); trailing holdings revenue growth did not rank ETFs
+B004,2026-11-29T00:00:00Z,dolthub_consensus_growth,thematic_1x,NO_EVIDENCE,False,1,2021-06..2026-10,,,,,,,,,,,,,,3m IC -0.02 (t -0.3); exploratory EPS breadth +0.07 (t 1.7)
+B005,2026-12-03T00:00:00Z,fmp_analyst_rating_chg,thematic_1x,NO_EVIDENCE,False,1,2019-05..2026-12,,,,,,,,,,,,,,3m IC +0.02 (t 0.3); 6m/12m -0.08/-0.09
+B006,2026-11-13T00:00:00Z,sma200_trend_gate_replay,regime_sizing,FAIL,False,1,2000-06..2026-11,,,,,,,,,,,,,,lowered CAGR in 72% of funds (median -2.4%/yr); shallower DD in 94%
+H001,2026-12-06T09:57:29Z,h1_mem_100,thematic_1x,HYPOTHESIS,True,1,2005-03..2026-09,178.0,10.5,,,0.043,0.129,0.092,0.14,-0.769,0.871,0.163,-0.03,0.0,fragile: turns negative at -3%/yr drag kr45 proxy THB closure and 87% abandonment
+H002,2026-12-06T09:57:29Z,h2_ai_35_30_20_15_dd,thematic_1x,HYPOTHESIS,True,1,2005-03..2026-09,178.0,7.6,,,0.109,0.343,0.158,0.354,-0.634,0.23,0.657,0.054,0.0,90% CI crosses 0; 2000s edge 100% from 3-survivor MEM
+H003,2026-12-06T09:57:29Z,h3_ai_40_20_25_15_dd,thematic_1x,HYPOTHESIS,True,1,2005-03..2026-09,178.0,7.2,,,0.105,0.331,0.162,0.354,-0.624,0.225,0.669,0.065,0.0,most resilient H1-H4 across drag/closure; deep_dip_cap cuts maxW95 66%->49%; 90% CI crosses 0
+H004,2026-12-06T09:57:29Z,h4_smh60_mem40_band5,thematic_1x,HYPOTHESIS,True,1,2005-03..2026-09,178.0,6.6,,,0.103,0.236,0.171,0.281,-0.661,0.23,0.674,0.075,0.021,negative in 2000s (E1_60=-0.044); 90% CI crosses 0
+000,2026-12-06T12:35:35Z,qqq_baseline,other,REF,false,0,1999-03..2026-11,273.0,,0.0,-0.5,0.0,-0.5,0.0,-0.5,-0.7963,0.2637,0.0,0.0,0.0,canonical QQQ benchmark reference

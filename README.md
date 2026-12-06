@@ -1,12 +1,13 @@
-# ETF analysis
+# Beat-QQQ Research Lab & Portfolio Toolkit
 
-Market-data toolkit for sub-sector ETF analysis. Python + Jupyter.
+Dual-purpose Python + Jupyter workspace:
+1. **Beat-QQQ Research Lab (`src/lab/`, `experiments/`):** Rapidly test any new investment hypothesis across 5 channels (`stocks`, `leverage`, `return_stacking`, `thematic_1x`, `regime_sizing`) against one canonical **`QQQ` yardstick** (`20:80` lump+DCA & `100:0`, `36/60/84m` + Year-7 flexible exit, `15 bp/side`, `FRED DFF`, auto zero-look-ahead guard, true `TWR Max DD`, `Abandonment`, `THB DEXTHUS`, and a central `experiments/ledger.csv` tracking cumulative trials `M`).
+2. **Live Portfolio Ops (`make brief`, `make review`, `make edca`, `make pillar-check`):** Deterministic market-data toolkit, business-demand fundamentals, holdings risk, and 6-month Kill-Switch diagnostics.
 
-**Working with an AI agent here?** Read [docs/AI_PLAYBOOK.md](docs/AI_PLAYBOOK.md) —
-the operating manual: what to run, what the numbers mean, what is missing and how
-to fill it. [AGENTS.md](AGENTS.md) covers working on the *code* (every AI tool reads it;
-`CLAUDE.md` imports it). The reusable
-analysis prompt is [prompts/cio-etf-brief.md](prompts/cio-etf-brief.md).
+**Working with an AI agent here?**
+- Testing a new Beat-QQQ idea? Read [experiments/README.md](experiments/README.md) (`test-idea` skill).
+- Market / ETF analysis? Read [docs/AI_PLAYBOOK.md](docs/AI_PLAYBOOK.md) and [prompts/cio-etf-brief.md](prompts/cio-etf-brief.md).
+- Working on code? Read [AGENTS.md](AGENTS.md) (`CLAUDE.md` and `GEMINI.md` import it).
 
 **Priority of evidence:** business demand outranks price action. Lead with
 `fundamentals.csv`; technicals are a veto and a timing tool, not a driver.
@@ -39,6 +40,8 @@ the analyst's / Claude's job, done from the tables the code produces.
 | path | purpose |
 |------|---------|
 | `src/brief.py` | **entry point** — `make brief` regenerates the whole evidence pack into `analysis/runs/<date>/` |
+| `src/lab/` | **Beat-QQQ Research Lab** — shared zero-look-ahead evaluation engine (`engine.py`) + pluggable idea CLI & ledger (`registry.py`: `make idea-new`, `make idea-run`, `make idea-board`) |
+| `experiments/` | **Research Hub** — `README.md` (5 Beat-QQQ channels & rules), `ledger.csv` (master Leaderboard & Graveyard tracking cumulative trials `M`), and pluggable `ideas/<NNN>_<slug>.py` modules |
 | `src/fundamentals.py` | **business-demand layer** — constituent-weighted growth, margins, ROE, profitable share, fwd-vs-trailing P/E, reported weighted **and** median |
 | `src/analytics.py` | deterministic indicators only: SMA/EMA, `moving_average_frame`, `last_ma_cross`, RSI, ATR, `period_returns`, `cagr`, `ann_vol`, `max_drawdown`, `dist_from_high`, `swing_levels`, `relative_strength`, `rrg_coordinates` (Relative Rotation Graph), `as_of` (point-in-time gate). No score, no labels. |
 | `src/collect.py` | `collect_watchlist(as_of=None)` — one raw-fact row per ETF. `write_all()` → `data/etf_facts.{csv,json,md}` + `.meta.json`. On-disk OHLCV cache. |
@@ -102,9 +105,15 @@ the analyst's / Claude's job, done from the tables the code produces.
 | `Makefile` | `make help` lists every target |
 | `data/` | generated output + cache. Git-ignored. |
 
-## CIO sub-sector ETF workflow
+## Beat-QQQ Research Lab & CIO workflow
 
 ```bash
+# --- Beat-QQQ Research Lab (throw in any new idea) ---
+make idea-board                                   # Leaderboard & Graveyard of every tested idea (experiments/ledger.csv)
+make idea-new NAME=vol-managed-qld CHANNEL=leverage  # scaffold experiments/ideas/<NNN>_<name>.py
+make idea-run ID=000                              # run auto zero-look-ahead + 3-7Y QQQ yardstick + log to ledger
+
+# --- Live Portfolio Ops & Evidence Pack ---
 make brief                                        # EVERYTHING -> analysis/runs/<date>/
 make brief ARGS="--as-of 2026-06-30"              # point-in-time, no look-ahead
 make fundamentals T="GDXJ COPX ARKG"              # business-demand metrics only

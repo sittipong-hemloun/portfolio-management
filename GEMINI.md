@@ -24,6 +24,7 @@ has no hooks here, so follow them by hand:
 Workflows that Claude Code loads as skills are plain Markdown here. Read the file
 and follow it:
 
+- Testing a new Beat-QQQ idea ("can X beat QQQ?"): `.claude/skills/test-idea/SKILL.md` (and `experiments/README.md`).
 - A brief, new picks, "which ETFs now": `.claude/skills/cio-brief/SKILL.md`.
 - A quick data question (price, holdings, valuation, flows, macro):
   `.claude/skills/market-lookup/SKILL.md`, which leads to `docs/TOOLS.md`.

@@ -1,7 +1,7 @@
 [project]
 name = "portfolio-management"
 version = "0.1.0"
-description = "Fetch market data and compute deterministic indicators for sub-sector ETF analysis. Fetch-only: no scoring, no ranking."
+description = "Beat-QQQ Research Lab & deterministic portfolio operating toolkit (US ETFs & stocks). Facts, diagnostics, and pre-registered experiment verdicts — no auto-trading or invented target weights."
 requires-python = ">=3.13"
 dependencies = [
     "yfinance>=0.2.40",

@@ -3,7 +3,7 @@ PY := .venv/bin/python
 PIP := .venv/bin/pip
 T ?= URNM
 
-.PHONY: help setup check test lint typecheck fmt brief macro collect fundamentals profile nb nb-clean clean query sync-db app outcomes check-picks holdings watch base-rates edca review snapshot signal-test rule-replay business-test consensus-test rating-test leverage-test growth-replay pillar-check beat-qqq-test
+.PHONY: help setup check test lint typecheck fmt brief macro collect fundamentals profile nb nb-clean clean query sync-db app outcomes check-picks holdings watch base-rates edca review snapshot signal-test rule-replay business-test consensus-test rating-test leverage-test growth-replay pillar-check beat-qqq-test idea-new idea-run idea-board
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -85,6 +85,15 @@ pillar-check: ## 6-month Multi-Pillar health & Kill-Switch diagnostic -> data/pi
 
 beat-qqq-test: ## pre-registered test of 43 portfolio procedures vs QQQ -> data/beat_qqq_test_<stage>.md (ARGS="--stage design|confirm|etf")
 	$(PY) src/beat_qqq_test.py $(ARGS)
+
+idea-new: ## scaffold a new Beat-QQQ Lab idea -> experiments/ideas/<NNN>_<name>.py (NAME=slug CHANNEL=leverage)
+	$(PY) src/lab/registry.py new --name "$(NAME)" --channel "$(CHANNEL)" $(ARGS)
+
+idea-run: ## run a Beat-QQQ Lab idea against the canonical QQQ yardstick (ID=000 or ARGS="--all")
+	$(PY) src/lab/registry.py run $(if $(ID),--id "$(ID)") $(ARGS)
+
+idea-board: ## print the Beat-QQQ Experiment Leaderboard & Graveyard from experiments/ledger.csv
+	$(PY) src/lab/registry.py board
 
 watch: ## check config/watch.yaml conditions against recent closes -> data/watch.md
 	$(PY) src/watch.py $(ARGS)

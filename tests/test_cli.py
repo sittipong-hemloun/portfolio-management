@@ -24,6 +24,7 @@ CLIS = [
     "growth_replay.py",
     "pillar_check.py",
     "beat_qqq_test.py",
+    "lab/registry.py",
 ]
 
 

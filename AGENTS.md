@@ -5,6 +5,11 @@ working in this repo. This is the one shared file: `CLAUDE.md` and `GEMINI.md` i
 it, and each adds only what is specific to its tool. Keep it short and true — only
 what an agent cannot learn by reading the code.
 
+> **Testing a new Beat-QQQ idea?** Read **`experiments/README.md`** and load the
+> **`test-idea`** skill (`.claude/skills/test-idea/SKILL.md`): check `make idea-board`,
+> pre-register the hypothesis, scaffold with `make idea-new`, run `make idea-run`
+> (auto zero-look-ahead + 3–7Y QQQ yardstick + `experiments/ledger.csv`).
+>
 > **Answering a market question?** Read **`docs/AI_PLAYBOOK.md`** first — it is the
 > operating manual: what to run, what the columns mean, what is missing, and how
 > to fill each gap. The reusable analysis prompt lives in
@@ -17,11 +22,21 @@ what an agent cannot learn by reading the code.
 
 ## What this project is
 
-A Python + Jupyter toolkit that **fetches market data and computes deterministic
-indicators** for sub-sector ETF / portfolio analysis. It produces fact tables.
-It does **not** analyze them. One file ranks funds (`prior.csv`, on price history
-only) and one command says what that rank is worth (`make signal-test`); both are
-evidence for the analysis, not the analysis.
+A **Beat-QQQ Research Lab & deterministic portfolio operating toolkit** (Python + Jupyter)
+with two zones that share one scientific rule: **code computes facts, diagnostics, and
+pre-registered experiment verdicts — never auto-trading or inventing target weights.**
+
+1. **Beat-QQQ Research Lab (`src/lab/`, `experiments/`):** Pluggable framework for rapidly
+   testing new hypotheses across 5 channels (`stocks`, `leverage`, `return_stacking`,
+   `thematic_1x`, `regime_sizing`) against one canonical `QQQ` yardstick (`20:80` & `100:0`,
+   `36/60/84m` + Year-7 flex exit, `15 bp/side`, `FRED DFF`, mandatory future-shock
+   zero-look-ahead check, `TWR Max DD`, `Abandonment`, `THB DEXTHUS`) and logging cumulative
+   trials `M` in `experiments/ledger.csv` so multiple-testing bias is never hidden.
+2. **Live Portfolio Ops (`src/*.py`):** Fetches market data and computes deterministic
+   indicators, business-demand fundamentals, holdings risk, EDCA, and 6-month Kill-Switch
+   diagnostics (`make pillar-check`). One file ranks watchlist funds (`prior.csv`, on price
+   history only) and one command says what that rank is worth (`make signal-test`); both are
+   evidence for the analysis, not the analysis.
 
 **Priority of evidence for this project's owner: business demand outranks price
 action.** `src/fundamentals.py` is the module that answers "is the industry
@@ -72,6 +87,9 @@ make rating-test # same test on the change in analysts' ratings (FMP, 3-month ch
 make growth-replay # 3-7Y 1x ETF replay, deep_dip_cap & failure-mode stresses -> data/growth_replay*.md
 make pillar-check # 6-month Multi-Pillar health & Kill-Switch diagnostic -> data/pillar_check.md
 make beat-qqq-test ARGS="--stage design" # locked 43-procedure test vs QQQ (design|confirm|etf) -> data/beat_qqq_test_<stage>.md
+make idea-board  # Beat-QQQ Research Lab Leaderboard & Graveyard (experiments/ledger.csv)
+make idea-new NAME=slug CHANNEL=leverage # scaffold pluggable idea -> experiments/ideas/<NNN>_<slug>.py
+make idea-run ID=000 # auto zero-look-ahead + 3-7Y QQQ yardstick + log -> data/ideas/ & experiments/ledger.csv
 make edca        # this month's EDCA under config/edca.yaml (runs review first)
 make help        # every other target: collect, fundamentals, profile, macro, query,
                  # sync-db, outcomes, holdings, watch, base-rates, edca, review, snapshot,
@@ -95,6 +113,13 @@ filters listed in `docs/AI_PLAYBOOK.md` §1.
 Every module's docstring states its job; `README.md` has the full file map. The
 parts that are not obvious from the code:
 
+- `src/lab/` (`engine.py`, `registry.py`) & `experiments/`: the **Beat-QQQ Research Lab**.
+  Every new Beat-QQQ idea goes in `experiments/ideas/<NNN>_<slug>.py` exposing `IDEA: IdeaSpec`
+  and `target_weights(panel, t)`. `make idea-run ID=<NNN>` enforces an automatic future-shock
+  zero-look-ahead test (`LookAheadError`), simulates `36/60/84m` + Year-7 flexible exit across
+  `20:80` & `100:0` (`15 bp/side`, `FRED DFF`, `THB DEXTHUS`, `TWR Max DD`, `Abandonment`,
+  `n_eff`), caps `hindsight=True` ideas at `HYPOTHESIS`, and upserts `experiments/ledger.csv`.
+  Never assigns `PASS` from exploration alone (sealed `1932–1984` confirmation stays untouched).
 - `src/brief.py` `build()` is the entry point: it regenerates the whole pack.
 - `src/fundamentals.py` is the business-demand layer. Multiples use a **harmonic**
   weighted mean (`rollup_method = 'v2-harmonic'`; never compare with v1-arithmetic
