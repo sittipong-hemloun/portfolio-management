@@ -18,7 +18,18 @@ import pandas as pd
 import analytics as ta
 
 RUNS_DIR = Path(__file__).resolve().parent.parent / "analysis" / "runs"
+SNAPSHOTS_DIR = Path(__file__).resolve().parent.parent / "analysis" / "snapshots"
 _RUN_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_PACK_REPORTS = (
+    "REPORT.md",
+    "FIVE_YEAR_PLAYBOOK.md",
+    "prior.md",
+    "facts.md",
+    "macro.md",
+)
+_MULTIPLE_PREFIXES = ("fwd_pe_", "trail_pe_", "ps_", "ev_ebitda_")
+_CURRENT_ROLLUP_METHOD = "v2-harmonic"
+_LEGACY_ROLLUP_METHOD = "v1-arithmetic"
 
 
 @dataclass(frozen=True)
@@ -32,6 +43,12 @@ class Run:
     constituents: pd.DataFrame | None
     macro: pd.DataFrame | None
     macro_ratios: dict | None
+    fmp_ratings: pd.DataFrame | None = None
+    analyst_trends: pd.DataFrame | None = None
+    catalysts: pd.DataFrame | None = None
+    correlation_1y: pd.DataFrame | None = None
+    prior: pd.DataFrame | None = None
+    report_files: dict[str, Path] | None = None
 
 
 def list_runs(runs_dir: Path | str | None = None) -> list[str]:
@@ -63,6 +80,19 @@ def _with_facts_method(df: pd.DataFrame) -> pd.DataFrame:
     return df.assign(facts_method=ta.LEGACY_FACTS_METHOD)
 
 
+def _discover_reports(rdir: Path) -> dict[str, Path]:
+    """Markdown reports present in one pack, in reader-friendly order."""
+    found: dict[str, Path] = {}
+    for name in _PACK_REPORTS:
+        p = rdir / name
+        if p.exists():
+            found[name] = p
+    for p in sorted(rdir.glob("*.md")):
+        if p.name not in found and p.name != "README.md":
+            found[p.name] = p
+    return found
+
+
 def load_run(run_date: str, runs_dir: Path | str | None = None) -> Run:
     """Load one pack. Raises FileNotFoundError if `run_date` is not a completed run."""
     rdir = Path(runs_dir or RUNS_DIR) / run_date
@@ -79,6 +109,12 @@ def load_run(run_date: str, runs_dir: Path | str | None = None) -> Run:
         constituents=_csv(rdir / "constituents.csv"),
         macro=_csv(rdir / "macro.csv"),
         macro_ratios=json.loads(ratios_path.read_text()) if ratios_path.exists() else None,
+        fmp_ratings=_csv(rdir / "fmp_ratings.csv", index_col="etf"),
+        analyst_trends=_csv(rdir / "analyst_trends.csv", index_col="etf"),
+        catalysts=_csv(rdir / "catalysts.csv", index_col="etf"),
+        correlation_1y=_csv(rdir / "correlation_1y.csv", index_col="ticker"),
+        prior=_csv(rdir / "prior.csv", index_col="ticker"),
+        report_files=_discover_reports(rdir),
     )
 
 
@@ -115,3 +151,62 @@ def facts_history(
     long = pd.concat(frames).dropna(subset=["quote_date", metric])
     long = long.sort_values("run_date").drop_duplicates(["ticker", "quote_date"], keep="last")
     return long.pivot(index="quote_date", columns="ticker", values=metric).sort_index()
+
+
+def _is_multiple_metric(metric: str) -> bool:
+    return metric.startswith(_MULTIPLE_PREFIXES) and metric.endswith(("_wt", "_fill_wt"))
+
+
+def _dated_subdirs(root: Path) -> list[str]:
+    if not root.is_dir():
+        return []
+    return sorted(d.name for d in root.iterdir() if d.is_dir() and _RUN_DATE.match(d.name))
+
+
+def fundamentals_history(
+    metric: str,
+    tickers: list[str],
+    runs_dir: Path | str | None = None,
+    snapshots_dir: Path | str | None = None,
+) -> pd.DataFrame:
+    """One fundamental `metric` across completed live runs and weekly snapshots.
+
+    Rows = YYYY-MM-DD (run or snapshot date), columns = ETF ticker. When both a run and a
+    snapshot exist on the same date, the live run wins. Weighted valuation multiples filter to
+    `rollup_method == 'v2-harmonic'` so arithmetic and harmonic runs are never plotted together.
+    """
+    r_root = Path(runs_dir) if runs_dir is not None else RUNS_DIR
+    s_root = Path(snapshots_dir) if snapshots_dir is not None else SNAPSHOTS_DIR
+    sources: list[tuple[int, str, Path]] = []
+    for d in _dated_subdirs(s_root):
+        p = s_root / d / "fundamentals.csv"
+        if p.exists():
+            sources.append((0, d, p))
+    for d in list_runs(r_root):
+        p = r_root / d / "fundamentals.csv"
+        if p.exists():
+            sources.append((1, d, p))
+
+    frames = []
+    need_harmonic = _is_multiple_metric(metric)
+    for priority, obs_date, path in sources:
+        head = pd.read_csv(path, nrows=0).columns
+        if metric not in head or "etf" not in head:
+            continue
+        cols = [c for c in ("etf", metric, "rollup_method") if c in head]
+        df = pd.read_csv(path, usecols=cols)
+        if "rollup_method" not in df.columns:
+            df = df.assign(rollup_method=_LEGACY_ROLLUP_METHOD)
+        if need_harmonic:
+            df = df[df["rollup_method"] == _CURRENT_ROLLUP_METHOD]
+        df = df[df["etf"].isin(tickers)].assign(obs_date=obs_date, priority=priority)
+        frames.append(df)
+    if not frames:
+        return pd.DataFrame()
+    long = pd.concat(frames).dropna(subset=["obs_date", metric])
+    if long.empty:
+        return pd.DataFrame()
+    long = long.sort_values(["obs_date", "priority"]).drop_duplicates(
+        ["etf", "obs_date"], keep="last"
+    )
+    return long.pivot(index="obs_date", columns="etf", values=metric).sort_index()

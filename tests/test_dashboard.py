@@ -1,4 +1,4 @@
-"""Dashboard smoke tests via Streamlit's headless AppTest. Offline: the network button is
+"""Dashboard smoke tests via Streamlit's headless AppTest. Offline: network buttons are
 never clicked. Reads the real analysis/runs and config/holdings.yaml, so it skips on a
 checkout without an evidence pack."""
 
@@ -14,23 +14,23 @@ import holdings as hd
 import runs
 
 _APP = Path(__file__).resolve().parent.parent / "src" / "dashboard.py"
-_TABS = [
-    "Portfolio",
-    "Review",
-    "Watch",
-    "EDCA",
-    "Outcomes",
-    "ETF facts",
-    "Fundamentals",
-    "Macro",
-    "History",
-]
+_WORKSPACES = {
+    "Daily Ops": ["Portfolio", "Pillar Health", "Review", "Watch", "EDCA"],
+    "Evidence Pack": ["Fundamentals", "ETF Facts", "Macro", "History", "Pack Reports"],
+    "Research & Track": ["Beat-QQQ Lab", "Outcomes"],
+}
 
 pytestmark = pytest.mark.skipif(not runs.list_runs(), reason="no evidence pack in analysis/runs")
 
 
 def _boot() -> AppTest:
     return AppTest.from_file(str(_APP), default_timeout=60).run()
+
+
+def _nav(at: AppTest, workspace: str, page: str) -> AppTest:
+    at.sidebar.radio[0].set_value(workspace).run()
+    at.sidebar.radio[1].set_value(page).run()
+    return at
 
 
 @pytest.fixture(scope="module")
@@ -42,16 +42,44 @@ def test_renders_without_exception(app):
     assert not app.exception, [e.value for e in app.exception]
 
 
-def test_has_the_tabs(app):
-    assert [t.label for t in app.tabs] == _TABS
+def test_sidebar_workspaces_and_all_pages_render():
+    at = _boot()
+    assert list(at.sidebar.radio[0].options) == list(_WORKSPACES.keys())
+    for ws, pages in _WORKSPACES.items():
+        at.sidebar.radio[0].set_value(ws).run()
+        assert list(at.sidebar.radio[1].options) == pages
+        for page in pages:
+            at.sidebar.radio[1].set_value(page).run()
+            assert not at.exception, (ws, page, [e.value for e in at.exception])
 
 
-def test_review_edca_outcomes_subheaders(app):
-    subheaders = [s.value for s in app.subheader]
-    assert "Portfolio review (target.yaml rules)" in subheaders
-    assert "Watch conditions & alerts (config/watch.yaml)" in subheaders
-    assert "Enhanced Dollar-Cost Averaging (EDCA)" in subheaders
-    assert "Outcomes of recorded picks" in subheaders
+def test_ops_and_research_page_headers():
+    at = _boot()
+    expected = [
+        ("Daily Ops", "Portfolio", "Portfolio &amp; Risk"),
+        ("Daily Ops", "Pillar Health", "Multi-Pillar Health &amp; Kill-Switch"),
+        ("Daily Ops", "Review", "Portfolio Review"),
+        ("Daily Ops", "Watch", "Watch Conditions &amp; Alerts"),
+        ("Daily Ops", "EDCA", "Enhanced Dollar-Cost Averaging (EDCA)"),
+        ("Research & Track", "Beat-QQQ Lab", "Beat-QQQ Research Lab"),
+        ("Research & Track", "Outcomes", "Recorded Pick Outcomes"),
+    ]
+    for ws, page, heading in expected:
+        _nav(at, ws, page)
+        md_blob = "\n".join(m.value for m in at.markdown)
+        assert heading in md_blob, (page, heading)
+
+
+def test_design_system_helpers():
+    import dashboard_common as dc
+
+    assert dc.column_label("est_rev_growth_1y_lookthru") == "1Y Est Rev (LT)"
+    assert dc.column_label("unknown_col") == "unknown_col"
+    assert dc.status_tone("RED") == "danger"
+    assert dc.status_tone("YELLOW") == "warn"
+    assert dc.status_tone("OK") == "ok"
+    assert dc.status_tone("FROZEN") == "info"
+    assert "&lt;script&gt;" in dc.pill_html("<script>", "danger")
 
 
 def test_portfolio_metrics_come_from_holdings_yaml(app):
@@ -62,11 +90,14 @@ def test_portfolio_metrics_come_from_holdings_yaml(app):
 
 
 @pytest.mark.parametrize("run_date", runs.list_runs())
-def test_every_pack_renders(run_date):
-    """Packs differ in schema (no rollup_method before v2, some lack fundamentals)."""
+def test_every_pack_renders_across_pack_views(run_date):
+    """Packs differ in schema (no rollup_method before v2, some lack fundamentals/ratings)."""
     at = _boot()
     at.sidebar.selectbox[0].select(run_date).run()
     assert not at.exception, (run_date, [e.value for e in at.exception])
+    for page in ("Fundamentals", "ETF Facts", "Macro", "Pack Reports"):
+        _nav(at, "Evidence Pack", page)
+        assert not at.exception, (run_date, page, [e.value for e in at.exception])
 
 
 @pytest.mark.parametrize(
@@ -78,20 +109,91 @@ def test_every_pack_renders(run_date):
         "est_rev_growth_1y_med",
         "est_eps_up90_1y_share",
         "est_eps_rev90_1y_med",
+        "eff_cov",
+        "drift_pp",
+        "nav_prem_pct",
+        "earn_weight_7d",
+        "E1_60m",
+        "twr_dd_max_60m",
     ],
 )
-def test_lookthru_and_estimate_decimals_render_as_percent(col):
-    """These are decimal fractions like rev_growth_wt; shown raw, 0.43 reads as 0.43%."""
+def test_lookthru_pillar_and_lab_decimals_render_as_percent(col):
+    """These are decimal fractions; shown raw, 0.43 reads as 0.43%."""
     import dashboard
 
     assert dashboard._is_pct(col)
 
 
-@pytest.mark.parametrize("col", ["est_eps_1y", "est_eps_up30_1y_n", "fwd_pe_med"])
-def test_estimate_levels_and_counts_are_not_percent(col):
+@pytest.mark.parametrize(
+    "col",
+    [
+        "est_eps_1y",
+        "est_eps_up30_1y_n",
+        "fwd_pe_med",
+        "expense_ratio",
+        "fwd_over_trail",
+        "fmp_rec_chg_3m_wt",
+    ],
+)
+def test_levels_counts_ratios_and_preformatted_percents_are_not_scaled(col):
     import dashboard
 
     assert not dashboard._is_pct(col)
+
+
+# ------------------------------------------------------------------ Pillar & Lab helpers
+def test_pillar_status_summary_counts_and_flags():
+    import dashboard_research as dr
+
+    df = pd.DataFrame(
+        [
+            {
+                "ticker": "DRAM",
+                "status": "YELLOW",
+                "red_flags": "none",
+                "yellow_flags": "peak_trap",
+            },
+            {"ticker": "TTXU", "status": "RED", "red_flags": "tiny_aum", "yellow_flags": "low_liq"},
+            {"ticker": "AIS", "status": "OK", "red_flags": "none", "yellow_flags": "none"},
+        ]
+    ).set_index("ticker")
+    s = dr.pillar_status_summary(df)
+    assert s["counts"] == {"OK": 1, "YELLOW": 1, "RED": 1, "UNKNOWN": 0}
+    assert s["reds"] == [{"ticker": "TTXU", "flags": "tiny_aum"}]
+    assert s["yellows"] == [{"ticker": "DRAM", "flags": "peak_trap"}]
+
+
+def test_lab_summary_counts_trials_and_verdicts():
+    import dashboard_research as dr
+
+    df = pd.DataFrame(
+        [
+            {"id": "B001", "verdict": "FAIL", "hindsight": False, "trials_added": 43},
+            {"id": "H001", "verdict": "HYPOTHESIS", "hindsight": True, "trials_added": 1},
+            {"id": "000", "verdict": "REF", "hindsight": False, "trials_added": 0},
+        ]
+    )
+    s = dr.lab_summary(df)
+    assert s["n_entries"] == 3
+    assert s["total_trials"] == 44
+    assert s["hindsight_count"] == 1
+    assert s["verdicts"] == {"FAIL": 1, "HYPOTHESIS": 1, "REF": 1}
+
+
+def test_collect_freshness_reports_missing_and_known_dates(tmp_path):
+    import dashboard_common as dc
+
+    items = dc.collect_freshness(
+        "2026-12-04",
+        holdings_doc={"as_of": "2026-12-03 10:00"},
+        review_decisions={"price_date": "2026-12-03"},
+        root=tmp_path,
+    )
+    by_src = {x["source"]: x["date"] for x in items}
+    assert by_src["Evidence pack"] == "2026-12-04"
+    assert by_src["Holdings"] == "2026-12-03"
+    assert by_src["Review"] == "2026-12-03"
+    assert by_src["Pillar check"] == "missing"
 
 
 # ------------------------------------------------------------------ EDCA tab (take-profit cycle)
@@ -173,6 +275,7 @@ def test_edca_cycle_section_is_lifted_from_the_report():
     assert dashboard.edca_cycle_section("# EDCA\n\nno cycle here\n") == ""
 
 
-def test_edca_tab_shows_the_reserve_and_cycle_rules(app):
-    labels = {m.label for m in app.metric}
+def test_edca_tab_shows_the_reserve_and_cycle_rules():
+    at = _nav(_boot(), "Daily Ops", "EDCA")
+    labels = {m.label for m in at.metric}
     assert {"Reserve (USD)", "Take profit", "Deploy"} <= labels

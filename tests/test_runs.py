@@ -162,3 +162,62 @@ def test_facts_history_keeps_each_metric_from_the_method_it_became_comparable(tm
         "2026-10-06",
     ]
     assert list(runs.facts_history("beta_tnx_1y", ["TLT"], tmp_path).index) == ["2026-10-06"]
+
+
+def test_load_run_loads_extra_pack_tables_and_reports(tmp_path):
+    d = _pack(tmp_path, "2026-12-04", facts=[{"ticker": "SMH", "close": 100.0}])
+    pd.DataFrame([{"etf": "SMH", "fmp_rec_chg_3m_wt": 0.05}]).to_csv(
+        d / "fmp_ratings.csv", index=False
+    )
+    pd.DataFrame([{"etf": "SMH", "earn_weight_7d": 0.12}]).to_csv(d / "catalysts.csv", index=False)
+    pd.DataFrame([{"ticker": "SMH", "SMH": 1.0}]).to_csv(d / "correlation_1y.csv", index=False)
+    (d / "REPORT.md").write_text("# Report", encoding="utf-8")
+    (d / "README.md").write_text("# Ignore me", encoding="utf-8")
+
+    r = runs.load_run("2026-12-04", tmp_path)
+    assert r.fmp_ratings is not None and r.fmp_ratings.loc["SMH", "fmp_rec_chg_3m_wt"] == 0.05
+    assert r.catalysts is not None and r.catalysts.loc["SMH", "earn_weight_7d"] == 0.12
+    assert r.correlation_1y is not None and r.correlation_1y.loc["SMH", "SMH"] == 1.0
+    assert r.report_files is not None and list(r.report_files) == ["REPORT.md"]
+
+
+def test_fundamentals_history_merges_snapshots_and_filters_multiples(tmp_path):
+    runs_dir = tmp_path / "runs"
+    snaps_dir = tmp_path / "snapshots"
+    _pack(
+        runs_dir,
+        "2026-10-01",
+        fundamentals=[{"etf": "SMH", "est_rev_growth_1y_lookthru": 0.20, "fwd_pe_wt": 35.0}],
+    )
+    _pack(
+        runs_dir,
+        "2026-12-04",
+        fundamentals=[
+            {
+                "etf": "SMH",
+                "est_rev_growth_1y_lookthru": 0.25,
+                "fwd_pe_wt": 24.0,
+                "rollup_method": "v2-harmonic",
+            }
+        ],
+    )
+    sdir = snaps_dir / "2026-11-20"
+    sdir.mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {
+                "etf": "SMH",
+                "est_rev_growth_1y_lookthru": 0.22,
+                "fwd_pe_wt": 25.0,
+                "rollup_method": "v2-harmonic",
+            }
+        ]
+    ).to_csv(sdir / "fundamentals.csv", index=False)
+
+    growth = runs.fundamentals_history(
+        "est_rev_growth_1y_lookthru", ["SMH"], runs_dir=runs_dir, snapshots_dir=snaps_dir
+    )
+    assert list(growth.index) == ["2026-10-01", "2026-11-20", "2026-12-04"]
+
+    pe = runs.fundamentals_history("fwd_pe_wt", ["SMH"], runs_dir=runs_dir, snapshots_dir=snaps_dir)
+    assert list(pe.index) == ["2026-11-20", "2026-12-04"]
