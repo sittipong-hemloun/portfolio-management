@@ -735,7 +735,7 @@ def test_part2_configs_carry_the_specs_locked_values() -> None:
         r = c[key]
         assert isinstance(r, br.RepoSleeves)
         assert (r.mode, r.cap, r.weights, r.months) == (mode, cap, WEIGHTS_17, 60)
-        assert (r.frac, r.band, r.dip_dd, r.fixed) == (4 / 49, 0.05, -0.25, None)
+        assert (r.band, r.dip_dd, r.fixed) == (0.05, -0.25, None)
         assert r.lump_share == pytest.approx(_lump_share())
     for key, inner in (("A18_on_A01", "A01"), ("A18_on_A03", "A03"), ("A18_on_A08", "A08"),
                        ("A18_on_A17_ii", "A17_ii")):  # fmt: skip
@@ -1096,15 +1096,20 @@ def test_a17_selects_top4_by_60m_at_t0_and_keeps_them() -> None:
     np.testing.assert_allclose(d.target[0], want, atol=1e-12)  # the same sleeves, months later
     picks = rule.sleeve_weights(t, bed, np.array([t0]), {})
     np.testing.assert_allclose(picks[0], want)
-    # a share of the eligible count (spec section 1): 40 eligible -> 3 sleeves, 35/30/20
-    firms = np.full((t + 1, n_a), np.inf)
-    firms[:, :49] = MIN_FIRMS + 5
-    out = [j for j in range(49) if j not in order][:9]
-    firms[t0, out] = MIN_FIRMS - 1
-    few = rule.sleeve_weights(t0, _hand_bed(lv, assets, firms=firms), np.array([t0]), {})
-    want3 = np.zeros(n_a)
-    want3[order[:3]] = np.array(WEIGHTS_17[:3]) / sum(WEIGHTS_17[:3])
-    np.testing.assert_allclose(few[0], want3)
+    # ruling R20: a fixed four, not a share of the eligible count; fewer only when fewer
+    # are eligible (11 eligible -> 4 at 35/30/20/15; 3 eligible -> 3 at 35/30/20 renormalized)
+    others = [j for j in range(49) if j not in order]
+    for keep, n_sleeves in ((list(order) + others[:7], 4), (list(order[:3]), 3)):
+        firms = np.full((t + 1, n_a), np.inf)
+        firms[:, :49] = MIN_FIRMS + 5
+        firms[t0, [j for j in range(49) if j not in keep]] = MIN_FIRMS - 1
+        few = rule.sleeve_weights(t0, _hand_bed(lv, assets, firms=firms), np.array([t0]), {})
+        want_k = np.zeros(n_a)
+        top = np.array(WEIGHTS_17[:n_sleeves])
+        want_k[order[:n_sleeves]] = top / top.sum()
+        assert len(keep) in (11, 3)
+        np.testing.assert_allclose(few[0], want_k)
+    np.testing.assert_array_equal(rule.selected(t0, bed), want > 0)
     # a sleeve that is no longer alive drops out and the others renormalize (ruling R19)
     dead = lv.copy()
     dead[t, order[1]] = np.nan

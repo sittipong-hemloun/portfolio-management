@@ -7,7 +7,8 @@ month-end. A selection rule (`Selection`) picks within `bed.universes[self.unive
 by `panel.eligible(t, self.lookback, min_firms)` (`selectable`) and ranks through
 `score(t, bed)` (ruling R3: higher = preferred, NaN = not selectable), so the placebo can
 swap in random scores; A17 also routes dip money through `dip_pick`. Top-N counts are a
-share of the eligible count, `frac_count`. Weights are full-length vectors: T-bills in the
+share of the eligible count, `frac_count`, except A17's fixed four sleeves (ruling R20).
+Weights are full-length vectors: T-bills in the
 "RF" column, the benchmark in "B", the market in "M". With nothing selectable a rule holds
 T-bills.
 
@@ -964,9 +965,11 @@ SLEEVE_WEIGHTS = (0.35, 0.30, 0.20, 0.15)
 class RepoSleeves(Selection):
     """A17: at a cohort's start t0, rank KF49 by the 60-month return to t0 and hold ranks
     1..k at `weights` 35/30/20/15 for the whole window (never re-selected; kept in `memo` by
-    start row). k = `frac_count(4/49, eligible)` (spec section 1: top-N is a share of the
-    eligible count; capped at 4), the first k weights renormalized. `fixed` (ruling R2: asset
-    name -> weight) replaces the selection, for Task 11's named portfolios.
+    start row). Ruling R20: a fixed k = min(len(weights), eligible) sleeves, not a share of
+    the eligible count (A17 is the point-in-time analog of the owner's four-fund portfolio,
+    so spec section 1's top-N scaling does not apply); the first k weights, renormalized.
+    `fixed` (ruling R2: asset name -> weight) replaces the selection, for Task 11's named
+    portfolios.
 
     Each month (ruling R19) a sleeve not alive or under `min_firms` at t drops out and the
     others renormalize (none left: T-bills). The lump (its share of the age-0 cash) goes in
@@ -983,7 +986,6 @@ class RepoSleeves(Selection):
     """
 
     name: str = "A17_ii"
-    frac: float = 4 / 49
     weights: tuple[float, ...] = SLEEVE_WEIGHTS
     months: int = 60
     mode: str = "deep_dip"
@@ -1027,11 +1029,15 @@ class RepoSleeves(Selection):
             return w / w.sum()
         s = self.score(t0, bed)
         ok = self.selectable(t0, bed) & np.isfinite(s)
-        k = min(frac_count(self.frac, int(ok.sum())), len(self.weights))
         idx = np.flatnonzero(ok)
-        order = idx[np.lexsort((idx, -s[idx]))][:k]
+        order = idx[np.lexsort((idx, -s[idx]))][: len(self.weights)]
+        k = len(order)
         w[order] = self.weights[:k]
         return w / w.sum() if k else w
+
+    def selected(self, t: int, bed: Bed) -> np.ndarray:
+        """The sleeves a cohort starting at row t would hold (ruling R20: a fixed count)."""
+        return top_n(self.score(t, bed), self.selectable(t, bed), len(self.weights))
 
     def sleeve_weights(self, t: int, bed: Bed, t0: np.ndarray, memo: dict) -> np.ndarray:
         """C x N base weights by cohort start, cached in `memo` per start row."""
