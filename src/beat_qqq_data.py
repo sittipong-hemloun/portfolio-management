@@ -168,6 +168,106 @@ def _check_daily_vs_monthly(kf: KFData, min_firms: int) -> list[str]:
     return lines
 
 
+def _two_month_gaps(a: pd.Series, b: pd.Series, common: pd.DatetimeIndex) -> pd.DataFrame:
+    """Compounded 2-month return gap |(1+a1)(1+a2) - (1+b1)(1+b2)| for EVERY pair of
+    consecutive common months (calendar months m-1 and m both common), one row per pair:
+    columns `first`, `second` (month ends) and `gap2`."""
+    cm = pd.DatetimeIndex(common).sort_values()
+    rows: list[tuple[pd.Timestamp, pd.Timestamp, float]] = []
+    for prev, cur in zip(cm[:-1], cm[1:], strict=True):
+        if prev != cur - pd.offsets.MonthEnd(1):
+            continue
+        a2 = (1.0 + float(a.loc[prev])) * (1.0 + float(a.loc[cur]))
+        b2 = (1.0 + float(b.loc[prev])) * (1.0 + float(b.loc[cur]))
+        rows.append((pd.Timestamp(prev), pd.Timestamp(cur), abs(a2 - b2)))
+    return pd.DataFrame(rows, columns=["first", "second", "gap2"])
+
+
+def _breach_netting(
+    pairs: pd.DataFrame, breach_months: pd.DatetimeIndex
+) -> list[tuple[pd.Timestamp, pd.Timestamp | None, float]]:
+    """For each 1-month breach: (month, the adjacent month it nets with best, that 2-month
+    gap); (month, None, inf) when it has no consecutive common neighbour."""
+    out: list[tuple[pd.Timestamp, pd.Timestamp | None, float]] = []
+    for m in breach_months:
+        mine = pairs[(pairs["first"] == m) | (pairs["second"] == m)]
+        if mine.empty:
+            out.append((pd.Timestamp(m), None, float("inf")))
+            continue
+        best = mine.loc[mine["gap2"].idxmin()]
+        other = best["second"] if best["first"] == m else best["first"]
+        out.append((pd.Timestamp(m), pd.Timestamp(other), float(best["gap2"])))
+    return out
+
+
+def _check_two_month_rule(
+    name: str, a: pd.Series, b: pd.Series, common: pd.DatetimeIndex
+) -> list[str]:
+    """Spec v2 section 1 QQQ-vs-FMP rule, read as ruling R26: abort if more than 1% of months
+    differ > 0.5pp or any month > 1.5pp; compute the compounded 2-month gap for EVERY pair of
+    consecutive common months; a 1-month breach (> 0.5pp) passes only if it nets to <= 0.5pp
+    with an adjacent month (the spec's 1999-11/12 example); every pair of two non-breach
+    months must be <= 0.5pp too (catches same-sign drift below 0.5pp a month). Reports the
+    maximum over all pairs, over non-breach pairs (the binding rule) and each breach's netting.
+    """
+    gap = (a.loc[common] - b.loc[common]).abs()
+    share = float((gap > SECOND_SOURCE_ABORT).mean())
+    mx = float(gap.max())
+    if mx > QQQ_SECOND_MAX_ABORT:
+        when = pd.Timestamp(gap.idxmax()).strftime("%Y-%m")
+        raise DataGateError(
+            f"{name}: monthly return differs from second source by "
+            f"{mx * 100:.2f}pp in {when} (> 1.5pp)"
+        )
+    if share > QQQ_SECOND_SHARE_ABORT:
+        raise DataGateError(f"{name}: {share:.2%} of {len(common)} months differ > 0.5pp (> 1%)")
+    pairs = _two_month_gaps(a, b, pd.DatetimeIndex(common))
+    breach_months = pd.DatetimeIndex(gap[gap > SECOND_SOURCE_ABORT].index).sort_values()
+    netting = _breach_netting(pairs, breach_months)
+    for m, other, g2 in netting:
+        if g2 > SECOND_SOURCE_ABORT:
+            with_txt = f"with {other.strftime('%Y-%m')}" if other is not None else "(no neighbour)"
+            raise DataGateError(
+                f"{name}: 2-month cumulative return differs from second source by "
+                f"{g2 * 100:.2f}pp around {m.strftime('%Y-%m')} {with_txt}: a > 0.5pp month "
+                "that does not net to <= 0.5pp with an adjacent month"
+            )
+    is_b = pairs["first"].isin(breach_months) | pairs["second"].isin(breach_months)
+    clean = pairs[~is_b]
+    if not clean.empty and float(clean["gap2"].max()) > SECOND_SOURCE_ABORT:
+        worst = clean.loc[clean["gap2"].idxmax()]
+        raise DataGateError(
+            f"{name}: 2-month cumulative return differs from second source by "
+            f"{float(worst['gap2']) * 100:.2f}pp over {worst['first'].strftime('%Y-%m')}/"
+            f"{worst['second'].strftime('%Y-%m')} (> 0.5pp; neither month over 0.5pp alone: "
+            "same-sign drift)"
+        )
+
+    def _mx(df: pd.DataFrame) -> str:
+        if df.empty:
+            return "n/a"
+        w = df.loc[df["gap2"].idxmax()]
+        return (
+            f"{float(w['gap2']) * 1e4:.1f}bp ({w['first'].strftime('%Y-%m')}/"
+            f"{w['second'].strftime('%Y-%m')})"
+        )
+
+    lines = [
+        f"{name} vs second source: {len(common)} common months, median "
+        f"{gap.median() * 1e4:.2f}bp, max 1m {mx * 1e4:.1f}bp; {len(pairs)} consecutive "
+        f"2-month pairs: max over non-breach pairs {_mx(clean)} (rule <= 50bp), "
+        f"max over all pairs {_mx(pairs)}"
+    ]
+    for m, other, g2 in netting:  # every breach here netted (an unnettable one aborted above)
+        other_txt = other.strftime("%Y-%m") if other is not None else "n/a"
+        lines.append(
+            f"{name} > 0.5pp single-month breach: {m.strftime('%Y-%m')} diff "
+            f"{float(gap.loc[m]) * 100:.2f}pp, nets with {other_txt} to "
+            f"{g2 * 1e4:.1f}bp over 2 months (<= 50bp)"
+        )
+    return lines
+
+
 def _check_second_source(
     name: str,
     first: pd.Series,
@@ -210,55 +310,7 @@ def _check_second_source(
         return lines
 
     if allow_single_tick:
-        share = float((gap > SECOND_SOURCE_ABORT).mean())
-        mx = float(gap.max())
-        consec_prev = pd.Series(common, index=common).shift(1) == (common - pd.offsets.MonthEnd(1))
-        a2_prev = (1.0 + a.loc[common]) * (1.0 + a.loc[common].shift(1)) - 1.0
-        b2_prev = (1.0 + b.loc[common]) * (1.0 + b.loc[common].shift(1)) - 1.0
-        gap2_prev = (a2_prev - b2_prev).abs().where(consec_prev)
-        gap2_next = gap2_prev.shift(-1)
-        breaches = gap[gap > SECOND_SOURCE_ABORT]
-        unresolved = pd.Series(
-            {
-                dt: float(
-                    np.nanmin(
-                        [
-                            gap2_prev.loc[dt] if pd.notna(gap2_prev.loc[dt]) else np.inf,
-                            gap2_next.loc[dt] if pd.notna(gap2_next.loc[dt]) else np.inf,
-                        ]
-                    )
-                )
-                for dt in breaches.index
-            },
-            dtype=float,
-        )
-        mx2 = float(unresolved.max()) if not unresolved.empty else 0.0
-        if mx > QQQ_SECOND_MAX_ABORT:
-            when = pd.Timestamp(gap.idxmax()).strftime("%Y-%m")
-            raise DataGateError(
-                f"{name}: monthly return differs from second source by "
-                f"{mx * 100:.2f}pp in {when} (> 1.5pp)"
-            )
-        if share > QQQ_SECOND_SHARE_ABORT:
-            raise DataGateError(
-                f"{name}: {share:.2%} of {len(common)} months differ > 0.5pp (> 1%)"
-            )
-        if mx2 > SECOND_SOURCE_ABORT:
-            when2 = pd.Timestamp(unresolved.idxmax()).strftime("%Y-%m")
-            raise DataGateError(
-                f"{name}: 2-month cumulative return differs from second source by "
-                f"{mx2 * 100:.2f}pp around {when2} (> 0.5pp)"
-            )
-        lines.append(
-            f"{name} vs second source: {len(common)} common months, "
-            f"median {gap.median() * 1e4:.2f}bp, max 1m {mx * 1e4:.1f}bp, max 2m {mx2 * 1e4:.1f}bp"
-        )
-        for dt, val in gap[gap > SECOND_SOURCE_ABORT].sort_index().items():
-            lines.append(
-                f"{name} > 0.5pp single-month tick (reverses next month): "
-                f"{pd.Timestamp(dt).strftime('%Y-%m')} diff {float(val) * 100:.2f}pp"
-            )
-        return lines
+        return _check_two_month_rule(name, a, b, common)
 
     if float(gap.max()) > SECOND_SOURCE_ABORT:
         when = pd.Timestamp(gap.idxmax()).strftime("%Y-%m")

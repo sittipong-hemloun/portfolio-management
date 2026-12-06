@@ -170,12 +170,77 @@ def test_gate_qqq_allows_reversing_single_day_tick_and_aborts_permanent_shift() 
     # One single month-end tick (+0.8%) that snaps back next day: 2/254 < 1%, net 2m ~ 0 -> PASS
     sec_tick.loc["2000-11-30"] *= 1.008
     lines = bd._check_second_source("QQQ adjusted", base, sec_tick, allow_single_tick=True)
-    assert any("single-month tick" in ln for ln in lines)
+    assert any("single-month breach" in ln for ln in lines)
     # Permanent +0.8% shift stays in 2-month cumulative -> ABORT
     sec_perm = base.copy()
     sec_perm.loc["2000-11-30":] *= 1.008
     with pytest.raises(bd.DataGateError, match="2-month cumulative"):
         bd._check_second_source("QQQ adjusted", base, sec_perm, allow_single_tick=True)
+
+
+def _qqq_pair_base(seed: int = 11) -> pd.Series:
+    idx = pd.bdate_range("1999-04-01", "2020-06-30")
+    rng = np.random.default_rng(seed)
+    return pd.Series(100 * np.exp(np.cumsum(rng.normal(0, 0.01, len(idx)))), index=idx)
+
+
+def _drift_from(level: pd.Series, month_ends: list[str], step: float) -> pd.Series:
+    """`level` shifted up by `step` (compounding) at each listed month-end, kept afterwards:
+    each listed month's return is ~`step` higher, every other month unchanged."""
+    out = level.copy()
+    for me in month_ends:
+        out.loc[pd.Timestamp(me) :] *= 1.0 + step
+    return out
+
+
+def test_gate_qqq_two_month_rule_catches_same_sign_drift_below_50bp() -> None:
+    """Ruling R26: every consecutive pair of common months is checked, so two +0.40pp months
+    (0.80pp over two months, neither over 0.5pp alone) abort, and so does a year of +0.45pp."""
+    base = _qqq_pair_base()
+    two = _drift_from(base, ["2005-03-31", "2005-04-29"], 0.004)
+    with pytest.raises(bd.DataGateError, match="same-sign drift"):
+        bd._check_second_source("QQQ adjusted", base, two, allow_single_tick=True)
+    year = [str(d.date()) for d in pd.bdate_range("2010-01-01", "2010-12-31", freq="BME")]
+    drift = _drift_from(base, year, 0.0045)
+    with pytest.raises(bd.DataGateError, match="2-month cumulative"):
+        bd._check_second_source("QQQ adjusted", base, drift, allow_single_tick=True)
+    # One isolated +0.40pp month is under every threshold: passes.
+    one = _drift_from(base, ["2005-03-31"], 0.004)
+    bd._check_second_source("QQQ adjusted", base, one, allow_single_tick=True)
+
+
+def test_gate_qqq_breach_month_nets_with_neighbour_and_true_max_is_reported() -> None:
+    """Spec v2's own example: one bad day on 1999-11-30 puts Nov and Dec each over 0.5pp with
+    opposite signs; they net to ~0 over the two months, so the gate passes. The report gives
+    the max over non-breach pairs (the binding rule), the TRUE max over all pairs (here a
+    breach month paired with its other neighbour, above 50bp) and each breach's netting."""
+    base = _qqq_pair_base(seed=5)
+    tick = base.copy()
+    tick.loc["1999-11-30"] *= 1.0 - 0.0076
+    lines = bd._check_second_source("QQQ adjusted", base, tick, allow_single_tick=True)
+    head = next(ln for ln in lines if "consecutive 2-month pairs" in ln)
+    assert "max over non-breach pairs" in head and "max over all pairs" in head
+    all_bp = float(head.split("max over all pairs ")[1].split("bp")[0])
+    non_bp = float(head.split("max over non-breach pairs ")[1].split("bp")[0])
+    assert all_bp > 50.0 > non_bp
+    breaches = [ln for ln in lines if "single-month breach" in ln]
+    assert [ln.split(": ")[1][:7] for ln in breaches] == ["1999-11", "1999-12"]
+    assert "nets with 1999-12" in breaches[0] and "nets with 1999-11" in breaches[1]
+    netted = float(breaches[0].split(" to ")[1].split("bp")[0])
+    assert netted < 50.0
+
+
+def test_two_month_gaps_cover_every_consecutive_pair_only() -> None:
+    a = pd.Series(
+        [0.01, 0.02, -0.01, 0.03],
+        index=pd.DatetimeIndex(["2001-01-31", "2001-02-28", "2001-03-31", "2001-05-31"]),
+    )
+    b = a.copy()
+    b.iloc[1] += 0.003
+    pairs = bd._two_month_gaps(a, b, pd.DatetimeIndex(a.index))
+    # Mar -> May is not consecutive (April missing): two pairs only.
+    assert list(pairs["second"].dt.strftime("%Y-%m")) == ["2001-02", "2001-03"]
+    assert pairs["gap2"].iloc[0] == pytest.approx(1.01 * 0.003)
 
 
 def test_gate_ignores_ineligible_industries() -> None:
