@@ -71,6 +71,7 @@ make consensus-test # same test on analyst consensus growth + EPS revisions (Dol
 make rating-test # same test on the change in analysts' ratings (FMP, 3-month change) -> data/rating_test.md
 make growth-replay # 3-7Y 1x ETF replay, deep_dip_cap & failure-mode stresses -> data/growth_replay*.md
 make pillar-check # 6-month Multi-Pillar health & Kill-Switch diagnostic -> data/pillar_check.md
+make beat-qqq-test ARGS="--stage design" # locked 43-procedure test vs QQQ (design|confirm|etf) -> data/beat_qqq_test_<stage>.md
 make edca        # this month's EDCA under config/edca.yaml (runs review first)
 make help        # every other target: collect, fundamentals, profile, macro, query,
                  # sync-db, outcomes, holdings, watch, base-rates, edca, review, snapshot,
@@ -199,6 +200,19 @@ parts that are not obvious from the code:
   pillars like `VGT`/`GLD`), and `DRAM` vs `MEM` weekly tracking error. Emits risk-control
   and thesis-invalidation prompts only — never scores, ranks, or chooses target weights
   (manual: `docs/MULTI_PILLAR_3_7Y_PLAYBOOK.md`).
+- `src/beat_qqq_test.py` (with `kfrench.py`, `beat_qqq_data.py`, `beat_qqq_sim.py`,
+  `beat_qqq_rules.py`, `beat_qqq_stats.py`): locked three-stage test (`--stage design`,
+  `--stage confirm`, `--stage etf`) of 43 pre-registered point-in-time 1x portfolio
+  procedures against QQQ (`20:80` lump+monthly DCA, `m=60`/`84` + flexible Yr 5–7 exit)
+  on Ken French reverse-holdout (`design` 1985–2026, sealed `confirm` 1932–1984) and
+  Part B ETFs (`U1` SPDRs R6 gate, `U2` industry ETFs, descriptive named hypotheses
+  `H1`–`H4` under DRAM/cash-flow/closure/THB/abandonment stresses). Spec locked at
+  `docs/superpowers/specs/2026-12-05-beat-qqq-procedure-test-design.md` (`SPEC_BLOB_SHA =
+  4cd45c6649d8c004a0f83e3ed1e5ac910044b935`); trial log in `analysis/beat_qqq_trials.csv`.
+  Reports facts and PASS/FAIL/UNPROVEN verdicts only — **never ranks today's funds or
+  produces target weights**, and never tunes parameters to results. First run (2026-12-06):
+  **43 FAIL, 0 PASS, 0 UNPROVEN** (`SPA consistent p = 1.0000`, `CARRY = 0`, sealed
+  `1932–1984` confirm untouched); numbers in `docs/AI_PLAYBOOK.md` §1 and §3c.
 - `src/fmp.py` is the one FMP REST client (owner, 2026-12-03): key in an `apikey` header,
   answers cached in `data/.cache/fmp/`, a 402 kept 30 days and never retried, foreign
   listings skipped (never looked up by root: AIR.PA is Airbus, AIR is AAR). It feeds two

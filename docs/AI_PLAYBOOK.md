@@ -46,6 +46,9 @@ Then fill the gaps in §4 from the web and MCP tools, and only then form a view.
 | Whether the change in analysts' ratings ranked fund returns (FMP history) | `make rating-test` → `data/rating_test.md` |
 | 3–7Y 1x ETF replay (`deep_dip_cap`, TWR DD, THB, broken-pillar & DRAM stresses) | `make growth-replay ARGS="--preset multi-pillar --horizons 36 60 84 --stress"` → `data/growth_replay*.md` |
 | 6-month Multi-Pillar health & two-tier Kill-Switch diagnostic (`OK`/`YELLOW`/`RED`) | `make pillar-check` → `data/pillar_check.md` (`PILLARS="SMH=40,DRAM=20,VGT=25,CIBR=15"`) |
+| Whether any point-in-time 1x portfolio procedure beat QQQ (Part A design, 1985–2026 KF49/KF10) | `make beat-qqq-test ARGS="--stage design"` → `data/beat_qqq_test_design.md` |
+| Sealed confirmation of carried procedures on 1932–1984 KF data (run once per spec lock) | `make beat-qqq-test ARGS="--stage confirm"` → `data/beat_qqq_test_confirm.md` |
+| Part B ETF translation (U1 SPDRs R6 gate, U2 ETFs, descriptive H1–H4 & DRAM/THB/abandonment stresses) | `make beat-qqq-test ARGS="--stage etf"` → `data/beat_qqq_test_etf.md` |
 | Risk of the owner's current mix | `make holdings` (prints; network) |
 | The owner's rules applied to holdings | `make review` → `data/review.md` (`MIX="IBB=50,CASH=50" ARGS="--top 15"`) |
 | Base rate for a situation | `make base-rates WHEN="close_vs_sma200<0,sma50_above_sma200==1"` (`ARGS="--tickers SMH SOXX --period max"`) |
@@ -373,6 +376,66 @@ The columns that carry the most information, and why:
   about a month): "no evidence" is not "ratings do not matter". Say so when
   `fmp_rec_*` is quoted beside a fund; Finnhub's `rec_*` is the same idea from another
   source and was not tested directly.
+- **`make beat-qqq-test`** (`ARGS="--stage design"`, `--stage confirm`, `--stage etf`) →
+  `data/beat_qqq_test_<stage>.md` + `analysis/beat_qqq_trials.csv`. Locked three-stage
+  test (`docs/superpowers/specs/2026-12-05-beat-qqq-procedure-test-design.md`,
+  `SPEC_BLOB_SHA = 4cd45c6649d8c004a0f83e3ed1e5ac910044b935`, `seed = 20261205`,
+  `M = 188`, Ken French vintage `2026-12-05`) asking whether any of 43 pre-registered
+  point-in-time 1x portfolio procedures (`A01`–`A18` + variants) raises both median
+  wealth (`E1 > 0`) and beat-rate (`E2 > 0`) against `QQQ` (`20:80` lump+monthly DCA,
+  `m=60` and `m=84`, plus flexible Yr 5–7 exit). Never ranks today's funds or outputs
+  target weights. First run (**2026-12-06**):
+  - **`--stage design`** (`2026-12-06T05:10:50Z`, `git_sha = bf3465f`, `407` common
+    84m-complete cohorts `1985-11..2019-09`, outcomes through `2026-09`): verdict
+    **`CARRY=0, UNPROVEN=0, FAIL=43, REF=1`** (`A00`). Not one of the 43 procedures had
+    `E1 > 0` or `E2 > 0` at either `m=60` or `m=84`. Family stats: `SPA consistent p =
+    1.0000`, `StepM rejected = 0`, `PBO(S=8) = 0.4857` (`S=16`: `0.6764`). Approximate
+    `n_eff`: `9.7–17.9` (median `11.6`) at `m=60`, `9.2–16.1` (median `10.2`) at `m=84`.
+    Closest procedures (all `FAIL`): `A13_v1` (`E1_60 = -0.024`, `E2_60 = -0.257`,
+    `E1_84 = -0.039`, `E2_84 = -0.281`, `n_eff = 11.8 / 9.9`), `A03_v2` (`E1_60 = -0.050`,
+    `E2_60 = -0.048`, `E1_84 = -0.144`, `E2_84 = -0.050`, `n_eff = 17.9 / 16.1`), `A06_v1`
+    (`E1_60 = -0.084`, `E2_60 = -0.338`, `n_eff = 14.0 / 10.9`). Point-in-time repo
+    analog `A17_i..iii` failed sharply (`E1_60 = -0.159..-0.157`, `E2_60 = -0.249..-0.254`,
+    `E1_84 = -0.357..-0.383`, `n_eff = 13.7–14.2 / 13.5–13.8`, `min_t = -2.29..-2.31`).
+  - **`--stage confirm`** (`2026-12-06T05:43:59Z`, `git_sha = c1c4a10`, `rerun = False`):
+    `carried = NONE` → **`confirm_data_touched = False`** (sealed `1932–1984` data
+    completely preserved). Final Part A verdicts: **`43 FAIL, 0 PASS, 0 UNPROVEN`**.
+  - **`--stage etf`** (`2026-12-06T09:57:29Z`, `git_sha = 0fbff16`, `15 bp/side`,
+    `B = QQQ`):
+    - `U1` (11 Select Sector SPDRs, `237` cohorts `2000-04..2019-12`) and `U2` (25
+      Industry ETFs, descriptive only, `237` cohorts): all 43 point-in-time procedures
+      again posted negative `E1` and `E2` at both `m=60` and `m=84` (best `U1` `E1_60`:
+      `A13 -0.024 / E2_60 -0.323`, `n_eff 11.3`; best `U2` `E1_60`: `A13_v1 -0.016 /
+      E2_60 -0.297`, `n_eff 9.0`). R6 had `0` provisional PASS configs (`final_pass =
+      NONE`).
+    - Named hypotheses `H1`–`H4` (`178` cohorts `2005-03..2019-12`, **descriptive only —
+      `verdict = HYPOTHESIS`, NEVER `PASS`**, selected with 2026 hindsight; whole-month
+      input-bootstrap 90% CIs & `n_eff`; base `MEM` net of `0.65%` ER + `0.7%` swap
+      spread):
+      - `H1` (`100% MEM`): `m=60` `E1 +0.043 [-0.235, +0.945]`, `E2 +0.129 [-0.213,
+        +0.478]`, `n_eff 10.5`; `m=84` `E1 +0.092 [-0.365, +1.469]`, `E2 +0.140 [-0.270,
+        +0.500]`, `n_eff 6.7`; `twrDD_min -76.9%`. Turns negative at `equal drag_-3pct`
+        (`E1_60 -0.057`), `kr_45_45_10 base_with_swap` (`E1_60 -0.010`), THB cash flows
+        (`E1_60_THB -0.030`), `closure_to_SMH_1m_cash` (`E1_60 -0.156`), and behavioral
+        abandonment (`87.1%` trigger rate, `ab_E1_60 -0.183`, `ab_E2_60 -0.337`).
+      - `H2` (`35 SMH / 30 MEM / 20 VGT / 15 IGV`, `deep_dip`): `m=60` `E1 +0.109 [-0.100,
+        +0.499]`, `E2 +0.343 [-0.185, +0.472]`, `n_eff 7.6`; `m=84` `E1 +0.158 [-0.151,
+        +0.822]`, `E2 +0.354 [-0.236, +0.500]`, `n_eff 4.2`; `twrDD_min -63.4%`;
+        abandonment `23.0%` (`0/120` in 2010s).
+      - `H3` (`40 SMH / 20 MEM / 25 VGT / 15 IGV`, `deep_dip`): `m=60` `E1 +0.105 [-0.092,
+        +0.444]`, `E2 +0.331 [-0.186, +0.478]`, `n_eff 7.2`; `m=84` `E1 +0.162 [-0.140,
+        +0.743]`, `E2 +0.354 [-0.247, +0.500]`, `n_eff 4.1`; `twrDD_min -62.4%`;
+        abandonment `22.5%` (`0/120` in 2010s); only named hypothesis staying positive on
+        both `E1` and `E2` at `equal drag_-8pct` (`+0.024 / +0.011`) and under
+        `closure_to_SMH_1m_cash` on both proxies.
+      - `H4` (`60 SMH / 40 MEM`, `band_5pp`): `m=60` `E1 +0.103 [-0.155, +0.541]`, `E2
+        +0.236 [-0.202, +0.472]`, `n_eff 6.6`; `m=84` `E1 +0.171 [-0.207, +0.815]`, `E2
+        +0.281 [-0.259, +0.500]`, `n_eff 4.1`; `twrDD_min -66.1%`; negative in `2000s`
+        (`E1_60 -0.044`).
+      - Every `H1`–`H4` 90% CI crosses zero (`p_C60_worst = 0.29–0.56`), and
+        leave-one-sleeve-out by decade shows `2000s` outperformance of `H2`/`H3`/`H4`
+        depended entirely on the surviving 3-maker `MEM` basket (dropping `MEM` turns
+        2000s `E1_60` to `-0.119 / -0.121 / -0.190` and `E2_60` to `-0.500`).
 - **`make rule-replay`** → `data/rule_replay.md`. The trend gate alone (close above
   SMA200, no fresh death cross), decided weekly, traded one bar later, 5 bp a switch,
   cash at 0%. On 2026-11-13, 60 funds with 5+ years:

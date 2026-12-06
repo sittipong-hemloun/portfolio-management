@@ -64,6 +64,12 @@ the analyst's / Claude's job, done from the tables the code produces.
 | `src/rating_test.py` | `make rating-test`: each fund's past holdings (N-PORT) against the change in analysts' ratings of those holdings over about three months (FMP monthly counts, from 2019-05; the pack's `fmp_rec_chg_3m_wt`) and forward 1m / 3m / 6m / 12m returns → `data/rating_test.md`. Locked verdict rule |
 | `src/growth_replay.py` | `make growth-replay`: 3–7Y 1x ETF replay across operating modes (`drift`, `cashflow`, `reb_6m`, `reb_12m`, `band_5pp`, `cycle_tp`, `deep_dip`, `deep_dip_cap`, `e2e_harvest`), point-in-time rotation, matched-span multi-pillar cohorts (`--preset multi-pillar`), true TWR DD / abandonment / THB, and broken-pillar / DRAM stress tests → `data/growth_replay*.md` |
 | `src/pillar_check.py` | `make pillar-check`: 6-month Multi-Pillar health & two-tier Kill-Switch diagnostic (`OK` / `YELLOW` / `RED` / `UNKNOWN`) on business trajectory, ETF wrapper & `DRAM` vs `MEM` tracking, 1Y correlation & look-through stock overlap, and `deep_dip_cap` drift → `data/pillar_check.md`. Facts and risk prompts only (no ranks or target weights) |
+| `src/kfrench.py` | point-in-time Ken French Data Library zip downloader + CSV parser (10/49 industries, 6 Size×B/M, F-F factors, daily/monthly/ex-div/firms/size, SHA-256 vintage pinning) |
+| `src/beat_qqq_data.py` | data gate, QQQ/NDX/IXIC benchmark splice, and daily/monthly return panels for `make beat-qqq-test` (Part A Ken French design/confirm beds, Part B U1/U2/named ETF beds + MEM/DRAM proxies + FRED DEXTHUS) |
+| `src/beat_qqq_sim.py` | daily mark-to-market lump+monthly DCA simulator (`20:80` / `50:50`, fixed `m=60`/`84` and flexible Yr 5–7 exit), path pain metrics, closure, contribution shock, THB, and abandonment engines |
+| `src/beat_qqq_rules.py` | 43 pre-registered point-in-time portfolio procedure families (`A01`–`A18` + variants) plus `A00` QQQ reference and descriptive Part B named hypotheses `H1`–`H4` |
+| `src/beat_qqq_stats.py` | block-bootstrap inference (`pw`/`12`/`24`/`60m`), White/Hansen SPA, Romano-Wolf StepM, CSCV PBO, Deflated Sharpe Ratio, HAC cross-checks, circular cohort-block & whole-month input bootstrap, placebo, and effective sample size (`n_eff`) |
+| `src/beat_qqq_test.py` | `make beat-qqq-test`: locked 3-stage procedure test (`--stage design\|confirm\|etf`) against QQQ → `data/beat_qqq_test_<stage>.{md,csv}` + `analysis/beat_qqq_trials.csv`. Never ranks today's funds or emits target weights |
 | `src/openfigi.py` | CUSIP → US ticker through OpenFIGI's free mapping API, cached; what turns a filing's holdings into symbols |
 | `src/analyst_trends.py` | change in analysts' ratings on each fund's holdings over about three months (Finnhub, free key) → `analyst_trends.csv` in the pack |
 | `src/fmp.py` | the only FMP REST client (paid Starter, `FMP_API_KEY`): cached, a 402 never retried, US listings only. Feeds `fmp_ratings.csv` (analyst rating history per fund) and the `fmp_*` / `*_fill_*` TTM columns in `constituents.csv` / `fundamentals.csv` |
@@ -112,6 +118,7 @@ make signal-test                                  # which pack facts ranked forw
 make leverage-test                                # RAM-style leveraged sleeve: locked rules vs holding the core
 make growth-replay                                # 3-7Y 1x ETF replay & multi-pillar stress tests (ARGS="--preset multi-pillar --horizons 36 60 84 --stress")
 make pillar-check                                 # 6-month Multi-Pillar health & Kill-Switch diagnostic (PILLARS="SMH=40,DRAM=20,VGT=25,CIBR=15")
+make beat-qqq-test ARGS="--stage design"          # locked 43-procedure test vs QQQ (design|confirm|etf)
 make rule-replay                                  # what the sell-below-SMA200 rule did on each fund vs holding it
 make review                                       # THE portfolio page: sell / hold / add / wait per position, by your rules
 make holdings                                     # risk of the current holdings mix (vol, risk share, drawdown)

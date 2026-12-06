@@ -127,7 +127,9 @@ fred_release_lag_bdays:
   T5YIE: 1
   BAMLH0A0HYM2: 2  # ICE BofA: same pattern as DFF
   STLFSI4: 5       # week ending Friday, released the following Thursday (4) + 1
-  M2SL: 42         # dated the 1st; H.6 is out the 4th Tuesday of next month: 34-41 bdays, +1
+  NASDAQ100: 1     # FRED posts the index the next business day
+  DEXTHUS: 1       # H.10 daily rate, posted the next business day
+  M2SL: 42        # dated the 1st; H.6 is out the 4th Tuesday of next month: 34-41 bdays, +1
 
 # make leverage-test: RAM-style leveraged sleeve beside a held core. Values LOCKED by the owner's
 # approval of docs/superpowers/specs/2026-11-15-ram-timing-test-design.md - never tune them to a result.
@@ -180,3 +182,86 @@ pillar_check:
   dram_lag_z_yellow: -1.5       # ...with log-gap z-score <= -1.5 over >= dram_min_days
   dram_min_days: 126
 
+# make beat-qqq-test: pre-registered test of 43 portfolio procedures against QQQ.
+# Spec: docs/superpowers/specs/2026-12-05-beat-qqq-procedure-test-design.md (v2 blob 4cd45c6).
+beat_qqq_test:  # locked by spec 4cd45c6 — never tune
+  lump: 0.20
+  months_contrib: 60
+  horizons: [60, 84]
+  min_firms: 10
+  cost_per_side:  # [from, to, cost per side]; both ends inclusive, null = open
+    - [null, "1975-04-30", 0.0050]
+    - ["1975-05-01", "1998-12-31", 0.0025]
+    - ["1999-01-01", null, 0.0015]
+  cost_mult_stress: 2.0
+  er_sleeve: 0.0040
+  er_bench: 0.0020
+  ndx_yield: 0.01
+  ndx_yield_sens: [0.0, 0.02]
+  qqq_er: 0.0020
+  qqq_splice: "1999-03-10"
+  # outcome_end (ruling R6): design = month of the last fill; confirm = month of the last
+  # monthly return. Start labels are the month of a cohort's first fill.
+  design: {first_start: "1985-11", outcome_end: "2026-09"}
+  confirm: {first_start: "1932-01", last_start: "1978-01", outcome_end: "1984-12"}
+  flex: {trigger: -0.25, recover: -0.10, trail_months: 12}
+  boot: {output_B: 9999, input_B: 1000, cohort_B: 2000, cohort_block: 60,
+         blocks: ["pw", 12, 24, 60], seed: 20261205}
+  stepm_alpha: 0.10
+  spa_max_p: 0.20
+  pbo: {S: 8, S_sens: 16, embargo: 12, max: 0.5}
+  dsr: {min: 0.5, strong: 0.95, m_floor: 100}
+  carry_max: 2
+  alpha: 0.05
+  episode: {dd: -0.20, max_after_trough: 36}
+  concentration: {block: 60, max_share: 0.50}
+  placebo_n: 1000
+  whd_tax: 0.15
+  etf_universe:
+    min_listing_months: 12
+    u1: [XLB, XLE, XLF, XLI, XLK, XLP, XLU, XLV, XLY, XLRE, XLC]
+    u2:
+      Agric: MOO
+      Food: PBJ
+      Fun: PEJ
+      Hlth: IHF
+      MedEq: IHI
+      Drugs: IBB
+      BldMt: XHB
+      Cnstr: ITB
+      Steel: SLX
+      Autos: CARZ
+      Aero: ITA
+      Guns: ITA
+      Gold: GDX
+      Mines: XME
+      Oil: XLE
+      Util: XLU
+      Telcm: IYZ
+      Softw: IGV
+      Chips: SMH
+      Paper: WOOD
+      Trans: IYT
+      Rtail: XRT
+      Banks: KBE
+      Insur: KIE
+      Fin: IAI
+  named:
+    H1: {weights: {MEM: 1.0}, mode: drift}
+    H2: {weights: {SMH: 0.35, MEM: 0.30, VGT: 0.20, IGV: 0.15}, mode: deep_dip}
+    H3: {weights: {SMH: 0.40, MEM: 0.20, VGT: 0.25, IGV: 0.15}, mode: deep_dip}
+    H4: {weights: {SMH: 0.60, MEM: 0.40}, mode: band_5pp}
+  dram_stress:
+    proxy: [equal, kr_45_45_10]
+    proxy_weights:
+      kr_45_45_10: {"005930.KS": 0.45, "000660.KS": 0.45, MU: 0.10}
+    drag: [0.0, -0.03, -0.08, -0.15]
+    swap_spread: 0.007
+    closure: {to: SMH, cash_months: 1}
+  contrib_shock:
+    dd_trigger: -0.30
+    scenarios:
+      - {name: pause_6m, kind: pause, months: 6}
+      - {name: pause_12m, kind: pause, months: 12}
+      - {name: cut_50_12m, kind: cut, months: 12, cut_frac: 0.50}
+  abandonment: {rel_wealth_max: 0.75, twr_dd_max: -0.50}
