@@ -44,6 +44,8 @@ Then fill the gaps in §4 from the web and MCP tools, and only then form a view.
 | Whether the business layer ranked fund returns (trailing growth, SEC data) | `make business-test` → `data/business_test.md` |
 | Whether consensus growth / EPS revisions ranked fund returns (DoltHub history) | `make consensus-test` → `data/consensus_test.md` |
 | Whether the change in analysts' ratings ranked fund returns (FMP history) | `make rating-test` → `data/rating_test.md` |
+| 3–7Y 1x ETF replay (`deep_dip_cap`, TWR DD, THB, broken-pillar & DRAM stresses) | `make growth-replay ARGS="--preset multi-pillar --horizons 36 60 84 --stress"` → `data/growth_replay*.md` |
+| 6-month Multi-Pillar health & two-tier Kill-Switch diagnostic (`OK`/`YELLOW`/`RED`) | `make pillar-check` → `data/pillar_check.md` (`PILLARS="SMH=40,DRAM=20,VGT=25,CIBR=15"`) |
 | Risk of the owner's current mix | `make holdings` (prints; network) |
 | The owner's rules applied to holdings | `make review` → `data/review.md` (`MIX="IBB=50,CASH=50" ARGS="--top 15"`) |
 | Base rate for a situation | `make base-rates WHEN="close_vs_sma200<0,sma50_above_sma200==1"` (`ARGS="--tickers SMH SOXX --period max"`) |

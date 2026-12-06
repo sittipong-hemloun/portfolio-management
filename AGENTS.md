@@ -69,6 +69,8 @@ make leverage-test # RAM-style leveraged sleeve: locked rules vs holding the cor
 make business-test # point-in-time test of the business layer on SEC data (trailing growth)
 make consensus-test # same test on analyst consensus growth + EPS revisions (DoltHub) -> data/consensus_test.md
 make rating-test # same test on the change in analysts' ratings (FMP, 3-month change) -> data/rating_test.md
+make growth-replay # 3-7Y 1x ETF replay, deep_dip_cap & failure-mode stresses -> data/growth_replay*.md
+make pillar-check # 6-month Multi-Pillar health & Kill-Switch diagnostic -> data/pillar_check.md
 make edca        # this month's EDCA under config/edca.yaml (runs review first)
 make help        # every other target: collect, fundamentals, profile, macro, query,
                  # sync-db, outcomes, holdings, watch, base-rates, edca, review, snapshot,
@@ -185,6 +187,18 @@ parts that are not obvious from the code:
   locked in the 2026-12-03 spec; do not tune to it. First run (2026-12-03): no evidence
   (3-month IC +0.02, t 0.3, 25 periods; 6 and 12 months -0.08 / -0.09, t -1.3).
   Numbers: `docs/AI_PLAYBOOK.md` §1.
+- `src/growth_replay.py`: 3–7Y 1x ETF replay across lump+DCA ratios, `deep_dip_cap`
+  (caps dip-DCA at target + `deep_dip_cap`), true TWR DD, cost-basis min, sleeve weight
+  concentration, behavioral abandonment, THB FX (`DEXTHUS`), matched-span multi-pillar
+  cohorts (`--preset multi-pillar`), and broken-pillar / DRAM proxy stress suites
+  (`--stress`). Descriptive facts only — never ranks funds or invents target weights.
+- `src/pillar_check.py` (`make pillar-check`): 6-month Multi-Pillar health & two-tier
+  Kill-Switch diagnostic (`OK` / `YELLOW` / `RED` / `UNKNOWN`) configured under
+  `pillar_check:` in `config/run.yaml`. Reads the latest `make brief` pack, weekly
+  `analysis/snapshots/` history, completed closes (with on-demand fill for non-watchlist
+  pillars like `VGT`/`GLD`), and `DRAM` vs `MEM` weekly tracking error. Emits risk-control
+  and thesis-invalidation prompts only — never scores, ranks, or chooses target weights
+  (manual: `docs/MULTI_PILLAR_3_7Y_PLAYBOOK.md`).
 - `src/fmp.py` is the one FMP REST client (owner, 2026-12-03): key in an `apikey` header,
   answers cached in `data/.cache/fmp/`, a 402 kept 30 days and never retried, foreign
   listings skipped (never looked up by root: AIR.PA is Airbus, AIR is AAR). It feeds two
