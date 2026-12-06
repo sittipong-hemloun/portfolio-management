@@ -16,6 +16,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 _ROOT = Path(__file__).resolve().parent.parent.parent
@@ -290,6 +291,57 @@ def format_leaderboard_md(df: pd.DataFrame) -> str:
     return "\n".join(lines)
 
 
+FRED_PREFIX = "FRED:"
+FRED_LAB_DEFAULT_LAGS: dict[str, int] = {
+    "DFF": 2,
+    "BAA10Y": 2,
+    "BAMLH0A0HYM2": 2,
+    "T10Y2Y": 2,
+    "T10YIE": 1,
+    "T5YIE": 1,
+    "STLFSI4": 5,
+    "INDPRO": 40,
+    "TCU": 40,
+    "M2SL": 42,
+    "NEWORDER": 45,
+    "ISRATIO": 55,
+}
+FRED_LAB_FALLBACK_LAG = 55
+
+
+def lag_fred_series(s: pd.Series, lag_bdays: int) -> pd.Series:
+    """Shift a FRED series forward by `lag_bdays` US federal business days so each print is
+    visible only on/after its conservative publication date (never before)."""
+    s = s.dropna().sort_index()
+    if s.empty or lag_bdays <= 0:
+        return s
+    from pandas.tseries.holiday import USFederalHolidayCalendar
+
+    days = s.index.values.astype("datetime64[D]")
+    hol = USFederalHolidayCalendar().holidays(
+        start=s.index.min(),
+        end=s.index.max() + pd.Timedelta(days=lag_bdays * 2 + 21),
+    )
+    avail = np.busday_offset(
+        days, lag_bdays, roll="forward", holidays=hol.values.astype("datetime64[D]")
+    )
+    out = pd.Series(s.to_numpy(dtype=float), index=pd.DatetimeIndex(avail), name=s.name)
+    return out[~out.index.duplicated(keep="last")].sort_index()
+
+
+def _parse_fred_signal(token: str) -> tuple[str, int]:
+    """Parse `FRED:<SERIES_ID>` or `FRED:<SERIES_ID>:<LAG_BDAYS>` into (series_id, lag_bdays)."""
+    from etf_universe import FRED_RELEASE_LAG
+
+    body = token[len(FRED_PREFIX) :]
+    parts = body.split(":")
+    sid = parts[0].strip().upper()
+    if len(parts) > 1 and parts[1].strip():
+        return sid, int(parts[1].strip())
+    lag = FRED_LAB_DEFAULT_LAGS.get(sid, FRED_RELEASE_LAG.get(sid, FRED_LAB_FALLBACK_LAG))
+    return sid, int(lag)
+
+
 def _fetch_closes_for_idea(
     spec: IdeaSpec, as_of: str | None, period: str = "max"
 ) -> tuple[dict[str, pd.Series], pd.Series | None, pd.Series | None]:
@@ -299,9 +351,16 @@ def _fetch_closes_for_idea(
     from etf_universe import RUN_CONFIG
 
     need = {"SPY", "QQQ"}
+    fred_signals: list[str] = []
     syn_names = {leg.name for leg in spec.synthetic_legs}
     for tk in (*spec.tickers, *spec.signal_tickers):
-        if tk != CASH and tk not in syn_names and tk != "MEM":
+        if tk.startswith(FRED_PREFIX):
+            if tk in spec.tickers:
+                raise ValueError(
+                    f"FRED series {tk!r} must be in signal_tickers, not tradeable tickers"
+                )
+            fred_signals.append(tk)
+        elif tk != CASH and tk not in syn_names and tk != "MEM":
             need.add(tk)
     for leg in spec.synthetic_legs:
         need.add(leg.underlying)
@@ -323,6 +382,23 @@ def _fetch_closes_for_idea(
         fx_rate = fred.fetch_fred_series("DEXTHUS", as_of=as_of).dropna()
     except Exception:
         fx_rate = None
+
+    last_us_day = closes["SPY"].index[-1] if "SPY" in closes and not closes["SPY"].empty else None
+    for token in fred_signals:
+        sid, lag_bdays = _parse_fred_signal(token)
+        raw = fred.fetch_fred_series(sid, as_of=as_of).dropna()
+        shifted = lag_fred_series(raw, lag_bdays)
+        if as_of is not None:
+            shifted = ta.as_of(shifted, as_of)
+        if last_us_day is not None and not shifted.empty:
+            shifted = shifted.loc[shifted.index <= last_us_day]
+            if not shifted.empty and shifted.index[-1] < last_us_day:
+                # Latest published macro print remains the known value through the final US bar.
+                shifted = pd.concat(
+                    [shifted, pd.Series([float(shifted.iloc[-1])], index=[last_us_day], name=token)]
+                )
+        if not shifted.empty:
+            closes[token] = shifted.rename(token)
 
     if "MEM" in (*spec.tickers, *spec.signal_tickers):
         fee_core = float(lev_cfg["pairs"]["BASKET"]["fee_core"])

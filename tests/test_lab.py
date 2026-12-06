@@ -24,7 +24,7 @@ from lab import (
     upsert_ledger,
     verify_zero_lookahead,
 )
-from lab.registry import result_to_ledger_row
+from lab.registry import lag_fred_series, result_to_ledger_row
 
 
 def _walk(
@@ -195,3 +195,14 @@ def test_baseline_idea_000_loads_and_scores_as_ref():
     assert res.verdict == "REF"
     assert float(res.primary_row["E1"]) == pytest.approx(0.0, abs=1e-9)
     assert float(res.primary_row["E2"]) == pytest.approx(-0.5, abs=1e-9)
+
+
+def test_lag_fred_series_shifts_dates_forward_conservatively():
+    s = pd.Series(
+        [100.0, 105.0], index=pd.to_datetime(["2020-01-01", "2020-02-01"]), name="NEWORDER"
+    )
+    lagged = lag_fred_series(s, lag_bdays=45)
+    # 45 US federal business days after 2020-01-01 is early March 2020 (never visible in Jan/Feb).
+    assert lagged.index[0] >= pd.Timestamp("2020-03-04")
+    assert lagged.index[1] >= pd.Timestamp("2020-04-06")
+    assert list(lagged.to_numpy()) == [100.0, 105.0]
