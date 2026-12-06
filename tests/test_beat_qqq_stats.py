@@ -1,10 +1,11 @@
-"""Statistics part 1 (`src/beat_qqq_stats.py`): synthetic series only, small B."""
+"""Statistics (`src/beat_qqq_stats.py`): synthetic series only, small B."""
 
 from __future__ import annotations
 
 import sys
 import warnings
 from pathlib import Path
+from statistics import NormalDist
 
 import numpy as np
 import pytest
@@ -192,6 +193,7 @@ def test_benchmark_twin_chain_is_a_tie_with_p_one():
     np.testing.assert_array_equal(st.output_pvalues(C, ["pw", 12], 99, SEED), 1.0)
     sc = st.scorecard(res_k, res_b)
     assert sc["rel_trail_months_worst"] == 0 and sc["rel_maxdd_worst"] == 0.0
+    assert sc["rel_below_parity_months_worst"] == 0
 
 
 def test_recentering_uses_log_mean():
@@ -307,6 +309,8 @@ def test_scorecard_on_hand_paths():
     assert sc["rel_maxdd_worst"] == pytest.approx(-0.3)
     assert sc["rel_trail_months_median"] == 4
     assert sc["rel_trail_months_worst"] == 5
+    assert sc["rel_below_parity_months_median"] == 4
+    assert sc["rel_below_parity_months_worst"] == 5
     assert sc["p_trail_gt_20"] == 0.5
     assert sc["turnover_mean"] == pytest.approx(0.3)
 
@@ -315,6 +319,7 @@ def test_scorecard_cut_at_m():
     res_k, res_b = _scorecard_pair()
     sc = st.scorecard(res_k, res_b, m=12)
     assert sc["rel_trail_months_worst"] == 3  # ages 10..12 of cohort 0
+    assert sc["rel_below_parity_months_worst"] == 3
     assert sc["rel_maxdd_median"] == pytest.approx(-0.15)  # -0.3 and 0
 
 
@@ -331,7 +336,9 @@ def test_scorecard_noise_in_a_benchmark_twin_is_not_trailing():
     _, res_b = _scorecard_pair()
     wobble = 1 + 1e-13 * np.where(np.arange(H + 1) % 2 == 0, 1.0, -1.0)
     res_k = _res(res_b.wealth * wobble, res_b.cohort_ret, res_b.starts)
-    assert st.scorecard(res_k, res_b)["rel_trail_months_worst"] == 0
+    sc = st.scorecard(res_k, res_b)
+    assert sc["rel_trail_months_worst"] == 0
+    assert sc["rel_below_parity_months_worst"] == 0  # 1e-13 under parity is a tie
 
 
 # ---- HAC cross-check -------------------------------------------------------------------
@@ -348,3 +355,265 @@ def test_hac_se_values():
     assert np.isnan(st.hac_se(alt, 1, "hh"))  # Hansen-Hodrick variance below zero
     with pytest.raises(ValueError):
         st.hac_se(d, 1, "bartlett")
+
+
+# ---- ruling R24 extras -----------------------------------------------------------------
+
+
+def test_scorecard_below_parity_differs_from_trailing_own_peak():
+    """A ratio flat at 0.95 sits below parity at every month-end (ages 0..H) but never falls
+    below its own running peak."""
+    _, res_b = _scorecard_pair()
+    res_k = _res(res_b.wealth * 0.95, res_b.cohort_ret, res_b.starts)
+    sc = st.scorecard(res_k, res_b)
+    assert sc["rel_below_parity_months_worst"] == H + 1
+    assert sc["rel_below_parity_months_median"] == H + 1
+    assert sc["rel_trail_months_worst"] == 0
+
+
+def test_scorecard_default_cash_fits_a_60_month_result():
+    """Ruling R24: the default schedule is cut to the result's horizon."""
+    n, hz = 3, 60
+    cum = np.cumsum(cash_schedule()[:hz])
+    wealth = np.tile(np.r_[cum[0], cum], (n, 1))
+    res = _res(wealth, np.zeros((n, hz)), np.arange(n))
+    sc = st.scorecard(res, res)
+    assert sc["basis_loss_worst"] == pytest.approx(0.0, abs=1e-12)
+    assert sc["rel_below_parity_months_worst"] == 0
+
+
+def test_bootstrap_means_rejects_bad_input():
+    rng = np.random.default_rng(SEED)
+    with pytest.raises(ValueError, match="2-D"):
+        st.bootstrap_means(np.zeros(20), 3.0, 9, rng)
+    bad = np.zeros((20, 2))
+    bad[4, 1] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        st.bootstrap_means(bad, 3.0, 9, rng)
+
+
+# ---- StepM and SPA (rulings R22, R23) --------------------------------------------------
+
+ALPHA_STEPM = float(CFG["stepm_alpha"])
+
+
+def _with_t(e: np.ndarray, t: float) -> np.ndarray:
+    """`e` demeaned, then shifted so mean / (sd / sqrt(n)) = t (about the bootstrap t at a
+    short block, for i.i.d. noise)."""
+    n = len(e)
+    return e - e.mean() + t * e.std(ddof=1) / np.sqrt(n)
+
+
+def test_stepm_rejects_only_true_positive_column():
+    rng = np.random.default_rng(SEED)
+    C = 0.02 * rng.standard_normal((240, 5))
+    C[:, 0] += 0.01  # t about 7.7
+    C[:, 1] -= 0.005  # negative drift: never rejected
+    rej = st.stepm(C, ALPHA_STEPM, 499, 3.0, SEED)
+    assert rej.dtype == bool
+    assert rej.tolist() == [True, False, False, False, False]
+
+
+def test_stepm_steps_down():
+    """Romano-Wolf: once the three strong columns are rejected, the critical value is the
+    max over the two columns left, low enough to reject a moderate one that the first step
+    (max over all five) could not."""
+    rng = np.random.default_rng(SEED)
+    n, B, block = 480, 999, 3.0
+    e = rng.standard_normal((n, 5))
+    C = np.column_stack(
+        [_with_t(e[:, 0], 12), _with_t(e[:, 1], 12), _with_t(e[:, 2], 12),
+         _with_t(e[:, 3], 1.85), _with_t(e[:, 4], 0.0)]
+    )  # fmt: skip
+    bm = st.bootstrap_means(C, block, B, np.random.default_rng(SEED))
+    se = bm.std(axis=0, ddof=1)
+    t, z = C.mean(axis=0) / se, (bm - C.mean(axis=0)) / se
+    p_first = (1 + np.sum(z.max(axis=1) >= t[3])) / (B + 1)
+    p_second = (1 + np.sum(z[:, 3:].max(axis=1) >= t[3])) / (B + 1)
+    assert p_first > ALPHA_STEPM >= p_second  # column 3 needs the second step
+    assert st.stepm(C, ALPHA_STEPM, B, block, SEED).tolist() == [True, True, True, True, False]
+
+
+def test_spa_consistent_between_lower_and_upper():
+    """Hansen (2005): one mildly positive column, one slightly negative (separates lower from
+    consistent), one far below -sqrt(2 ln ln n) (separates consistent from upper / RC)."""
+    rng = np.random.default_rng(SEED)
+    n = 480
+    e = rng.standard_normal((n, 3))
+    C = np.column_stack([_with_t(e[:, 0], 1.0), _with_t(e[:, 1], -0.5), _with_t(e[:, 2], -6.0)])
+    p = st.spa(C, 999, 3.0, SEED)
+    assert set(p) == {"lower", "consistent", "upper"}
+    assert 0 < p["lower"] < p["consistent"] < p["upper"] < 1
+
+
+def test_spa_bounds():
+    rng = np.random.default_rng(SEED)
+    e = rng.standard_normal((240, 3))
+    neg = np.column_stack([_with_t(e[:, k], -1.0 - k) for k in range(3)])
+    assert st.spa(neg, 199, 3.0, SEED) == {"lower": 1.0, "consistent": 1.0, "upper": 1.0}
+    strong = neg.copy()
+    strong[:, 1] = _with_t(e[:, 1], 10.0)
+    for v in st.spa(strong, 199, 3.0, SEED).values():
+        assert v == pytest.approx(1 / 200)
+
+
+def test_joint_tests_skip_zero_variance_column_and_drop_incomplete_rows():
+    """A benchmark twin (C == 0) is never rejected and never divides by zero; rows NaN in any
+    column are dropped from all (ruling R23: C(60) and C(84) stacked on common rows)."""
+    rng = np.random.default_rng(SEED)
+    e = rng.standard_normal((200, 2))
+    core = np.column_stack([np.zeros(200), _with_t(e[:, 0], 8.0), _with_t(e[:, 1], 0.5)])
+    padded = np.vstack([np.full((6, 3), np.nan), core, np.full((4, 3), np.nan)])
+    padded[2, 1] = 0.3  # NaN in the other columns: dropped from all
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        rej = st.stepm(padded, ALPHA_STEPM, 199, 3.0, SEED)
+        p = st.spa(padded, 199, 3.0, SEED)
+    assert rej.tolist() == [False, True, False]
+    np.testing.assert_array_equal(rej, st.stepm(core, ALPHA_STEPM, 199, 3.0, SEED))
+    assert p == st.spa(core, 199, 3.0, SEED)
+    assert st.stepm(np.zeros((50, 2)), ALPHA_STEPM, 99, 3.0, SEED).tolist() == [False, False]
+
+
+# ---- PBO by CSCV -----------------------------------------------------------------------
+
+PBO_S, PBO_EMBARGO = int(CFG["pbo"]["S"]), int(CFG["pbo"]["embargo"])
+
+
+def test_pbo_near_half_on_iid_noise():
+    """On pure noise the IS-best is a coin flip out of sample. One 480 x 30 matrix's PBO has
+    an SD of about 0.2 at S = 8 (its 70 combinations share blocks; 200 such matrices
+    average 0.50), so the band is checked on the mean of 20 matrices."""
+    pbo = [
+        st.pbo_cscv(
+            0.04 * np.random.default_rng(seq).standard_normal((480, 30)), PBO_S, PBO_EMBARGO
+        )
+        for seq in np.random.SeedSequence(SEED).spawn(20)
+    ]
+    assert 0.35 <= np.mean(pbo) <= 0.65
+
+
+def test_pbo_low_when_one_column_dominates():
+    rng = np.random.default_rng(SEED)
+    M = 0.04 * rng.standard_normal((480, 30))
+    M[:, 7] += 0.02  # Sharpe 0.5 a month against 0 for the rest
+    assert st.pbo_cscv(M, PBO_S, PBO_EMBARGO) <= 0.05
+    logits = st.cscv_logits(M, PBO_S, PBO_EMBARGO)
+    assert len(logits) == 70  # C(8, 4)
+    assert len(st.cscv_logits(M, int(CFG["pbo"]["S_sens"]), PBO_EMBARGO)) == 12870
+
+
+def test_pbo_embargo_drops_head_of_each_oos_block():
+    """Column 0 earns +1 in the first `embargo` rows of every block and loses elsewhere: it is
+    the in-sample best, but out of sample (heads dropped) the worst, so PBO = 1. Without the
+    embargo it would also be the out-of-sample best: PBO = 0."""
+    rng = np.random.default_rng(SEED)
+    T, N = 480, 10
+    M = 0.1 * rng.standard_normal((T, N))
+    size = T // PBO_S
+    head = (np.arange(T) % size) < PBO_EMBARGO
+    M[:, 0] = np.where(head, 1.0, -0.1 + 0.01 * rng.standard_normal(T))
+    assert st.pbo_cscv(M, PBO_S, PBO_EMBARGO) == 1.0
+    assert st.pbo_cscv(M, PBO_S, 0) == 0.0
+
+
+def test_pbo_drops_nan_rows_and_validates():
+    rng = np.random.default_rng(SEED)
+    M = 0.04 * rng.standard_normal((480, 6))
+    padded = np.vstack([np.full((5, 6), np.nan), M])
+    np.testing.assert_array_equal(
+        st.cscv_logits(padded, PBO_S, PBO_EMBARGO), st.cscv_logits(M, PBO_S, PBO_EMBARGO)
+    )
+    with pytest.raises(ValueError, match="even"):
+        st.pbo_cscv(M, 7, PBO_EMBARGO)
+    with pytest.raises(ValueError, match="embargo"):
+        st.pbo_cscv(M[:100], 16, PBO_EMBARGO)  # 6 rows a block, 12 embargoed
+
+
+# ---- deflated Sharpe -------------------------------------------------------------------
+
+
+def test_deflated_sharpe_matches_worked_example():
+    """Bailey & Lopez de Prado (2014), "A numerical example": the best of N = 100 independent
+    trials has an annualized SR of 2.5 on T = 1250 daily returns (five years, 250 days a
+    year), V[SR_n] = 1/2 annualized, skewness -3, kurtosis 10. Expected: SR_0 = 0.1132 a day
+    (1.7894 annualized) and DSR = 0.9004, the paper's values as recalled and recomputed from
+    its formula (not checked against the PDF here)."""
+    sr, var = 2.5 / np.sqrt(250), 0.5 / 250
+    assert st.expected_max_sharpe(var, 100, 0.0) == pytest.approx(0.1132, abs=5e-5)
+    dsr = st.deflated_sharpe(sr, 1250, -3.0, 10.0, var, 100, 0.0)
+    assert dsr == pytest.approx(0.9004, abs=5e-5)
+
+
+def test_deflated_sharpe_effective_trials():
+    """N-hat = rho_bar + (1 - rho_bar) n_trials: correlated trials deflate less, and one
+    effective trial (rho_bar = 1) leaves the probabilistic Sharpe ratio against 0."""
+    sr, var, T = 0.2, 0.01, 240
+    d0 = st.deflated_sharpe(sr, T, -0.5, 4.0, var, 100, 0.0)
+    d5 = st.deflated_sharpe(sr, T, -0.5, 4.0, var, 100, 0.5)
+    assert d0 < d5
+    assert st.expected_max_sharpe(var, 100, 0.5) == pytest.approx(_sr0(var, 50.5))
+    psr = st.deflated_sharpe(sr, T, -0.5, 4.0, var, 100, 1.0)
+    z = sr * np.sqrt(T - 1) / np.sqrt(1 + 0.5 * sr + 3 / 4 * sr**2)
+    assert psr == pytest.approx(NormalDist().cdf(z))
+    assert st.expected_max_sharpe(var, 1, 0.0) == 0.0
+
+
+def _sr0(var: float, n_hat: float) -> float:
+    nd, g = NormalDist(), 0.5772156649015329
+    e = (1 - g) * nd.inv_cdf(1 - 1 / n_hat) + g * nd.inv_cdf(1 - 1 / (n_hat * np.e))
+    return float(np.sqrt(var) * e)
+
+
+# ---- episodes, LOEO, concentration -----------------------------------------------------
+
+EP_DD, EP_AFTER = float(CFG["episode"]["dd"]), int(CFG["episode"]["max_after_trough"])
+
+
+def _level(anchors: list[tuple[int, float]]) -> np.ndarray:
+    rows, vals = zip(*anchors, strict=True)
+    return np.interp(np.arange(rows[-1] + 1), rows, vals)
+
+
+def test_episode_runs_from_peak_to_recovery_or_36m_after_trough():
+    lv = _level(
+        [(0, 80), (10, 100), (15, 75), (25, 100), (30, 110), (33, 99), (34, 111), (40, 77.7),
+         (139, 105)]
+    )  # fmt: skip
+    # peak 10, trough 15 (-25%), back to 100 at row 25; the -10% dip at 33 is no episode;
+    # peak 34, trough 40 (-30%), never back to 111: ends 36 months after the trough
+    got = st.episodes(lv, EP_DD, EP_AFTER)
+    assert got == [(10, 25), (34, 40 + EP_AFTER)]
+    assert all(type(i) is int for pair in got for i in pair)
+    short = lv[:60]  # data end before trough + 36
+    assert st.episodes(short, EP_DD, EP_AFTER)[-1] == (34, 59)
+
+
+def test_episodes_merge_when_recovery_is_the_next_peak():
+    lv = _level([(0, 100), (5, 70), (10, 100), (15, 75), (20, 100), (25, 101)])
+    assert st.episodes(lv, EP_DD, EP_AFTER) == [(0, 20)]
+    assert st.episodes(lv, -0.35, EP_AFTER) == []
+
+
+def test_loeo_drops_episode_months():
+    C = np.array([np.nan, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, np.nan])
+    got = st.loeo(C, [(2, 4), (7, 9)])
+    np.testing.assert_allclose(got, [np.mean([1, 5, 6, 7, 8]), np.mean([1, 2, 3, 4, 5, 6])])
+    two = st.loeo(np.column_stack([C, -C]), [(2, 4)])
+    np.testing.assert_allclose(two, [[5.4, -5.4]])
+    assert np.isnan(st.loeo(C, [(0, 9)])[0])
+    with pytest.raises(ValueError):
+        st.loeo(C, [(5, 10)])
+
+
+def test_top2_block_share():
+    sums = [1.0, 4.0, -1.0, 2.0, 3.0]
+    C = np.r_[np.full(5, np.nan), np.repeat(np.array(sums) / 5, 5), np.full(3, np.nan)]
+    assert st.top2_block_share(C, 5) == pytest.approx(7 / 9)
+    partial = np.r_[C[:30], [2.5, 2.5]]  # a last block of two rows counts as a block
+    assert st.top2_block_share(partial, 5) == pytest.approx(9 / 14)
+    hole = C.copy()
+    hole[7] = np.nan  # an interior NaN adds nothing
+    assert st.top2_block_share(hole, 5) == pytest.approx((4 + 3) / (9 - 0.2))
+    assert st.top2_block_share(-C, 5) == np.inf  # total <= 0
+    assert st.top2_block_share(C, 100) == 1.0  # one block

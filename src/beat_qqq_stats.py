@@ -1,4 +1,4 @@
-"""Inference for `make beat-qqq-test`, part 1 (spec sections 5 and 7; ruling R21).
+"""Inference for `make beat-qqq-test` (spec sections 5, 7 and 8; rulings R21-R24).
 
 - `endpoints`: E1 = ln(median W_k) - ln(median W_B) and E2 = P(W_k > W_B (1 + 1e-9)) - 0.5
   (a tie is not a beat), with the regret tail of W_k / W_B.
@@ -11,6 +11,14 @@
   depends on that column only ("pw" block per column, ruling R22).
 - `bootstrap_means` / `common_pw_block`: the resampling engine and the one block a joint
   procedure (StepM, SPA) takes from its caller.
+- `stepm` / `spa`: the family tests on C (Romano-Wolf 2005 studentized stepdown; Hansen 2005
+  lower / consistent / upper p), one common block and the same rows for every column.
+- `pbo_cscv` / `cscv_logits`: probability of backtest overfitting by combinatorially
+  symmetric cross-validation (Bailey, Borwein, Lopez de Prado & Zhu 2017).
+- `deflated_sharpe` / `expected_max_sharpe`: the deflated Sharpe ratio (Bailey & Lopez de
+  Prado 2014) on the information ratio of C.
+- `episodes` / `loeo` / `top2_block_share`: the benchmark's drawdown episodes, the mean of C
+  with one episode left out, and the share of C in its two best calendar blocks.
 - `cohort_block_ci`: approximate 90% CIs of E1 and E2 from circular blocks of cohorts, and
   `n_eff` = p(1 - p) / Var_boot(p) for p = P(beat).
 - `hac_se`: Newey-West / Hansen-Hodrick standard error of a mean, a cross-check only.
@@ -21,11 +29,13 @@ lengths and seeds are arguments: the CLI reads them from `beat_qqq_test.boot` in
 
 from __future__ import annotations
 
+import itertools
 import math
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import NormalDist
 
 import numpy as np
 
@@ -53,6 +63,8 @@ ZERO_VAR_TOL = 1e-12
 PW_KN_MIN = 5
 PW_C = 2.0
 BOOT_CHUNK = 1000  # bootstrap draws per batch: bounds the (draws x T) count matrix
+SPA_VERSIONS = ("lower", "consistent", "upper")
+EULER_GAMMA = 0.5772156649015329  # Euler-Mascheroni, in the expected maximum Sharpe ratio
 
 
 # ---- inputs ----------------------------------------------------------------------------
@@ -137,7 +149,7 @@ def _cost_basis(cash: np.ndarray | None, n_c: int, hz: int) -> np.ndarray:
     """Cash paid in by each wealth column (C x H+1): column 0 is valued right after the
     age-0 purchase (basis = the age-0 cash); column a >= 1 before fill a's cash (basis = the
     cash of ages 0..a-1)."""
-    c = cash_schedule() if cash is None else np.asarray(cash, dtype=float)
+    c = cash_schedule()[:hz] if cash is None else np.asarray(cash, dtype=float)
     if c.ndim == 1:
         c = np.broadcast_to(c, (n_c, len(c)))
     if c.shape != (n_c, hz):
@@ -154,10 +166,13 @@ def scorecard(
     Per cohort, reported as the median and the worst cohort (ruling R21):
     - `twr_maxdd`: max drawdown of the compounded `cohort_ret` (level 1 before month 0);
     - `basis_loss`: the lowest wealth / cash paid in so far - 1 (`cash`: the schedule given
-      to `simulate`, default `cash_schedule()`);
+      to `simulate`, default `cash_schedule()` cut to the result's H months);
     - `rel_maxdd` and `rel_trail_months`: max drawdown of W_k / W_B and its longest run of
       month-ends below its running peak (more than TIE_TOL below, so float noise in a
-      benchmark twin is no trailing).
+      benchmark twin is no trailing);
+    - `rel_below_parity_months`: the longest run of month-ends with W_k / W_B < 1 (by more
+      than TIE_TOL: a tie is not below), ruling R24. A ratio flat at 0.95 is below parity
+      throughout but never trails its own peak.
     Also `p_trail_gt_20`, the share of cohorts with W_k / W_B < 0.80 at some month-end, and
     `turnover_mean`, the mean annual one-sided turnover over the full H months (SimResult
     keeps no monthly sales, so it does not follow `m`).
@@ -178,6 +193,7 @@ def scorecard(
     rel = wk / wb
     rel_dd = _max_dd(rel)
     trail = _longest_run(rel < np.maximum.accumulate(rel, axis=1) * (1.0 - TIE_TOL))
+    below = _longest_run(rel < 1.0 - TIE_TOL)
     return {
         "twr_maxdd_median": float(np.median(twr)),
         "twr_maxdd_worst": float(twr.min()),
@@ -187,6 +203,8 @@ def scorecard(
         "rel_maxdd_worst": float(rel_dd.min()),
         "rel_trail_months_median": float(np.median(trail)),
         "rel_trail_months_worst": float(trail.max()),
+        "rel_below_parity_months_median": float(np.median(below)),
+        "rel_below_parity_months_worst": float(below.max()),
         "p_trail_gt_20": float(np.mean((rel < RATIO_DOWN).any(axis=1))),
         "turnover_mean": float(np.mean(res_k.turnover)),
     }
@@ -262,8 +280,13 @@ def bootstrap_means(
     """Column means of B stationary-bootstrap resamples of the rows of X (T x K), the same
     rows for every column: B x K. Counts each row's draws instead of gathering X[idx], and
     takes each column on its own (a contiguous copy), so a column's means are bit-for-bit
-    the same whatever other columns X holds. Joint procedures pass one common block here."""
+    the same whatever other columns X holds. Joint procedures pass one common block here.
+    X must be 2-D and finite (drop incomplete rows first, as `_complete_rows`)."""
     x = np.asarray(X, dtype=float)
+    if x.ndim != 2 or x.shape[0] < 1:
+        raise ValueError(f"X: shape {x.shape}; need a 2-D T x K array with T >= 1")
+    if not np.isfinite(x).all():
+        raise ValueError("X has a value that is not finite: drop incomplete rows first")
     T = x.shape[0]
     cols = [np.ascontiguousarray(x[:, j]) for j in range(x.shape[1])]
     out = np.empty((int(B), len(cols)))
@@ -472,3 +495,299 @@ def hac_se(d: np.ndarray, lag: int, kind: str) -> float:
     w = 1.0 - k / (lag + 1.0) if kind == "nw" else np.ones(top)
     lrv = float(gam[0] + 2.0 * np.sum(w * gam[1:]))
     return math.sqrt(lrv / n) if lrv >= 0 else float("nan")
+
+
+# ---- family tests: StepM and SPA (spec section 7; rulings R22, R23) --------------------
+
+
+@dataclass(frozen=True)
+class _Joint:
+    """One set of stationary-bootstrap draws shared by every column (K).
+
+    `t` = mean / se per column (se = bootstrap SD of the mean), `live` (se > 0; a dead
+    column has t = 0), `z` (B x K) = (m*_b - m) / se, 0 in a dead column, and `n`, the
+    complete rows resampled. t = sqrt(n) mean / omega with omega = sqrt(n) se, the scale of
+    Romano-Wolf and Hansen.
+    """
+
+    t: np.ndarray
+    live: np.ndarray
+    z: np.ndarray
+    n: int
+
+
+def _joint_draws(C: np.ndarray, B: int, block: float, seed: int) -> _Joint:
+    """Rows NaN in any column dropped (ruling R23: the caller stacks C(60) and C(84), so only
+    rows live at both horizons stay), then B resamples of whole rows with the caller's one
+    mean block length (ruling R22), the same rows for every column. A column with no variance
+    (range <= ZERO_VAR_TOL, e.g. the benchmark twin) is dead: never divided by."""
+    if int(B) < 2:
+        raise ValueError(f"B = {B}: need at least 2 draws")
+    x = _complete_rows(C)
+    bm = bootstrap_means(x, float(block), int(B), np.random.default_rng(int(seed)))
+    mean = x.mean(axis=0)
+    sd = bm.std(axis=0, ddof=1)
+    live = (np.ptp(x, axis=0) > ZERO_VAR_TOL) & (sd > 0)
+    safe = np.where(live, sd, 1.0)
+    z = np.where(live, (bm - mean) / safe, 0.0)
+    return _Joint(np.where(live, mean / safe, 0.0), live, z, len(x))
+
+
+def _tail_p(draws: np.ndarray, stat: np.ndarray | float, B: int) -> np.ndarray:
+    """(1 + #{draws >= stat}) / (B + 1) per stat, the finite-B convention of R21."""
+    s = np.atleast_1d(np.asarray(stat, dtype=float))
+    return (1.0 + (draws[:, None] >= s[None, :]).sum(axis=0)) / (B + 1.0)
+
+
+def stepm(C: np.ndarray, alpha: float, B: int, block: float, seed: int) -> np.ndarray:
+    """Romano-Wolf (2005) studentized stepdown test of H0_k: mean(C_k) <= 0, one column per
+    hypothesis (T x K). Returns K booleans, True = rejected (mean > 0) with familywise error
+    `alpha`.
+
+    t_k = sqrt(n) mean_k / omega_k, omega_k the bootstrap SD of sqrt(n) mean*_k. Each step
+    takes the max over the columns not yet rejected of the recentred, studentized draws
+    sqrt(n)(mean*_k - mean_k) / omega_k, and rejects every positive t_k with
+    (1 + #{max* >= t_k}) / (B + 1) <= alpha (the bootstrap critical value with the R21
+    finite-B convention); it repeats on the rest until a step rejects nothing. The draws are
+    made once, from `default_rng(seed)` with mean block `block` (`common_pw_block` from the
+    caller, ruling R22). A dead column is never rejected and never enters the max.
+    """
+    if not 0.0 < float(alpha) < 1.0:
+        raise ValueError(f"alpha = {alpha}: must be in (0, 1)")
+    j = _joint_draws(C, B, block, seed)
+    rejected = np.zeros(len(j.t), dtype=bool)
+    active = j.live.copy()
+    while active.any():
+        cand = np.flatnonzero(active & (j.t > 0))
+        if not len(cand):
+            break
+        p = _tail_p(j.z[:, active].max(axis=1), j.t[cand], int(B))
+        new = cand[p <= float(alpha)]
+        if not len(new):
+            break
+        rejected[new] = True
+        active[new] = False
+    return rejected
+
+
+def spa(C: np.ndarray, B: int, block: float, seed: int) -> dict[str, float]:
+    """Hansen (2005) test for superior predictive ability on C (T x K), H0: every
+    mean(C_k) <= 0. Returns the `lower`, `consistent` and `upper` p-values.
+
+    T = max(0, max_k sqrt(n) mean_k / omega_k), omega_k the bootstrap SD of sqrt(n) mean*_k.
+    Each version recentres the draws at g(mean_k), T*_b = max(0, max_k sqrt(n)(mean*_k -
+    g(mean_k)) / omega_k):
+    - lower: g(x) = max(x, 0);
+    - consistent: g(x) = x 1{x >= -omega_k sqrt(2 ln ln n / n)};
+    - upper: g(x) = x, White's (2000) reality check.
+    With the same draws the three are ordered draw by draw, so lower <= consistent <= upper.
+    One departure from the paper: p = (1 + #{T*_b >= T}) / (B + 1) (the R21 convention)
+    instead of #{T*_b > T} / B, so that T = 0 (no column above 0) gives p = 1 rather than a
+    lower p near 0. Rows, block and seed as in `stepm`; a dead column enters no max. Needs
+    n >= 3 rows (ln ln n).
+    """
+    j = _joint_draws(C, B, block, seed)
+    if j.n < 3:
+        raise ValueError(f"spa: {j.n} complete rows; need at least 3")
+    if not j.live.any():
+        return dict.fromkeys(SPA_VERSIONS, 1.0)
+    t, z = j.t[j.live], j.z[:, j.live]
+    stat = max(0.0, float(t.max()))
+    # In t units, mean - g(mean) over se: the null mean each version keeps in the draws.
+    shift = {
+        "lower": np.minimum(t, 0.0),
+        "consistent": np.where(t < -math.sqrt(2.0 * math.log(math.log(j.n))), t, 0.0),
+        "upper": np.zeros_like(t),
+    }
+    return {
+        name: float(_tail_p(np.maximum((z + shift[name]).max(axis=1), 0.0), stat, int(B))[0])
+        for name in SPA_VERSIONS
+    }
+
+
+# ---- probability of backtest overfitting (spec section 7) ------------------------------
+
+
+def _block_moments(blocks: np.ndarray) -> tuple[np.ndarray, np.ndarray, int]:
+    """Per block (S x rows x N): the column sums and sums of squares (S x N), and the rows."""
+    return blocks.sum(axis=1), (blocks * blocks).sum(axis=1), blocks.shape[1]
+
+
+def _combo_sharpe(
+    pick: np.ndarray, mom: tuple[np.ndarray, np.ndarray, int], shift: np.ndarray
+) -> np.ndarray:
+    """Sharpe ratio (mean / SD, ddof 1) of every column on the blocks each row of `pick`
+    (combos x S, 0/1) selects. Moments are of the data less `shift` (a column's full mean,
+    which keeps the sums small); an SD <= ZERO_VAR_TOL gives 0."""
+    s, ss, rows = mom
+    n = float(pick[0].sum() * rows)
+    a, aa = pick @ s, pick @ ss
+    sd = np.sqrt(np.maximum(aa - a * a / n, 0.0) / (n - 1.0))
+    ok = sd > ZERO_VAR_TOL
+    return np.where(ok, (shift + a / n) / np.where(ok, sd, 1.0), 0.0)
+
+
+def cscv_logits(M: np.ndarray, S: int, embargo: int) -> np.ndarray:
+    """The CSCV logits of Bailey, Borwein, Lopez de Prado & Zhu (2017), one per combination.
+
+    M is T x N (rows = months, columns = configs, e.g. each config's monthly C(60)). Rows NaN
+    in any column are dropped, then the oldest T mod S rows, so that the rest splits into S
+    contiguous blocks of equal length. For every choice of S/2 blocks as in-sample (IS), the
+    rest are out-of-sample (OOS) with the first `embargo` rows of EVERY OOS block dropped
+    (the warm-up those months share with what precedes them). The performance measure is the
+    Sharpe ratio (mean / SD) of each column, as in the paper; n* = the IS-best column (first
+    on a tie); its OOS rank r (1 = worst, ties averaged) gives w = r / (N + 1) and the logit
+    ln(w / (1 - w)). C(S, S/2) values, in `itertools.combinations` order.
+    """
+    x = _complete_rows(M)
+    S, embargo = int(S), int(embargo)
+    T, N = x.shape
+    if S < 2 or S % 2:
+        raise ValueError(f"S = {S}: must be even and >= 2")
+    if N < 2 or embargo < 0:
+        raise ValueError(f"N = {N}, embargo = {embargo}: need N >= 2 and embargo >= 0")
+    size = T // S
+    if (size - embargo) * (S // 2) < 2:
+        raise ValueError(f"{size} rows a block leave too few after the embargo of {embargo}")
+    x = x[T - S * size :]
+    shift = x.mean(axis=0)
+    blocks = (x - shift).reshape(S, size, N)
+    combos = np.array(list(itertools.combinations(range(S), S // 2)))
+    pick = np.zeros((len(combos), S))
+    pick[np.arange(len(combos))[:, None], combos] = 1.0
+    sr_is = _combo_sharpe(pick, _block_moments(blocks), shift)
+    sr_oos = _combo_sharpe(1.0 - pick, _block_moments(blocks[:, embargo:, :]), shift)
+    best = sr_oos[np.arange(len(combos)), sr_is.argmax(axis=1)][:, None]
+    rank = (sr_oos < best).sum(axis=1) + ((sr_oos == best).sum(axis=1) + 1.0) / 2.0
+    w = rank / (N + 1.0)
+    return np.log(w / (1.0 - w))
+
+
+def pbo_cscv(M: np.ndarray, S: int, embargo: int) -> float:
+    """PBO: the share of CSCV combinations whose IS-best column has OOS logit <= 0, i.e.
+    ranks in the bottom half out of sample (see `cscv_logits`)."""
+    return float(np.mean(cscv_logits(M, S, embargo) <= 0.0))
+
+
+# ---- deflated Sharpe ratio (spec section 7) --------------------------------------------
+
+
+def expected_max_sharpe(ir_var: float, n_trials: float, rho_bar: float) -> float:
+    """SR_0 of Bailey & Lopez de Prado (2014): the expected maximum of N-hat null Sharpe
+    ratios with variance `ir_var` across trials,
+        sqrt(ir_var) ((1 - g) PhiInv(1 - 1/N-hat) + g PhiInv(1 - 1/(N-hat e))),
+    g = Euler-Mascheroni, N-hat = rho_bar + (1 - rho_bar) n_trials (correlated trials count
+    as fewer). N-hat <= 1 (one effective trial, nothing to deflate) gives 0; the bracket is
+    floored at 0 (it dips below for N-hat just above 1, where the asymptotic form fails)."""
+    v, n, rho = float(ir_var), float(n_trials), float(rho_bar)
+    if not (np.isfinite(v) and v >= 0.0 and np.isfinite(n) and n >= 1.0 and 0.0 <= rho <= 1.0):
+        raise ValueError(f"ir_var = {v}, n_trials = {n}, rho_bar = {rho}: out of range")
+    n_hat = rho + (1.0 - rho) * n
+    if n_hat <= 1.0:
+        return 0.0
+    nd = NormalDist()
+    bracket = (1.0 - EULER_GAMMA) * nd.inv_cdf(1.0 - 1.0 / n_hat) + EULER_GAMMA * nd.inv_cdf(
+        1.0 - 1.0 / (n_hat * math.e)
+    )
+    return math.sqrt(v) * max(bracket, 0.0)
+
+
+def deflated_sharpe(
+    ir: float, T: int, skew: float, kurt: float, ir_var: float, n_trials: int, rho_bar: float
+) -> float:
+    """DSR (Bailey & Lopez de Prado 2014) = Phi[(SR - SR_0) sqrt(T - 1) /
+    sqrt(1 - skew SR + (kurt - 1) / 4 SR^2)], SR = `ir` per period (the monthly information
+    ratio of C), `kurt` RAW kurtosis (3 for a normal), SR_0 = `expected_max_sharpe(ir_var,
+    n_trials, rho_bar)`. The caller floors `n_trials` (spec: M >= dsr.m_floor)."""
+    sr, T = float(ir), int(T)
+    if T < 2 or not np.isfinite(sr):
+        raise ValueError(f"ir = {sr}, T = {T}: need a finite ir and T >= 2")
+    den = 1.0 - float(skew) * sr + (float(kurt) - 1.0) / 4.0 * sr * sr
+    if not den > 0.0:
+        raise ValueError(f"skew = {skew}, kurt = {kurt}: variance term {den} is not > 0")
+    sr0 = expected_max_sharpe(ir_var, n_trials, rho_bar)
+    return NormalDist().cdf((sr - sr0) * math.sqrt(T - 1.0) / math.sqrt(den))
+
+
+# ---- episodes, leave-one-episode-out, concentration (spec section 7) -------------------
+
+
+def _runs(flag: np.ndarray) -> list[tuple[int, int]]:
+    """(first, last) rows of each run of True, inclusive."""
+    d = np.diff(np.r_[0, flag.astype(int), 0])
+    ends = np.flatnonzero(d == -1) - 1
+    return [(int(a), int(b)) for a, b in zip(np.flatnonzero(d == 1), ends, strict=True)]
+
+
+def episodes(bench_level_m: np.ndarray, dd: float, max_after: int) -> list[tuple[int, int]]:
+    """The benchmark's drawdown episodes as (start, end) row pairs, inclusive, in order.
+
+    A spell is a run of months below the running peak. It is an episode when its lowest
+    level is <= (1 + dd) x that peak. The episode starts at the peak month and ends at the
+    earlier of the recovery month (the first back at the peak, included) and `max_after`
+    months after the trough (the spell's first lowest month), and at the last row when the
+    data end first. Episodes that share a row (a recovery month that is also the next peak)
+    merge. Defined from the benchmark alone; rows are those of `bench_level_m`, which the
+    caller aligns with C's calendar rows.
+    """
+    lv = np.asarray(bench_level_m, dtype=float)
+    if lv.ndim != 1 or len(lv) < 2 or not np.isfinite(lv).all() or (lv <= 0).any():
+        raise ValueError("bench_level_m: need a 1-D series of at least 2 finite levels > 0")
+    if not -1.0 < float(dd) < 0.0 or int(max_after) < 0:
+        raise ValueError(f"dd = {dd}, max_after = {max_after}: need -1 < dd < 0, max_after >= 0")
+    peak = np.maximum.accumulate(lv)
+    last = len(lv) - 1
+    out: list[tuple[int, int]] = []
+    for a, b in _runs(lv < peak):
+        trough = a + int(np.argmin(lv[a : b + 1]))
+        if lv[trough] > (1.0 + float(dd)) * peak[a]:
+            continue
+        end = min(b + 1, last, trough + int(max_after))
+        if out and a - 1 <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], end))
+        else:
+            out.append((a - 1, end))
+    return out
+
+
+def loeo(C: np.ndarray, episodes: list[tuple[int, int]]) -> np.ndarray:
+    """For each episode (start, end inclusive, rows of C), the mean of C without that
+    episode's rows, NaN rows ignored (per column when C is T x K). NaN when no finite row is
+    left. Returns one value per episode (len(episodes) x K for a 2-D C)."""
+    x = np.asarray(C, dtype=float)
+    if x.ndim not in (1, 2):
+        raise ValueError(f"C: {x.ndim} dimensions, expected T or T x K")
+    out = []
+    for s, e in episodes:
+        if not 0 <= int(s) <= int(e) < len(x):
+            raise ValueError(f"episode ({s}, {e}) is outside rows 0..{len(x) - 1}")
+        keep = np.ones(len(x), dtype=bool)
+        keep[int(s) : int(e) + 1] = False
+        rest = x[keep]
+        count = np.isfinite(rest).sum(axis=0)
+        total = np.where(np.isfinite(rest), rest, 0.0).sum(axis=0)
+        out.append(np.where(count > 0, total / np.maximum(count, 1), np.nan))
+    return np.array(out, dtype=float)
+
+
+def top2_block_share(C: np.ndarray, block: int) -> float:
+    """The sum of C in its two best calendar blocks over the sum of all of C (1-D).
+
+    Rows from the first to the last finite one split into non-overlapping `block`-row blocks
+    from that first row; the last block may be shorter and counts as a block; NaN rows inside
+    add nothing. One block gives 1. A total <= 0 has no gain to concentrate: +inf, so any
+    `share <= max_share` gate fails (and `share > max_share` holds). A share above 1 is
+    possible when other blocks lose."""
+    x = np.asarray(C, dtype=float)
+    block = int(block)
+    if x.ndim != 1 or block < 1:
+        raise ValueError(f"C: need 1-D (got {x.ndim}-D) and block >= 1 (got {block})")
+    live = np.flatnonzero(np.isfinite(x))
+    if not len(live):
+        raise ValueError("C has no finite value")
+    seg = np.nan_to_num(x[live[0] : live[-1] + 1], nan=0.0)
+    sums = np.add.reduceat(seg, np.arange(0, len(seg), block))
+    total = float(sums.sum())
+    if not total > 0.0:
+        return float("inf")
+    return float(np.sort(sums)[-2:].sum() / total)
