@@ -222,13 +222,44 @@ def test_output_pvalues_drop_rows_missing_in_any_column():
     np.testing.assert_array_equal(p_pad, p_core)
 
 
-def test_pw_entry_is_one_block_for_every_column():
+def _ar_columns(n: int, phis: tuple[float, ...], drift: float) -> np.ndarray:
     rng = np.random.default_rng(SEED)
-    C = rng.standard_normal((200, 3))
+    eps = rng.standard_normal((n, len(phis)))
+    x = np.zeros_like(eps)
+    for t in range(1, n):
+        x[t] = np.array(phis) * x[t - 1] + eps[t]
+    return drift + x
+
+
+def test_pw_entry_is_each_columns_own_block():
+    """Ruling R22: "pw" = max(Politis-White of that column, 3), reported per column."""
+    C = _ar_columns(300, (0.0, 0.6, 0.9), 0.0)
     out = st.output_bootstrap(C, ["pw", 12], 49, SEED)
-    pw = max(st.politis_white(C[:, k]) for k in range(3))
-    assert out.block[0] == pytest.approx(max(pw, 3.0))
-    assert out.block[1] == 12.0
+    assert out.block.shape == (3, 2)
+    want = [max(st.politis_white(C[:, k]), 3.0) for k in range(3)]
+    np.testing.assert_allclose(out.block[:, 0], want)
+    assert out.block[0, 0] == 3.0 and out.block[2, 0] > out.block[1, 0] > 3.0
+    np.testing.assert_array_equal(out.block[:, 1], 12.0)
+
+
+def test_pw_pvalue_does_not_depend_on_the_other_columns():
+    """Ruling R22: a column's p (and se, t, block) is the same alone or in a family."""
+    C = _ar_columns(300, (0.0, 0.0, 0.6, 0.9), 0.15)  # two columns share the floor block 3
+    blocks = ["pw", 12, 60]
+    family = st.output_bootstrap(C, blocks, 199, SEED)
+    assert ((family.p > 1 / 200) & (family.p < 1)).any()  # not all at the bounds
+    for k in range(C.shape[1]):
+        alone = st.output_bootstrap(C[:, [k]], blocks, 199, SEED)
+        for field in ("p", "se", "t", "block"):
+            np.testing.assert_array_equal(getattr(alone, field)[0], getattr(family, field)[k])
+
+
+def test_common_pw_block_is_the_largest_column_block():
+    """Joint procedures (StepM, SPA) take one block from the caller: max over columns."""
+    C = _ar_columns(300, (0.0, 0.6, 0.9), 0.0)
+    want = max(max(st.politis_white(C[:, k]), 3.0) for k in range(3))
+    assert st.common_pw_block(C) == pytest.approx(want)
+    assert st.common_pw_block(np.zeros((50, 2))) == 3.0
 
 
 # ---- cohort-block CI -------------------------------------------------------------------

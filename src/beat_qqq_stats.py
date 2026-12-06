@@ -7,7 +7,10 @@
 - `calendar_series`: the C series, the calendar-time mean of the live cohorts' monthly log
   active return with the fixed age weights w_j (the cash paid in by age j).
 - `output_bootstrap` / `output_pvalues`: one-sided p for mean(C) > 0 from a stationary
-  bootstrap of whole rows (Politis-Romano), recentred on the sample mean of the logs.
+  bootstrap (Politis-Romano), recentred on the sample mean of the logs; each column's p
+  depends on that column only ("pw" block per column, ruling R22).
+- `bootstrap_means` / `common_pw_block`: the resampling engine and the one block a joint
+  procedure (StepM, SPA) takes from its caller.
 - `cohort_block_ci`: approximate 90% CIs of E1 and E2 from circular blocks of cohorts, and
   `n_eff` = p(1 - p) / Var_boot(p) for p = P(beat).
 - `hac_se`: Newey-West / Hansen-Hodrick standard error of a mean, a cross-check only.
@@ -257,16 +260,20 @@ def bootstrap_means(
     X: np.ndarray, mean_block: float, B: int, rng: np.random.Generator
 ) -> np.ndarray:
     """Column means of B stationary-bootstrap resamples of the rows of X (T x K), the same
-    rows for every column: B x K. Counts each row's draws instead of gathering X[idx]."""
+    rows for every column: B x K. Counts each row's draws instead of gathering X[idx], and
+    takes each column on its own (a contiguous copy), so a column's means are bit-for-bit
+    the same whatever other columns X holds. Joint procedures pass one common block here."""
     x = np.asarray(X, dtype=float)
     T = x.shape[0]
-    out = np.empty((int(B), x.shape[1]))
+    cols = [np.ascontiguousarray(x[:, j]) for j in range(x.shape[1])]
+    out = np.empty((int(B), len(cols)))
     for lo in range(0, int(B), BOOT_CHUNK):
         n = min(BOOT_CHUNK, int(B) - lo)
         idx = _stationary_batch(n, T, float(mean_block), rng)
         flat = (np.arange(n)[:, None] * T + idx).ravel()
         counts = np.bincount(flat, minlength=n * T).reshape(n, T).astype(float)
-        out[lo : lo + n] = counts @ x / T
+        for j, col in enumerate(cols):
+            out[lo : lo + n, j] = counts @ col / T
     return out
 
 
@@ -321,8 +328,8 @@ def politis_white(x: np.ndarray) -> float:
 class OutputBoot:
     """`output_bootstrap` per column (K) and block-grid entry (G).
 
-    `p`, `se` (bootstrap SD of the mean), `t` (mean / se): K x G; `mean`: K; `block`: the
-    mean block length used per entry (G); `rows`: complete rows resampled.
+    `p`, `se` (bootstrap SD of the mean), `t` (mean / se), `block` (the mean block length
+    each column was resampled with): K x G; `mean`: K; `rows`: complete rows resampled.
     """
 
     p: np.ndarray
@@ -333,52 +340,73 @@ class OutputBoot:
     rows: int
 
 
-def _resolve_block(entry: float | str, x: np.ndarray) -> float:
-    """A grid entry as a mean block length. "pw" is max(Politis-White, 3) of each column and
-    the largest over the columns: the rows are resampled together, so one length serves all
-    (a column's "pw" p-value can therefore move with the family it is run in)."""
+def _pw_block(col: np.ndarray) -> float:
+    return max(PW_FLOOR, politis_white(col))
+
+
+def _block_lengths(entry: float | str, cols: Sequence[np.ndarray]) -> np.ndarray:
+    """A grid entry as one mean block length per column (ruling R22): "pw" is
+    max(Politis-White of that column, 3); a number is the same length for every column."""
     if isinstance(entry, str):
         if entry != PW_ENTRY:
             raise ValueError(f"block grid entry {entry!r}: a number or {PW_ENTRY!r}")
-        pw = [politis_white(x[:, k]) for k in range(x.shape[1])]
-        return max([PW_FLOOR, *pw])
+        return np.array([_pw_block(c) for c in cols], dtype=float)
     length = float(entry)
     if not (np.isfinite(length) and length >= 1.0):
         raise ValueError(f"block length {entry}: must be >= 1")
-    return length
+    return np.full(len(cols), length)
+
+
+def common_pw_block(C: np.ndarray) -> float:
+    """One block for a joint procedure (StepM, SPA): the largest per-column "pw" block,
+    max over columns of max(Politis-White, 3), on the rows complete in every column. Pass it
+    to `bootstrap_means`, or as a numeric grid entry to `output_bootstrap`."""
+    x = _complete_rows(C)
+    cols = [np.ascontiguousarray(x[:, j]) for j in range(x.shape[1])]
+    return max([PW_FLOOR, *(_pw_block(c) for c in cols)])
+
+
+def _one_sided(bm: np.ndarray, m: float, B: int) -> tuple[float, float, float]:
+    """p, se, t of one column from its bootstrap means (recentred on m); a zero SD gives
+    (1, 0, 0)."""
+    sd = float(bm.std(ddof=1))
+    if not sd > 0:
+        return 1.0, 0.0, 0.0
+    return (1.0 + float(np.sum(bm - m >= m))) / (B + 1.0), sd, m / sd
 
 
 def output_bootstrap(C: np.ndarray, blocks: Sequence[float | str], B: int, seed: int) -> OutputBoot:
     """One-sided bootstrap test of H0: mean(C_k) <= 0 for each column of C (T x K, or T).
 
-    Rows NaN in any column are dropped from every column. For each grid entry g, B
-    stationary-bootstrap resamples of whole rows (generator `SeedSequence(seed).spawn(G)[g]`)
-    give the means m*_b; recentred on the sample mean m:
+    Rows NaN in any column are dropped from every column (the configs share their starts,
+    so the pattern is the same in every column). Each column is resampled with its own block
+    length for each grid entry g ("pw" = max(Politis-White of that column, 3), ruling R22):
+    B stationary-bootstrap resamples of its rows from a fresh generator
+    `SeedSequence(seed).spawn(G)[g]` give the means m*_b; recentred on the sample mean m:
         p = (1 + #{b: m*_b - m >= m}) / (B + 1),
     the same ordering as the studentized t*_b = (m*_b - m) / se, se = SD of m*_b.
+    Columns with the same length draw the same rows (the numeric entries resample whole rows
+    across columns), and a column's p, se, t and block are the same alone or in any family.
     A column with no variance (range <= ZERO_VAR_TOL, e.g. a benchmark twin with C == 0)
     gets p = 1, se = 0 and t = 0, never NaN (Review Focus 4).
     """
     if int(B) < 2:
         raise ValueError(f"B = {B}: need at least 2 draws")
     x = _complete_rows(C)
-    k, g_n = x.shape[1], len(blocks)
-    mean = x.mean(axis=0)
-    live = (x.max(axis=0) - x.min(axis=0)) > ZERO_VAR_TOL
-    p, se, t = np.ones((k, g_n)), np.zeros((k, g_n)), np.zeros((k, g_n))
-    length = np.array([_resolve_block(b, x) for b in blocks], dtype=float)
+    cols = [np.ascontiguousarray(x[:, j]) for j in range(x.shape[1])]
+    k, g_n = len(cols), len(blocks)
+    mean = np.array([c.mean() for c in cols])
+    live = np.array([np.ptp(c) > ZERO_VAR_TOL for c in cols], dtype=bool)
+    p, se, t, length = (np.zeros((k, g_n)) for _ in range(4))
+    p[:] = 1.0
     for g, seq in enumerate(np.random.SeedSequence(int(seed)).spawn(g_n)):
-        if not live.any():
-            break
-        bm = bootstrap_means(x[:, live], length[g], int(B), np.random.default_rng(seq))
-        m = mean[live]
-        sd = bm.std(axis=0, ddof=1)
-        ok = sd > 0
-        hits = (bm - m >= m).sum(axis=0)
-        cols = np.flatnonzero(live)
-        p[cols, g] = np.where(ok, (1.0 + hits) / (int(B) + 1.0), 1.0)
-        se[cols, g] = np.where(ok, sd, 0.0)
-        t[cols, g] = np.divide(m, sd, out=np.zeros_like(m), where=ok)
+        length[:, g] = _block_lengths(blocks[g], cols)
+        for block in np.unique(length[live, g]):
+            group = np.flatnonzero(live & (length[:, g] == block))
+            bm = bootstrap_means(x[:, group], block, int(B), np.random.default_rng(seq))
+            for i, j in enumerate(group):
+                bm_j = np.ascontiguousarray(bm[:, i])
+                p[j, g], se[j, g], t[j, g] = _one_sided(bm_j, float(mean[j]), int(B))
     return OutputBoot(p, se, t, mean, length, len(x))
 
 
