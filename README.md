@@ -62,6 +62,12 @@ the analyst's / Claude's job, done from the tables the code produces.
 | `src/dolthub.py` | the only DoltHub client: weekly snapshots of analyst consensus (sales, EPS) for a list of tickers, chunked, retried and cached on disk in `data/.cache/dolthub/` |
 | `src/consensus_test.py` | `make consensus-test`: each fund's past holdings (N-PORT) against the consensus revenue growth and EPS revisions of those holdings from DoltHub snapshots (from 2021-05), next to trailing growth, on the same fund-days → `data/consensus_test.md`. Locked verdict rule |
 | `src/rating_test.py` | `make rating-test`: each fund's past holdings (N-PORT) against the change in analysts' ratings of those holdings over about three months (FMP monthly counts, from 2019-05; the pack's `fmp_rec_chg_3m_wt`) and forward 1m / 3m / 6m / 12m returns → `data/rating_test.md`. Locked verdict rule |
+| `src/kfrench.py` | point-in-time Ken French Data Library zip downloader + CSV parser (10/49 industries, 6 Size×B/M, F-F factors, daily/monthly/ex-div/firms/size, SHA-256 vintage pinning) |
+| `src/beat_qqq_data.py` | data gate, QQQ/NDX/IXIC benchmark splice, and daily/monthly return panels for `make beat-qqq-test` (Part A Ken French design/confirm beds, Part B U1/U2/named ETF beds + MEM/DRAM proxies + FRED DEXTHUS) |
+| `src/beat_qqq_sim.py` | daily mark-to-market lump+monthly DCA simulator (`20:80` / `50:50`, fixed `m=60`/`84` and flexible Yr 5–7 exit), path pain metrics, closure, contribution shock, THB, and abandonment engines |
+| `src/beat_qqq_rules.py` | 43 pre-registered point-in-time portfolio procedure families (`A01`–`A18` + variants) plus `A00` QQQ reference and descriptive Part B named hypotheses `H1`–`H4` |
+| `src/beat_qqq_stats.py` | block-bootstrap inference (`pw`/`12`/`24`/`60m`), White/Hansen SPA, Romano-Wolf StepM, CSCV PBO, Deflated Sharpe Ratio, HAC cross-checks, circular cohort-block & whole-month input bootstrap, placebo, and effective sample size (`n_eff`) |
+| `src/beat_qqq_test.py` | `make beat-qqq-test`: locked 3-stage procedure test (`--stage design\|confirm\|etf`) against QQQ → `data/beat_qqq_test_<stage>.{md,csv}` + `analysis/beat_qqq_trials.csv`. Never ranks today's funds or emits target weights |
 | `src/openfigi.py` | CUSIP → US ticker through OpenFIGI's free mapping API, cached; what turns a filing's holdings into symbols |
 | `src/analyst_trends.py` | change in analysts' ratings on each fund's holdings over about three months (Finnhub, free key) → `analyst_trends.csv` in the pack |
 | `src/fmp.py` | the only FMP REST client (paid Starter, `FMP_API_KEY`): cached, a 402 never retried, US listings only. Feeds `fmp_ratings.csv` (analyst rating history per fund) and the `fmp_*` / `*_fill_*` TTM columns in `constituents.csv` / `fundamentals.csv` |
@@ -108,6 +114,7 @@ make app                                          # Streamlit dashboard: holding
 make outcomes                                     # what every recorded pick (picks.json) did since -> data/outcomes.*
 make signal-test                                  # which pack facts ranked forward returns on this watchlist
 make leverage-test                                # RAM-style leveraged sleeve: locked rules vs holding the core
+make beat-qqq-test ARGS="--stage design"          # locked 43-procedure test vs QQQ (design|confirm|etf)
 make rule-replay                                  # what the sell-below-SMA200 rule did on each fund vs holding it
 make review                                       # THE portfolio page: sell / hold / add / wait per position, by your rules
 make holdings                                     # risk of the current holdings mix (vol, risk share, drawdown)
