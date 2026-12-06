@@ -17,6 +17,7 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
+import dashboard_guide as dg
 import outcomes as oc
 from digest import column_help, is_pct_col
 
@@ -511,13 +512,25 @@ def status_tone(val: object) -> str:
     return "neutral"
 
 
+def is_thai_mode() -> bool:
+    """True when the user is viewing Plain-Thai mode (default)."""
+    return str(st.session_state.get("ui_lang", "ไทย (เข้าใจง่าย)")).startswith("ไทย")
+
+
 def render_page_header(
     workspace: str,
     title: str,
     subtitle: str,
     badges: list[tuple[str, str]] | None = None,
+    *,
+    page_key: str | None = None,
 ) -> None:
-    """Editorial page header with eyebrow, title, subtitle, and status pills."""
+    """Editorial page header with eyebrow, title, subtitle, status pills, and optional Thai guide."""
+    thai = is_thai_mode()
+    if thai and page_key and page_key in dg.PAGE_GUIDES_TH:
+        guide = dg.PAGE_GUIDES_TH[page_key]
+        title = guide["title"]
+        subtitle = guide["subtitle"]
     badge_html = "".join(pill_html(lbl, tone) for lbl, tone in (badges or []))
     st.markdown(
         f"""
@@ -532,6 +545,8 @@ def render_page_header(
         """,
         unsafe_allow_html=True,
     )
+    if page_key:
+        dg.render_reading_guide(page_key, thai)
 
 
 def kv_row_html(key: str, value: str) -> str:
@@ -582,7 +597,10 @@ def shown(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def extra_help(col: str) -> str | None:
+def extra_help(col: str, *, thai: bool | None = None) -> str | None:
+    use_th = is_thai_mode() if thai is None else thai
+    if use_th and col in dg.COLUMN_HELP_TH:
+        return dg.COLUMN_HELP_TH[col]
     return (
         column_help(col)
         or oc.OUTCOME_LEGEND.get(col)
@@ -592,8 +610,11 @@ def extra_help(col: str) -> str | None:
     )
 
 
-def column_label(col: str) -> str:
-    """Clean human-readable label for table headers."""
+def column_label(col: str, *, thai: bool | None = None) -> str:
+    """Clean human-readable label for table headers (Plain Thai or concise English)."""
+    use_th = is_thai_mode() if thai is None else thai
+    if use_th and col in dg.COLUMN_LABELS_TH:
+        return dg.COLUMN_LABELS_TH[col]
     return COLUMN_LABELS.get(col, col)
 
 

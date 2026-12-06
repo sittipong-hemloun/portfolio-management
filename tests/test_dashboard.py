@@ -17,7 +17,7 @@ _APP = Path(__file__).resolve().parent.parent / "src" / "dashboard.py"
 _WORKSPACES = {
     "Daily Ops": ["Portfolio", "Pillar Health", "Review", "Watch", "EDCA"],
     "Evidence Pack": ["Fundamentals", "ETF Facts", "Macro", "History", "Pack Reports"],
-    "Research & Track": ["Beat-QQQ Lab", "Outcomes"],
+    "Research & Track": ["Beat-QQQ Lab", "Outcomes", "Glossary"],
 }
 
 pytestmark = pytest.mark.skipif(not runs.list_runs(), reason="no evidence pack in analysis/runs")
@@ -28,8 +28,8 @@ def _boot() -> AppTest:
 
 
 def _nav(at: AppTest, workspace: str, page: str) -> AppTest:
-    at.sidebar.radio[0].set_value(workspace).run()
-    at.sidebar.radio[1].set_value(page).run()
+    at.sidebar.radio[1].set_value(workspace).run()
+    at.sidebar.radio[2].set_value(page).run()
     return at
 
 
@@ -44,42 +44,56 @@ def test_renders_without_exception(app):
 
 def test_sidebar_workspaces_and_all_pages_render():
     at = _boot()
-    assert list(at.sidebar.radio[0].options) == list(_WORKSPACES.keys())
+    assert list(at.sidebar.radio[0].options) == ["ไทย (เข้าใจง่าย)", "English (Tech)"]
+    assert list(at.sidebar.radio[1].options) == ["ดูแลพอร์ต", "ข้อมูลตลาด", "วิจัย & ศัพท์"]
     for ws, pages in _WORKSPACES.items():
-        at.sidebar.radio[0].set_value(ws).run()
-        assert list(at.sidebar.radio[1].options) == pages
+        at.sidebar.radio[1].set_value(ws).run()
+        assert len(at.sidebar.radio[2].options) == len(pages)
         for page in pages:
-            at.sidebar.radio[1].set_value(page).run()
+            at.sidebar.radio[2].set_value(page).run()
             assert not at.exception, (ws, page, [e.value for e in at.exception])
+    at.sidebar.radio[0].set_value("English (Tech)").run()
+    assert list(at.sidebar.radio[1].options) == list(_WORKSPACES.keys())
 
 
-def test_ops_and_research_page_headers():
+def test_ops_and_research_page_headers_thai_and_english():
     at = _boot()
-    expected = [
-        ("Daily Ops", "Portfolio", "Portfolio &amp; Risk"),
-        ("Daily Ops", "Pillar Health", "Multi-Pillar Health &amp; Kill-Switch"),
-        ("Daily Ops", "Review", "Portfolio Review"),
-        ("Daily Ops", "Watch", "Watch Conditions &amp; Alerts"),
-        ("Daily Ops", "EDCA", "Enhanced Dollar-Cost Averaging (EDCA)"),
-        ("Research & Track", "Beat-QQQ Lab", "Beat-QQQ Research Lab"),
-        ("Research & Track", "Outcomes", "Recorded Pick Outcomes"),
+    thai_expected = [
+        ("Daily Ops", "Portfolio", "ภาพรวมพอร์ตและความเสี่ยง"),
+        ("Daily Ops", "Pillar Health", "ตรวจสุขภาพกองทุน (Kill-Switch)"),
+        ("Daily Ops", "Review", "เช็กกฎพอร์ตประจำรอบ"),
+        ("Daily Ops", "Watch", "แจ้งเตือนระดับราคา"),
+        ("Daily Ops", "EDCA", "แผนออมรายเดือน (EDCA)"),
+        ("Research & Track", "Beat-QQQ Lab", "ห้องทดลองกลยุทธ์เทียบ QQQ"),
+        ("Research & Track", "Outcomes", "ตรวจผลลัพธ์ที่ผ่านมา"),
+        ("Research & Track", "Glossary", "พจนานุกรมคำศัพท์ฉบับเข้าใจง่าย"),
     ]
-    for ws, page, heading in expected:
+    for ws, page, heading in thai_expected:
         _nav(at, ws, page)
         md_blob = "\n".join(m.value for m in at.markdown)
         assert heading in md_blob, (page, heading)
 
+    # Switch to English (Tech) mode and verify header updates cleanly
+    at.sidebar.radio[0].set_value("English (Tech)").run()
+    _nav(at, "Daily Ops", "Portfolio")
+    assert "Portfolio &amp; Risk" in "\n".join(m.value for m in at.markdown)
 
-def test_design_system_helpers():
+
+def test_design_system_and_plain_thai_helpers():
     import dashboard_common as dc
+    import dashboard_guide as dg
 
-    assert dc.column_label("est_rev_growth_1y_lookthru") == "1Y Est Rev (LT)"
-    assert dc.column_label("unknown_col") == "unknown_col"
+    assert dc.column_label("est_rev_growth_1y_lookthru", thai=False) == "1Y Est Rev (LT)"
+    assert dc.column_label("est_rev_growth_1y_lookthru", thai=True) == "คาดการณ์รายได้โต 1 ปี"
+    assert dc.column_label("unknown_col", thai=False) == "unknown_col"
     assert dc.status_tone("RED") == "danger"
     assert dc.status_tone("YELLOW") == "warn"
     assert dc.status_tone("OK") == "ok"
     assert dc.status_tone("FROZEN") == "info"
     assert "&lt;script&gt;" in dc.pill_html("<script>", "danger")
+    assert "ขนาดกองทุนเล็กมาก" in dg.explain_pillar_flags_th("tiny_aum ($4M < $100M)")
+    assert "เส้นค่าเฉลี่ย 200 วัน" in dg.explain_review_why_th("frozen, gate_fail_trend")
+    assert len(dg.GLOSSARY_ITEMS) >= 20
 
 
 def test_portfolio_metrics_come_from_holdings_yaml(app):

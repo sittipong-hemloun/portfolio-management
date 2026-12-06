@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import html
+import importlib
 import json
 import sys
 from datetime import date
@@ -28,7 +29,29 @@ import yaml  # noqa: E402
 import yfinance as yf  # noqa: E402
 
 import dashboard_common as dc  # noqa: E402
+import dashboard_guide as dg  # noqa: E402
 import dashboard_research as dr  # noqa: E402
+
+
+def _reload_if_stale() -> None:
+    """Reload sibling dashboard modules when edited while Streamlit is running."""
+    mtimes: dict[str, float] = st.session_state.setdefault("_helper_mtimes", {})
+    changed = False
+    for mod in (dg, dc, dr):
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        mtime = Path(mod_file).stat().st_mtime
+        if mtimes.get(mod.__name__) not in (None, mtime):
+            changed = True
+        mtimes[mod.__name__] = mtime
+    if changed or not hasattr(dc, "is_thai_mode"):
+        importlib.reload(dg)
+        importlib.reload(dc)
+        importlib.reload(dr)
+
+
+_reload_if_stale()
 import edca as ed  # noqa: E402
 import holdings as hd  # noqa: E402
 import outcomes as oc  # noqa: E402
@@ -76,7 +99,29 @@ _IDENTITY = {"name", "sub_sector", "group", "benchmark", "quote_date", "error", 
 WORKSPACES: dict[str, list[str]] = {
     "Daily Ops": ["Portfolio", "Pillar Health", "Review", "Watch", "EDCA"],
     "Evidence Pack": ["Fundamentals", "ETF Facts", "Macro", "History", "Pack Reports"],
-    "Research & Track": ["Beat-QQQ Lab", "Outcomes"],
+    "Research & Track": ["Beat-QQQ Lab", "Outcomes", "Glossary"],
+}
+
+_WORKSPACE_LABELS_TH: dict[str, str] = {
+    "Daily Ops": "ดูแลพอร์ต",
+    "Evidence Pack": "ข้อมูลตลาด",
+    "Research & Track": "วิจัย & ศัพท์",
+}
+
+_PAGE_LABELS_TH: dict[str, str] = {
+    "Portfolio": "ภาพรวมพอร์ต",
+    "Pillar Health": "ตรวจสุขภาพกองทุน",
+    "Review": "เช็กกฎพอร์ต",
+    "Watch": "แจ้งเตือนราคา",
+    "EDCA": "ออมรายเดือน (EDCA)",
+    "Fundamentals": "พื้นฐานธุรกิจ",
+    "ETF Facts": "ราคาและแนวโน้ม",
+    "Macro": "ภาพรวมเศรษฐกิจ",
+    "History": "กราฟย้อนหลัง",
+    "Pack Reports": "รายงานฉบับเต็ม",
+    "Beat-QQQ Lab": "ห้องทดลองเทียบ QQQ",
+    "Outcomes": "ตรวจผลลัพธ์ที่ผ่านมา",
+    "Glossary": "พจนานุกรมคำศัพท์",
 }
 
 
@@ -280,17 +325,38 @@ def _sidebar(run_dates: list[str]) -> tuple[rn.Run, str]:
         unsafe_allow_html=True,
     )
 
-    st.sidebar.markdown('<div class="pf-section-label">Workspace</div>', unsafe_allow_html=True)
+    st.sidebar.markdown(
+        '<div class="pf-section-label">ภาษา / Display</div>', unsafe_allow_html=True
+    )
+    st.sidebar.radio(
+        "Display language",
+        ["ไทย (เข้าใจง่าย)", "English (Tech)"],
+        index=0,
+        horizontal=True,
+        key="ui_lang",
+        label_visibility="collapsed",
+    )
+    thai = dc.is_thai_mode()
+
+    st.sidebar.markdown(
+        f'<div class="pf-section-label">{"หมวดเมนู" if thai else "Workspace"}</div>',
+        unsafe_allow_html=True,
+    )
     workspace = st.sidebar.radio(
         "Workspace",
         list(WORKSPACES.keys()),
         horizontal=True,
+        format_func=lambda k: _WORKSPACE_LABELS_TH[k] if thai else k,
         label_visibility="collapsed",
     )
-    st.sidebar.markdown('<div class="pf-section-label">Pages</div>', unsafe_allow_html=True)
+    st.sidebar.markdown(
+        f'<div class="pf-section-label">{"เลือกหน้า" if thai else "Pages"}</div>',
+        unsafe_allow_html=True,
+    )
     page = st.sidebar.radio(
         "Page",
         WORKSPACES[workspace],
+        format_func=lambda k: _PAGE_LABELS_TH[k] if thai else k,
         label_visibility="collapsed",
     )
 
@@ -379,6 +445,51 @@ def _build_held_status_strip(tickers: list[str], run: rn.Run) -> pd.DataFrame:
     return pd.DataFrame(records).set_index("ticker")
 
 
+def _render_plain_thai_portfolio_summary(
+    broker: pd.DataFrame,
+    value: float,
+    pnl_pct: float,
+    acct: dict[str, Any],
+) -> None:
+    """One-card plain-Thai factual digest of the current portfolio & alerts (no advice)."""
+    top_tk = str(broker["weight_pct"].idxmax())
+    top_w = float(broker.loc[top_tk, "weight_pct"])
+    pillar_df = dr.load_default_pillar_df()
+    p_summ = dr.pillar_status_summary(pillar_df)
+    watch_df = _watch_doc().get("df", pd.DataFrame())
+    n_trig = (
+        int(watch_df["met_latest"].astype(bool).sum())
+        if not watch_df.empty and "met_latest" in watch_df.columns
+        else 0
+    )
+
+    thb_txt = f" (ประมาณ {acct['value_thb']:,.0f} บาท)" if "value_thb" in acct else ""
+    parts = [
+        f"ตอนนี้พอร์ตถือทั้งหมด **{len(broker)} กองทุน** มูลค่ารวม **${value:,.2f}**{thb_txt} "
+        f"(กำไร/ขาดทุนยังไม่รับรู้ **{pnl_pct:+.1f}%**) โดยกระจุกตัวมากสุดที่ **{top_tk} ({top_w:.1f}%)**"
+    ]
+    if not pillar_df.empty:
+        reds = [r["ticker"] for r in p_summ["reds"]]
+        yels = [y["ticker"] for y in p_summ["yellows"]]
+        health_bits = []
+        if reds:
+            health_bits.append(f"สัญญาณอันตราย RED: **{', '.join(reds)}**")
+        if yels:
+            health_bits.append(f"เฝ้าระวัง YELLOW: **{', '.join(yels)}**")
+        if not health_bits:
+            health_bits.append("ทุกกองสถานะปกติ (OK)")
+        parts.append("ผลตรวจสุขภาพกองทุนล่าสุด: " + " · ".join(health_bits))
+    if not watch_df.empty:
+        parts.append(
+            f"แจ้งเตือนราคา: เข้าเงื่อนไขแล้ว **{n_trig}** จาก {len(watch_df)} รายการ "
+            "(ดูคำอธิบายศัพท์ทั้งหมดได้ที่เมนู **วิจัย & ศัพท์ → พจนานุกรมคำศัพท์**)"
+        )
+    with st.container(border=True):
+        st.markdown("**สรุปภาพรวมแบบอ่านง่าย**")
+        for line in parts:
+            st.markdown(f"- {line}")
+
+
 def _tab_portfolio(run: rn.Run) -> None:
     doc = _holdings_doc()
     broker = hd.positions_frame(doc)
@@ -400,6 +511,7 @@ def _tab_portfolio(run: rn.Run) -> None:
             (f"Snapshot {str(doc.get('as_of', '?'))[:10]}", "neutral"),
             (f"Pack {run.date}", "info"),
         ],
+        page_key="Portfolio",
     )
 
     # Hero KPI strip
@@ -415,8 +527,13 @@ def _tab_portfolio(run: rn.Run) -> None:
     with k4, st.container(border=True):
         st.metric("Positions", str(len(broker)))
 
+    if dc.is_thai_mode() and not broker.empty:
+        _render_plain_thai_portfolio_summary(broker, value, pnl_pct, acct)
+
     tab_over, tab_facts, tab_live = st.tabs(
-        ["Overview & Diagnostics", "Held ETF Facts", "Live Price & 2Y Risk"]
+        ["ภาพรวม & สัญญาณเตือน", "ข้อมูลราคาของกองที่ถือ", "เช็กราคาล่าสุด & ความเสี่ยง 2 ปี"]
+        if dc.is_thai_mode()
+        else ["Overview & Diagnostics", "Held ETF Facts", "Live Price & 2Y Risk"]
     )
 
     with tab_over:
@@ -629,6 +746,7 @@ def _tab_fundamentals(run: rn.Run) -> None:
             (f"Pack {run.date}", "info"),
             (", ".join(methods) or "unknown", "neutral"),
         ],
+        page_key="Fundamentals",
     )
 
     extra_parts = [fund]
@@ -709,6 +827,7 @@ def _tab_facts(run: rn.Run) -> None:
         "ETF Price, Trend & Momentum",
         "Watchlist return horizons, moving-average trend gates, volatility, liquidity, and RRG coordinates.",
         badges=[(f"Pack {run.date}", "info")],
+        page_key="ETF Facts",
     )
     if run.facts is None:
         st.info(f"The {run.date} pack has no facts.csv.")
@@ -782,11 +901,13 @@ def _macro_proxy_row(macro_df: pd.DataFrame, proxy: str) -> pd.Series | None:
 
 
 def _tab_macro(run: rn.Run) -> None:
+    thai = dc.is_thai_mode()
     dc.render_page_header(
         "Evidence Pack",
         "Macro Environment & Spreads",
         "Rates, credit stress, volatility, and real-economy proxies. Spreads are plain subtraction.",
         badges=[(f"Pack {run.date}", "info")],
+        page_key="Macro",
     )
     if run.macro is None:
         st.info(f"The {run.date} pack has no macro.csv.")
@@ -820,31 +941,60 @@ def _tab_macro(run: rn.Run) -> None:
     # 3 distinct category cards side-by-side for 3-second macro scanning
     g1, g2, g3 = st.columns(3)
     with g1, st.container(border=True):
-        st.markdown("**Rates & Yield Curve**")
+        st.markdown("**ดอกเบี้ยและต้นทุนเงิน**" if thai else "**Rates & Yield Curve**")
+        if thai:
+            st.caption("ดอกเบี้ยยิ่งสูง หุ้นกลุ่มเติบโตมักถูกกดดัน")
         c1, c2 = st.columns(2)
-        _card_metric(c1, "US 10Y", proxy="^TNX", fmt="{:.2f}%")
-        _card_metric(c2, "Real 10Y", ratio_key="real_10y_yield", fmt="{:.2f}%")
+        _card_metric(c1, "พันธบัตร 10 ปี" if thai else "US 10Y", proxy="^TNX", fmt="{:.2f}%")
+        _card_metric(
+            c2,
+            "ดอกเบี้ยแท้จริง 10 ปี" if thai else "Real 10Y",
+            ratio_key="real_10y_yield",
+            fmt="{:.2f}%",
+        )
         c3, c4 = st.columns(2)
-        _card_metric(c3, "10Y − 13W", ratio_key="10y_minus_13w_bp", fmt="{:+.0f} bp")
-        _card_metric(c4, "Fed Funds", proxy="DFF", fmt="{:.2f}%")
+        _card_metric(
+            c3,
+            "ส่วนต่าง 10Y−13W" if thai else "10Y − 13W",
+            ratio_key="10y_minus_13w_bp",
+            fmt="{:+.0f} bp",
+        )
+        _card_metric(c4, "ดอกเบี้ย Fed" if thai else "Fed Funds", proxy="DFF", fmt="{:.2f}%")
 
     with g2, st.container(border=True):
-        st.markdown("**Volatility & Credit**")
+        st.markdown("**ความกลัวและตลาดสินเชื่อ**" if thai else "**Volatility & Credit**")
+        if thai:
+            st.caption("VIX < 20 ตลาดสงบ · HY OAS พุ่งสูง = กังวลหนี้เสีย")
         c1, c2 = st.columns(2)
-        _card_metric(c1, "VIX", proxy="^VIX", fmt="{:.2f}")
-        _card_metric(c2, "HY OAS", ratio_key="hy_oas_bp", fmt="{:.0f} bp")
+        _card_metric(c1, "ดัชนีความกลัว (VIX)" if thai else "VIX", proxy="^VIX", fmt="{:.2f}")
+        _card_metric(
+            c2, "ส่วนต่างหุ้นกู้เสี่ยงสูง" if thai else "HY OAS", ratio_key="hy_oas_bp", fmt="{:.0f} bp"
+        )
         c3, c4 = st.columns(2)
-        _card_metric(c3, "Stress (STLFSI4)", proxy="STLFSI4", fmt="{:+.2f}")
+        _card_metric(
+            c3, "ความเครียดการเงิน" if thai else "Stress (STLFSI4)", proxy="STLFSI4", fmt="{:+.2f}"
+        )
         _card_metric(c4, "HYG / LQD (1m)", ratio_key="hyg_lqd_chg_1m", fmt="{:+.2%}")
 
     with g3, st.container(border=True):
-        st.markdown("**Dollar & Commodities**")
+        st.markdown("**ดอลลาร์และสินค้าโภคภัณฑ์**" if thai else "**Dollar & Commodities**")
+        if thai:
+            st.caption("DXY = ความแข็งดอลลาร์ · Copper/Gold ขึ้น = เศรษฐกิจคึกคัก")
         c1, c2 = st.columns(2)
-        _card_metric(c1, "US Dollar (DXY)", proxy="DX-Y.NYB", fmt="{:.2f}")
-        _card_metric(c2, "Copper / Gold (1m)", ratio_key="copper_gold_chg_1m", fmt="{:+.1%}")
+        _card_metric(
+            c1, "ดอลลาร์ (DXY)" if thai else "US Dollar (DXY)", proxy="DX-Y.NYB", fmt="{:.2f}"
+        )
+        _card_metric(
+            c2,
+            "ทองแดง/ทองคำ (1m)" if thai else "Copper / Gold (1m)",
+            ratio_key="copper_gold_chg_1m",
+            fmt="{:+.1%}",
+        )
         c3, c4 = st.columns(2)
-        _card_metric(c3, "Gold", proxy="GC=F", fmt="${:,.0f}", delta_fmt="{:+,.0f} (1m)")
-        _card_metric(c4, "WTI Crude", proxy="CL=F", fmt="${:.2f}")
+        _card_metric(
+            c3, "ทองคำ" if thai else "Gold", proxy="GC=F", fmt="${:,.0f}", delta_fmt="{:+,.0f} (1m)"
+        )
+        _card_metric(c4, "น้ำมัน WTI" if thai else "WTI Crude", proxy="CL=F", fmt="${:.2f}")
 
     tab_all, tab_ratios = st.tabs(["All Macro Proxies", "Derived Spreads & Ratios"])
     with tab_all, st.container(border=True):
@@ -865,6 +1015,7 @@ def _tab_history(run: rn.Run) -> None:
         "Historical Series",
         "Track price/trend metrics across live runs or fundamental drift across runs + weekly snapshots.",
         badges=[(f"Latest {run.date}", "info")],
+        page_key="History",
     )
 
     held_all = list(hd.positions_frame(_holdings_doc()).index)
@@ -968,6 +1119,7 @@ def _tab_reports(run: rn.Run) -> None:
         "Pack Reports & Price Prior",
         "Written briefs and deterministic digests attached to the selected evidence pack.",
         badges=[(f"Pack {run.date}", "info"), (f"{len(reports)} docs", "neutral")],
+        page_key="Pack Reports",
     )
     if run.prior is not None and not run.prior.empty:
         with st.expander("Price-history prior table (prior.csv)", expanded=False):
@@ -989,9 +1141,13 @@ def _tab_reports(run: rn.Run) -> None:
 
 # ---------------------------------------------------------------- Ops pages (Review, Watch, EDCA)
 def _render_review_card(ticker: str, r: dict[str, Any]) -> None:
+    thai = dc.is_thai_mode()
     action = str(r.get("action", "—")).upper()
     tone = dc.status_tone(action)
+    action_label = dg.explain_action_label(action, thai)
     weight = str(r.get("weight", "") or "")
+    why_raw = r.get("why")
+    why_txt = dg.explain_review_why_th(str(why_raw)) if (thai and why_raw) else why_raw
     with st.container(border=True):
         st.markdown(
             f'<div style="display:flex;justify-content:space-between;align-items:center;'
@@ -1004,22 +1160,22 @@ def _render_review_card(ticker: str, r: dict[str, Any]) -> None:
                 if weight
                 else ""
             )
-            + f"</div>{dc.pill_html(action, tone)}</div>",
+            + f"</div>{dc.pill_html(action_label, tone)}</div>",
             unsafe_allow_html=True,
         )
         fields = [
-            ("Why", r.get("why")),
-            ("Flip to pass", r.get("flip")),
-            ("If unfrozen", r.get("if_unfrozen")),
-            ("Gate record", r.get("gate_record")),
-            ("Exit rule", r.get("exit")),
-            ("Prior tercile", r.get("prior")),
-            ("Replace with", r.get("replace_with")),
+            ("สาเหตุ" if thai else "Why", why_txt),
+            ("เงื่อนไขผ่านเกณฑ์" if thai else "Flip to pass", r.get("flip")),
+            ("หากปลดพัก" if thai else "If unfrozen", r.get("if_unfrozen")),
+            ("สถิติกฎในอดีต" if thai else "Gate record", r.get("gate_record")),
+            ("เกณฑ์จุดออก" if thai else "Exit rule", r.get("exit")),
+            ("อันดับโมเมนตัม" if thai else "Prior tercile", r.get("prior")),
+            ("ตัวแทนที่ผ่านเกณฑ์" if thai else "Replace with", r.get("replace_with")),
         ]
         rows_html = [
             dc.kv_row_html(k, str(v))
             for k, v in fields
-            if v is not None and str(v).strip() not in ("", "none")
+            if v is not None and str(v).strip() not in ("", "none", "no_exit_rule")
         ]
         if rows_html:
             st.markdown("".join(rows_html), unsafe_allow_html=True)
@@ -1042,6 +1198,7 @@ def _tab_review(run: rn.Run) -> None:
             (f"Price {price_date}", "neutral"),
             (f"Pack {pack_date}", "info"),
         ],
+        page_key="Review",
     )
     if not decisions and not md_text:
         st.info(
@@ -1167,6 +1324,7 @@ def _tab_watch(run: rn.Run) -> None:
             "Owner-defined price and breadth thresholds from `config/watch.yaml`, checked against "
             "completed closes. Facts only.",
             badges=badges,
+            page_key="Watch",
         )
 
         c1, c2, c3, c4 = st.columns(4)
@@ -1271,6 +1429,7 @@ def _tab_edca(run: rn.Run) -> None:
         "Enhanced Dollar-Cost Averaging (EDCA)",
         "Monthly Dunham-Friesen step rule plus take-profit / buy-back reserve from `config/edca.yaml`.",
         badges=[status_badge, (f"on_blocked: {blocked_mode}", "info")],
+        page_key="EDCA",
     )
 
     if not cfg and ledger.empty and not md_text:
@@ -1414,6 +1573,7 @@ def _tab_outcomes(run: rn.Run) -> None:
         "Realised returns, benchmark spreads, level breaches, and probability calibration from "
         "`analysis/runs/*/picks.json`. Measurements only — no grades.",
         badges=[(f"{len(df)} records", "neutral")] if not df.empty else None,
+        page_key="Outcomes",
     )
 
     if df.empty and not md_text:
@@ -1583,6 +1743,7 @@ def main() -> None:
         "Pack Reports": lambda: _tab_reports(run),
         "Beat-QQQ Lab": dr.render_research_lab,
         "Outcomes": lambda: _tab_outcomes(run),
+        "Glossary": lambda: dg.render_glossary_page(dc.render_page_header, dc.pill_html),
     }
     routes[page]()
 

@@ -17,6 +17,7 @@ import pandas as pd
 import streamlit as st
 
 import dashboard_common as dc
+import dashboard_guide as dg
 
 _PILLAR_SUMMARY_COLS = [
     "status",
@@ -224,45 +225,62 @@ def _fmt_compact_usd(val: Any) -> str:
 
 
 def _render_pillar_card(ticker: str, row: pd.Series) -> None:
+    thai = dc.is_thai_mode()
     st_val = str(row.get("status", "UNKNOWN")).upper()
     tone = dc.status_tone(st_val)
+    badge_txt = dg.explain_pillar_status_label(st_val, thai)
     with st.container(border=True):
         st.markdown(
             f'<div style="display:flex;justify-content:space-between;align-items:center;'
             f'margin-bottom:0.5rem;">'
             f'<span style="font-size:1.1rem;font-weight:700;color:#0F172A;">'
             f"{html.escape(ticker)}</span>"
-            f"{dc.pill_html(st_val, tone)}"
+            f"{dc.pill_html(badge_txt, tone)}"
             f"</div>",
             unsafe_allow_html=True,
         )
         m1, m2, m3 = st.columns(3)
-        m1.metric("1Y Est Rev", _fmt_pct(row.get("est_rev_1y")))
+        m1.metric("คาดการณ์รายได้ 1 ปี" if thai else "1Y Est Rev", _fmt_pct(row.get("est_rev_1y")))
         fwd_pe = row.get("fwd_pe_wt")
-        m2.metric("Fwd P/E", f"{float(fwd_pe):.1f}x" if pd.notna(fwd_pe) else "—")
-        m3.metric("Held Wt", _fmt_pct(row.get("held_w")))
+        m2.metric(
+            "P/E ล่วงหน้า" if thai else "Fwd P/E",
+            f"{float(fwd_pe):.1f}x" if pd.notna(fwd_pe) else "—",
+        )
+        m3.metric("สัดส่วนที่ถือ" if thai else "Held Wt", _fmt_pct(row.get("held_w")))
 
         rows_html: list[str] = []
         red_f = str(row.get("red_flags", "") or "")
         if red_f and red_f.lower() not in ("none", "nan"):
-            rows_html.append(dc.kv_row_html("RED flags", red_f))
+            rows_html.append(
+                dc.kv_row_html(
+                    "สัญญาณอันตราย" if thai else "RED flags",
+                    dg.explain_pillar_flags_th(red_f) if thai else red_f,
+                )
+            )
         yel_f = str(row.get("yellow_flags", "") or "")
         if yel_f and yel_f.lower() not in ("none", "nan"):
-            rows_html.append(dc.kv_row_html("YELLOW flags", yel_f))
+            rows_html.append(
+                dc.kv_row_html(
+                    "จุดเฝ้าระวัง" if thai else "YELLOW flags",
+                    dg.explain_pillar_flags_th(yel_f) if thai else yel_f,
+                )
+            )
         notes = str(row.get("data_notes", "") or "")
         if notes and notes.lower() not in ("ok", "none", "nan"):
-            rows_html.append(dc.kv_row_html("Data note", notes))
+            rows_html.append(dc.kv_row_html("หมายเหตุข้อมูล" if thai else "Data note", notes))
         rows_html.append(
             dc.kv_row_html(
-                "AUM / $Vol",
+                "ขนาดกอง / สภาพคล่อง" if thai else "AUM / $Vol",
                 f"{_fmt_compact_usd(row.get('aum_usd'))}  ·  "
                 f"{_fmt_compact_usd(row.get('dollar_vol_20d'))}/d",
             )
         )
         rows_html.append(
             dc.kv_row_html(
-                "Eff. Coverage",
-                f"{_fmt_pct(row.get('eff_cov'))}  ·  vs 52w High {_fmt_pct(row.get('dist_252d_high'))}",
+                "ข้อมูลครบ / จากยอด" if thai else "Eff. Coverage",
+                f"{_fmt_pct(row.get('eff_cov'))}  ·  "
+                + ("ห่างจุดสูงสุด " if thai else "vs 52w High ")
+                + _fmt_pct(row.get("dist_252d_high")),
             )
         )
         st.markdown("".join(rows_html), unsafe_allow_html=True)
@@ -306,6 +324,7 @@ def render_pillar_health() -> None:
         "Two-tier structural viability and thesis-drift diagnostics (`make pillar-check`). "
         "Risk flags only — never scores or invents target weights.",
         badges=badges,
+        page_key="Pillar Health",
     )
 
     with st.container(border=True):
@@ -426,6 +445,7 @@ def render_research_lab() -> None:
             (f"M = {summ['total_trials']} trials", "info"),
             ("1932–1984 Sealed", "neutral"),
         ],
+        page_key="Beat-QQQ Lab",
     )
 
     tab_board, tab_ideas, tab_reports = st.tabs(
