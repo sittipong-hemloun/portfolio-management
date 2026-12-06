@@ -437,3 +437,152 @@ def test_rolling_replay_and_report_md_smoke():
     )
     assert "# 5-Year Max-Growth Replay" in md and "Survivorship" in md and "MIX" in md
     assert "`deep_dip`" in md and "`e2e_harvest`" in md
+
+
+def test_deep_dip_cap_stops_overweighting_above_target_plus_cap():
+    # Target 50/50, cap +15pp (max 65% before dip block).
+    # Month 0: init 0.5 + m0 add 0.25 -> A=0.375, B=0.375.
+    # Month 0->1: A doubles to 0.75 while B drops 50% to 0.1875 -> A is 80% (>= 65% cap!).
+    # Month 1: BOTH A (-0.30) and B (-0.25) trigger dip, A is deeper (-0.30 < -0.25),
+    #   uncapped deep_dip dumps 100% into A; deep_dip_cap blocks A (>=65%) and buys B!
+    # Month 1->2: B doubles while A stays flat -> deep_dip_cap finishes higher with lower max_sleeve_w.
+    panel = _synthetic_panel(
+        px_rows=[(100.0, 100.0), (200.0, 50.0), (200.0, 100.0)],
+        dd_rows=[(0.0, 0.0), (-0.30, -0.25), (0.0, 0.0)],
+    )
+    out_uncapped = gr.simulate_window(
+        panel,
+        0,
+        {"A": 0.5, "B": 0.5},
+        mode="deep_dip",
+        horizon=2,
+        initial_share=0.5,
+        cost_bps=0.0,
+        deep_dip_dd=0.25,
+    )
+    out_capped = gr.simulate_window(
+        panel,
+        0,
+        {"A": 0.5, "B": 0.5},
+        mode="deep_dip_cap",
+        horizon=2,
+        initial_share=0.5,
+        cost_bps=0.0,
+        deep_dip_dd=0.25,
+        deep_dip_cap=0.15,
+    )
+    assert out_capped.turnover_py == 0.0
+    # Uncapped: m1 A=0.75+0.25=1.00, B=0.1875 -> m2 1.00 + 0.375 = 1.375
+    # Capped: m1 A=0.75, B=0.1875+0.25=0.4375 -> m2 0.75 + 0.875 = 1.625
+    assert out_uncapped.mult_end == pytest.approx(1.375)
+    assert out_capped.mult_end == pytest.approx(1.625)
+    assert out_capped.max_sleeve_w < out_uncapped.max_sleeve_w
+
+
+def test_twr_dd_unmasked_by_dca_and_cost_basis_min_exact():
+    # Single asset drops 50% in month 0->1 while heavy DCA (initial 10%, monthly 45% x 2) cushions
+    # accumulated wealth: TWR DD must still be exact -0.50!
+    panel = _synthetic_panel([(100.0, 100.0), (50.0, 100.0), (100.0, 100.0)])
+    out = gr.simulate_window(
+        panel, 0, {"A": 1.0}, mode="drift", horizon=2, initial_share=0.1, cost_bps=0.0
+    )
+    assert out.twr_dd == pytest.approx(-0.50)
+    # After m0: contributed 0.1 + 0.45 = 0.55, wealth = 0.275 -> cost-basis loss = -0.50.
+    assert out.cost_basis_min == pytest.approx(-0.50)
+    assert len(out.wealth_path) == 3 and len(out.twr_dd_path) == 3
+
+
+def test_abandonment_switches_once_at_first_breach_and_pays_two_way_cost():
+    # Month 0->1: A crashes -60% (twr_dd = -0.60 <= -0.50), B (QQQ) flat.
+    # Month 1->2: A rebounds 3x, B rises +10%. Abandonment switches into B at k=1 and stays in B!
+    sig_idx = pd.date_range("2020-01-31", periods=3, freq="ME")
+    exec_px = pd.DataFrame(
+        [(100.0, 100.0), (40.0, 100.0), (120.0, 110.0)], index=sig_idx, columns=["A", "QQQ"]
+    )
+    zeros = pd.DataFrame(0.0, index=sig_idx, columns=["A", "QQQ"])
+    panel = gr.MonthPanel(
+        exec_date=pd.Series(sig_idx + pd.Timedelta(days=1), index=sig_idx),
+        exec_px=exec_px,
+        sig_ext=zeros,
+        sig_dd=zeros,
+    )
+    po = gr.simulate_window(
+        panel, 0, {"A": 1.0}, mode="drift", horizon=2, initial_share=1.0, cost_bps=0.0
+    )
+    qo = gr.simulate_window(
+        panel, 0, {"QQQ": 1.0}, mode="drift", horizon=2, initial_share=1.0, cost_bps=0.0
+    )
+    ab_0, fired_0 = gr.simulate_abandonment_window(
+        po, qo, exec_px["QQQ"].to_numpy(), horizon=2, initial_share=1.0, cost_bps=0.0
+    )
+    ab_25, fired_25 = gr.simulate_abandonment_window(
+        po, qo, exec_px["QQQ"].to_numpy(), horizon=2, initial_share=1.0, cost_bps=25.0
+    )
+    assert fired_0 and fired_25
+    # At k=1 wealth=0.40 switches to QQQ which grows +10% -> 0.44 (vs disciplined 1.20!).
+    assert ab_0 == pytest.approx(0.44)
+    assert ab_25 < ab_0 < po.mult_end
+
+
+def test_killswitch_block_matrix_is_point_in_time_and_blocks_broken_pillar():
+    n = 40
+    sig_idx = pd.date_range("2020-01-31", periods=n, freq="ME")
+    # BAD loses 60% over first 26 months while QQQ is flat; stays < SMA200.
+    bad_sig = np.linspace(100.0, 35.0, n)
+    qqq_sig = np.full(n, 100.0)
+    sig_px = pd.DataFrame({"GOOD": qqq_sig, "BAD": bad_sig, "QQQ": qqq_sig}, index=sig_idx)
+    exec_px = sig_px.copy()
+    ext = pd.DataFrame({"GOOD": 0.05, "BAD": -0.20, "QQQ": 0.05}, index=sig_idx)
+    dd = pd.DataFrame({"GOOD": 0.0, "BAD": -0.50, "QQQ": 0.0}, index=sig_idx)
+    panel = gr.MonthPanel(
+        exec_date=pd.Series(sig_idx + pd.Timedelta(days=1), index=sig_idx),
+        exec_px=exec_px,
+        sig_ext=ext,
+        sig_dd=dd,
+        sig_px=sig_px,
+    )
+    mat = gr.build_killswitch_block_matrix(panel, ["GOOD", "BAD"], "BAD", bench="QQQ")
+    assert not mat[:24, 1].any()
+    assert mat[30:, 1].all()
+    assert not mat[:, 0].any()
+
+    # Zero look-ahead: shocking sig_px after index 28 must not alter rows <= 28.
+    sig_px2 = sig_px.copy()
+    sig_px2.iloc[29:] = 1000.0
+    panel2 = gr.MonthPanel(
+        panel.exec_date, panel.exec_px, panel.sig_ext, panel.sig_dd, sig_px=sig_px2
+    )
+    mat2 = gr.build_killswitch_block_matrix(panel2, ["GOOD", "BAD"], "BAD", bench="QQQ")
+    np.testing.assert_array_equal(mat[:29], mat2[:29])
+
+
+def test_fx_rate_thb_scales_terminal_wealth_when_thb_weakens():
+    # Asset flat in USD; THB weakens from 30 -> 36 (+20% USD/THB) -> lump-sum THB wealth = 1.20x!
+    panel = _synthetic_panel([(100.0, 100.0), (100.0, 100.0), (100.0, 100.0)])
+    fx = pd.Series([30.0, 33.0, 36.0], index=panel.exec_px.index)
+    out = gr.simulate_window(
+        panel, 0, {"A": 1.0}, mode="drift", horizon=2, initial_share=1.0, cost_bps=0.0, fx_rate=fx
+    )
+    assert out.mult_end == pytest.approx(1.20)
+
+
+def test_build_memory_proxy_custom_weights_and_extra_drag():
+    idx = pd.bdate_range("2020-01-02", periods=300)
+    closes = {
+        "MU": pd.Series(np.linspace(50.0, 100.0, len(idx)), index=idx),
+        "000660.KS": pd.Series(np.full(len(idx), 100_000.0), index=idx),
+        "005930.KS": pd.Series(np.full(len(idx), 60_000.0), index=idx),
+        "KRW=X": pd.Series(np.full(len(idx), 1200.0), index=idx),
+    }
+    cfg = {
+        "members": ["MU", "000660.KS", "005930.KS"],
+        "krw": ["000660.KS", "005930.KS"],
+        "fx": "KRW=X",
+        "start": "2020-01-02",
+    }
+    eq_0 = gr.build_memory_proxy(closes, cfg, fee_core=0.0065)
+    eq_drag = gr.build_memory_proxy(closes, cfg, fee_core=0.0065, extra_drag=0.05)
+    kr_0 = gr.build_memory_proxy(closes, cfg, fee_core=0.0065, weights=gr.KR_WEIGHTS)
+    # MU doubled while KR names flat -> equal (33% MU) > kr_45_45_10 (10% MU), and extra drag reduces terminal value.
+    assert eq_0.iloc[-1] > eq_drag.iloc[-1]
+    assert eq_0.iloc[-1] > kr_0.iloc[-1]

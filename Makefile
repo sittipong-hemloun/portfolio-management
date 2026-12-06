@@ -3,7 +3,7 @@ PY := .venv/bin/python
 PIP := .venv/bin/pip
 T ?= URNM
 
-.PHONY: help setup check test lint typecheck fmt brief macro collect fundamentals profile nb nb-clean clean query sync-db app outcomes check-picks holdings watch base-rates edca review snapshot signal-test rule-replay business-test consensus-test rating-test leverage-test growth-replay
+.PHONY: help setup check test lint typecheck fmt brief macro collect fundamentals profile nb nb-clean clean query sync-db app outcomes check-picks holdings watch base-rates edca review snapshot signal-test rule-replay business-test consensus-test rating-test leverage-test growth-replay pillar-check
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -77,8 +77,11 @@ rule-replay: ## what the trend gate of make review did historically vs holding -
 leverage-test: ## RAM-style leveraged sleeve: locked entry/exit rules vs holding the core -> data/leverage_test.md (ARGS="--as-of 2026-06-30")
 	$(PY) src/leverage_test.py $(ARGS)
 
-growth-replay: ## 5Y max-growth tournament: 1x portfolios, 6M rebalancing/rotation & flexible exit -> data/growth_replay.md
+growth-replay: ## 3-7Y max-growth tournament: 1x portfolios, deep_dip_cap, 6M rebalancing/rotation & stresses -> data/growth_replay.md
 	$(PY) src/growth_replay.py $(ARGS)
+
+pillar-check: ## 6-month Multi-Pillar health & Kill-Switch diagnostic -> data/pillar_check.md (PILLARS="SMH=40,DRAM=20,VGT=25,CIBR=15")
+	$(PY) src/pillar_check.py $(if $(PILLARS),--pillars "$(PILLARS)") $(ARGS)
 
 watch: ## check config/watch.yaml conditions against recent closes -> data/watch.md
 	$(PY) src/watch.py $(ARGS)

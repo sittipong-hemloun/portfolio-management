@@ -152,3 +152,31 @@ leverage_test:
     H2:     {signal: SOXX, lev: USD, leverage: 2, fee_core: 0.0033, fee_lev: 0.0094, scenarios: [real]}
     H3:     {signal: EWY, lev: KORU, leverage: 3, fee_core: 0.0059, fee_lev: 0.0132, scenarios: [real]}
   live: {core: DRAM, lev: RAM}
+
+# 6-month Multi-Pillar health & two-tier Kill-Switch diagnostic (`make pillar-check`).
+# Risk-control & thesis-invalidation prompts only (facts + flags, never scores or target weights).
+pillar_check:
+  deep_dip_cap: 0.15            # stop 100% dip-DCA when current weight >= target + 15pp
+  band_pp: 0.05                 # drift alert when |current - ref| >= 5pp
+  slow_growth: 0.07             # YELLOW: est_rev_growth_1y_lookthru < 7%
+  neg_growth: 0.0               # RED (when >= consec_neg_red runs): est_rev_growth_1y_lookthru < 0%
+  consec_neg_red: 2             # consecutive packs/snapshots with negative 1y growth to trigger RED
+  eps_breadth_yellow: 0.40      # YELLOW: est_eps_up90_1y_share < 40%
+  eps_breadth_red: 0.30         # RED (combined with neg growth & low profitability)
+  profitable_yellow: 0.60       # YELLOW: profitable_weight < 60%
+  profitable_red: 0.50          # RED (combined with neg growth & weak breadth)
+  min_effective_cov: 0.50       # YELLOW/data-quality warning when weight_covered * cov < 50%
+  peak_pe_max: 6.0              # cyclical peak-trap check: Fwd P/E below this...
+  peak_decel_pp: 0.25           # ...AND 1y revenue growth slows by > 25pp vs 0y
+  rel_qqq_12m_yellow: -0.25     # YELLOW: trailing 12m rel return vs QQQ <= -25% while < SMA200
+  rel_qqq_24m_red: -0.40        # RED: trailing 24m rel return vs QQQ <= -40% while < SMA200
+  aum_red_usd: 100000000        # RED: ETF AUM below $100M (closure risk)
+  aum_drop_yellow: 0.35         # YELLOW: AUM down >= 35% from snapshot peak
+  aum_drop_red: 0.50            # RED: AUM down >= 50% from snapshot peak with low $Vol
+  dollar_vol_red_usd: 5000000   # liquidity floor ($5M/day) paired with AUM drop or standalone warning
+  single_stock_warn: 0.20       # warn when effective look-through weight in one stock >= 20%
+  pair_corr_warn: 0.85          # warn when 1y daily correlation between two pillars >= 0.85
+  dram_lag_ann_yellow: -0.10    # YELLOW: DRAM lags MEM proxy by <= -10%/yr annualized...
+  dram_lag_z_yellow: -1.5       # ...with log-gap z-score <= -1.5 over >= dram_min_days
+  dram_min_days: 126
+
