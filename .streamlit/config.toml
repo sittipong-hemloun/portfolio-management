@@ -28,3 +28,6 @@ secondaryBackgroundColor = "#F1F5F9"
 textColor = "#0F172A"
 borderColor = "#E2E8F0"
 primaryColor = "#2563EB"
+
+[server]
+enableStaticServing = true

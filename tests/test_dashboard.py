@@ -4,6 +4,7 @@ checkout without an evidence pack."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -293,3 +294,22 @@ def test_edca_tab_shows_the_reserve_and_cycle_rules():
     at = _nav(_boot(), "Daily Ops", "EDCA")
     labels = {m.label for m in at.metric}
     assert {"Reserve (USD)", "Take profit", "Deploy"} <= labels
+
+
+def test_pwa_static_manifest_icons_and_server_config():
+    root = Path(__file__).resolve().parent.parent
+    static_dir = root / "src" / "static"
+    manifest_path = static_dir / "manifest.json"
+    assert manifest_path.exists()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["display"] == "standalone"
+    assert manifest["start_url"] == "/"
+    assert manifest["name"]
+    assert manifest["short_name"]
+    assert (static_dir / "apple-touch-icon.png").exists()
+    for icon in manifest["icons"]:
+        rel = icon["src"].lstrip("./")
+        assert (static_dir / rel).exists(), icon["src"]
+
+    cfg = (root / ".streamlit" / "config.toml").read_text(encoding="utf-8")
+    assert "enableStaticServing = true" in cfg

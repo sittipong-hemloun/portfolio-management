@@ -1722,7 +1722,9 @@ def _tab_outcomes(run: rn.Run) -> None:
 
 # ---------------------------------------------------------------- entry point
 def main() -> None:
-    st.set_page_config(page_title="Portfolio Workbench", page_icon=":bar_chart:", layout="wide")
+    icon_file = dc.ROOT / "src" / "static" / "icon-192.png"
+    page_icon = str(icon_file) if icon_file.exists() else ":bar_chart:"
+    st.set_page_config(page_title="Portfolio Workbench", page_icon=page_icon, layout="wide")
     dc.inject_design_system()
     run_dates = rn.list_runs()
     if not run_dates:
@@ -1746,6 +1748,7 @@ def main() -> None:
         "Glossary": lambda: dg.render_glossary_page(dc.render_page_header, dc.pill_html),
     }
     routes[page]()
+    dc.inject_pwa_head()
 
 
 main()

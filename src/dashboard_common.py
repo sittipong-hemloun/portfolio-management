@@ -16,6 +16,7 @@ from typing import Any
 import altair as alt
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 import dashboard_guide as dg
 import outcomes as oc
@@ -331,9 +332,12 @@ html, body, [class*="css"] {
     -webkit-font-smoothing: antialiased;
 }
 .block-container {
-    padding-top: 1.6rem;
-    padding-bottom: 3rem;
+    padding-top: max(1.6rem, env(safe-area-inset-top));
+    padding-bottom: max(3rem, env(safe-area-inset-bottom));
     max-width: 1380px;
+}
+iframe[height="0"] {
+    display: none;
 }
 [data-testid="stMetricValue"],
 [data-testid="stMetricDelta"],
@@ -480,13 +484,89 @@ div[data-testid="stVerticalBlockBorderWrapper"] {
     font-weight: 600;
     font-size: 0.86rem;
 }
+
+/* ---- Mobile & standalone Home Screen ergonomics ---- */
+@media (max-width: 768px) {
+    .block-container {
+        padding: max(1rem, env(safe-area-inset-top)) 0.75rem max(2.5rem, env(safe-area-inset-bottom)) 0.75rem;
+    }
+    .pf-header {
+        gap: 0.5rem 0.75rem;
+        padding-bottom: 0.75rem;
+        margin-bottom: 0.9rem;
+    }
+    .pf-title {
+        font-size: 1.35rem;
+    }
+    .pf-kv {
+        grid-template-columns: 92px 1fr;
+        font-size: 0.84rem;
+    }
+    .stTabs [data-baseweb="tab-list"] {
+        overflow-x: auto;
+        flex-wrap: nowrap;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+    }
+    .stTabs [data-baseweb="tab-list"]::-webkit-scrollbar {
+        display: none;
+    }
+    .stTabs [data-baseweb="tab"] {
+        flex: 0 0 auto;
+        white-space: nowrap;
+        min-height: 44px;
+        padding: 0.5rem 0.8rem;
+    }
+    button[kind] {
+        min-height: 44px;
+    }
+}
 </style>
+"""
+
+_PWA_HEAD_HTML = """
+<script>
+(function() {
+  try {
+    var doc = window.parent.document;
+    var head = doc.head || doc.getElementsByTagName('head')[0];
+    if (!head) return;
+    function upsert(tag, keyAttr, keyVal, attrs) {
+      var sel = tag + '[' + keyAttr + '="' + keyVal + '"]';
+      var el = head.querySelector(sel);
+      if (!el) {
+        el = doc.createElement(tag);
+        el.setAttribute(keyAttr, keyVal);
+        head.appendChild(el);
+      }
+      for (var k in attrs) {
+        if (Object.prototype.hasOwnProperty.call(attrs, k)) {
+          el.setAttribute(k, attrs[k]);
+        }
+      }
+    }
+    upsert('link', 'rel', 'manifest', { href: '/app/static/manifest.json' });
+    upsert('link', 'rel', 'apple-touch-icon', { sizes: '180x180', href: '/app/static/apple-touch-icon.png' });
+    upsert('meta', 'name', 'apple-mobile-web-app-capable', { content: 'yes' });
+    upsert('meta', 'name', 'mobile-web-app-capable', { content: 'yes' });
+    upsert('meta', 'name', 'apple-mobile-web-app-status-bar-style', { content: 'default' });
+    upsert('meta', 'name', 'apple-mobile-web-app-title', { content: 'PortLab' });
+    upsert('meta', 'name', 'theme-color', { content: '#2563EB' });
+    upsert('meta', 'name', 'viewport', { content: 'width=device-width, initial-scale=1, viewport-fit=cover' });
+  } catch (e) {}
+})();
+</script>
 """
 
 
 def inject_design_system() -> None:
     """Inject restrained editorial CSS once per render."""
     st.markdown(_DESIGN_CSS, unsafe_allow_html=True)
+
+
+def inject_pwa_head() -> None:
+    """Inject web-app manifest, mobile icons, and viewport metadata into the parent head."""
+    components.html(_PWA_HEAD_HTML, height=0)
 
 
 def pill_html(text: str, tone: str = "neutral") -> str:
