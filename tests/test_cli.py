@@ -22,6 +22,7 @@ CLIS = [
     "outcomes.py",
     "watch.py",
     "growth_replay.py",
+    "beat_qqq_test.py",
 ]
 
 

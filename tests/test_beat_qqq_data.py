@@ -113,11 +113,69 @@ def test_gate_aborts_when_a_month_differs_more_than_2pp() -> None:
 
 
 def test_gate_aborts_when_over_2pct_of_months_differ_over_25bp() -> None:
-    # 80 industry-months + 20 benchmark-like months = 100 eligible; 3 off by 0.30pp = 3% > 2%
+    # 80 eligible industry-months: 2 off by 0.30pp = 2.5% > 2%; 1 off = 1.25% <= 2%
     with pytest.raises(bd.DataGateError, match="> 2%"):
-        _run(_bump(_kf(), 3, 0.003), dict(_levels()))
-    # two of 100 is exactly 2%: not above the line
-    _run(_bump(_kf(), 2, 0.003), dict(_levels()))
+        _run(_bump(_kf(), 2, 0.003), dict(_levels()))
+    _run(_bump(_kf(), 1, 0.003), dict(_levels()))
+
+
+def test_gate_aborts_on_benchmark_diff_over_1pp() -> None:
+    kf = _fix_market(_kf())
+    p6_m = kf.p6_m.copy()
+    p6_m.iloc[2, p6_m.columns.get_loc("BIG LoBM")] += 0.015
+    kf_bad = kfrench.KFData(**{**kf.__dict__, "p6_m": p6_m})
+    with pytest.raises(bd.DataGateError, match="benchmark BIG_LoBM"):
+        bd.gate(
+            kf_bad,
+            ndx=_levels()["ndx"],
+            ndx_second=_levels()["ndx_second"],
+            qqq=_levels()["qqq"],
+            qqq_second=_levels()["qqq_second"],
+        )
+
+
+def test_gate_ndx_pre_splice_strict_and_post_splice_warning() -> None:
+    idx = pd.bdate_range("1998-01-02", "2000-06-30")
+    rng = np.random.default_rng(7)
+    base = pd.Series(100 * np.exp(np.cumsum(rng.normal(0, 0.01, len(idx)))), index=idx)
+    ndx2 = base.copy()
+    ndx2.loc["2000-03-15":] *= 1.02  # post-splice jump -> warning only, no abort
+    lines = bd.gate(
+        _fix_market(_kf()),
+        ndx=base,
+        ndx_second=ndx2,
+        qqq=base * 0.5,
+        qqq_second=base * 0.5,
+        ndx_splice="1999-03-10",
+    )
+    assert any("post-splice" in ln for ln in lines)
+    ndx2_pre = base.copy()
+    ndx2_pre.loc["1998-08-15":] *= 1.01  # pre-splice jump -> abort!
+    with pytest.raises(bd.DataGateError, match="pre-splice"):
+        bd.gate(
+            _fix_market(_kf()),
+            ndx=base,
+            ndx_second=ndx2_pre,
+            qqq=base * 0.5,
+            qqq_second=base * 0.5,
+            ndx_splice="1999-03-10",
+        )
+
+
+def test_gate_qqq_allows_reversing_single_day_tick_and_aborts_permanent_shift() -> None:
+    idx = pd.bdate_range("1999-04-01", "2020-06-30")
+    rng = np.random.default_rng(11)
+    base = pd.Series(100 * np.exp(np.cumsum(rng.normal(0, 0.01, len(idx)))), index=idx)
+    sec_tick = base.copy()
+    # One single month-end tick (+0.8%) that snaps back next day: 2/254 < 1%, net 2m ~ 0 -> PASS
+    sec_tick.loc["2000-11-30"] *= 1.008
+    lines = bd._check_second_source("QQQ adjusted", base, sec_tick, allow_single_tick=True)
+    assert any("single-month tick" in ln for ln in lines)
+    # Permanent +0.8% shift stays in 2-month cumulative -> ABORT
+    sec_perm = base.copy()
+    sec_perm.loc["2000-11-30":] *= 1.008
+    with pytest.raises(bd.DataGateError, match="2-month cumulative"):
+        bd._check_second_source("QQQ adjusted", base, sec_perm, allow_single_tick=True)
 
 
 def test_gate_ignores_ineligible_industries() -> None:

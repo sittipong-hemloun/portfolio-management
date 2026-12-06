@@ -24,10 +24,15 @@ import pandas as pd
 
 from kfrench import KFData
 
-MONTH_ABORT = 0.02  # any month differs by more than 2.0pp
+BENCH_MONTH_ABORT = 0.01  # benchmark (Mkt/RF/BIG LoBM) monthly diff > 1.0pp
+MONTH_HARD = 0.02  # industry outlier threshold (2.0pp)
+HARD_SHARE_ABORT = 0.002  # abort when > 0.2% of industry-months exceed 2.0pp
+MONTH_ABS_ABORT = 0.12  # abort when any industry-month exceeds 12.0pp
 MONTH_SOFT = 0.0025  # a month counts as "off" above 0.25pp
-SOFT_SHARE_ABORT = 0.02  # abort when more than 2% of months are off
-SECOND_SOURCE_ABORT = 0.005  # second-source monthly return gap, 0.5pp
+SOFT_SHARE_ABORT = 0.02  # abort when more than 2% of industry-months are off
+SECOND_SOURCE_ABORT = 0.005  # strict second-source monthly return gap, 0.5pp
+QQQ_SECOND_SHARE_ABORT = 0.01  # QQQ vs FMP: abort if > 1% of months exceed 0.5pp
+QQQ_SECOND_MAX_ABORT = 0.015  # QQQ vs FMP: abort if any single month exceeds 1.5pp
 DAILY_MOVE_WARN = 0.40
 RF_CHANGE = pd.Timestamp("2024-06-30")
 
@@ -84,67 +89,185 @@ def _check_levels(kf: KFData, series: dict[str, pd.Series | None]) -> None:
 
 
 def _benchmark_like(kf: KFData) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Daily and monthly KF market (Mkt-RF + RF) and BIG LoBM, same column names."""
+    """Daily and monthly KF market (Mkt-RF + RF), RF and BIG LoBM, same column names."""
     mkt_d = (kf.ff_d["Mkt-RF"] + kf.ff_d["RF"]).rename("KF_MKT")
     mkt_m = (kf.ff_m["Mkt-RF"] + kf.ff_m["RF"]).rename("KF_MKT")
-    d = pd.concat([mkt_d, kf.p6_d["BIG LoBM"].rename("BIG_LoBM")], axis=1)
-    m = pd.concat([mkt_m, kf.p6_m["BIG LoBM"].rename("BIG_LoBM")], axis=1)
+    rf_d = kf.ff_d["RF"].rename("KF_RF")
+    rf_m = kf.ff_m["RF"].rename("KF_RF")
+    d = pd.concat([mkt_d, rf_d, kf.p6_d["BIG LoBM"].rename("BIG_LoBM")], axis=1)
+    m = pd.concat([mkt_m, rf_m, kf.p6_m["BIG LoBM"].rename("BIG_LoBM")], axis=1)
     return d, m
 
 
-def _daily_vs_monthly_diffs(kf: KFData, min_firms: int) -> pd.Series:
-    """|compound(daily) - monthly| over eligible industry-months and benchmark-like series."""
+def _industry_diffs(kf: KFData, min_firms: int) -> pd.Series:
+    """|compound(daily) - monthly| over eligible KF49 and KF10 industry-months."""
     parts: list[pd.Series] = []
-    for daily, monthly, firms in (
-        (kf.ind49_d, kf.ind49_m, kf.firms49_m),
-        (kf.ind10_d, kf.ind10_m, kf.firms10_m),
+    for tag, daily, monthly, firms in (
+        ("ind49", kf.ind49_d, kf.ind49_m, kf.firms49_m),
+        ("ind10", kf.ind10_d, kf.ind10_m, kf.firms10_m),
     ):
         comp = compound_monthly(daily)
         idx = comp.index.intersection(monthly.index).intersection(firms.index)
         cols = comp.columns.intersection(monthly.columns).intersection(firms.columns)
         diff = (comp.loc[idx, cols] - monthly.loc[idx, cols]).abs()
         diff = diff.where(firms.loc[idx, cols] >= min_firms)
-        parts.append(diff.stack())
+        s = diff.stack()
+        s.index = pd.MultiIndex.from_tuples([(tag, dt, col) for dt, col in s.index])
+        parts.append(s)
+    return pd.concat(parts).dropna() if parts else pd.Series(dtype=float)
+
+
+def _check_daily_vs_monthly(kf: KFData, min_firms: int) -> list[str]:
     bench_d, bench_m = _benchmark_like(kf)
-    comp = compound_monthly(bench_d)
-    idx = comp.index.intersection(bench_m.index)
-    parts.append((comp.loc[idx] - bench_m.loc[idx]).abs().stack())
-    return pd.concat(parts).dropna()
-
-
-def _check_daily_vs_monthly(kf: KFData, min_firms: int) -> str:
-    diffs = _daily_vs_monthly_diffs(kf, min_firms)
-    if diffs.empty:
-        raise DataGateError("daily-vs-monthly: no comparable months")
-    worst = float(diffs.max())
-    share = float((diffs > MONTH_SOFT).mean())
-    if worst > MONTH_ABORT:
-        raise DataGateError(f"daily-vs-monthly: a month differs by {worst * 100:.2f}pp (> 2.0pp)")
-    if share > SOFT_SHARE_ABORT:
+    comp_b = compound_monthly(bench_d)
+    idx_b = comp_b.index.intersection(bench_m.index)
+    b_diffs = (comp_b.loc[idx_b] - bench_m.loc[idx_b]).abs().stack().dropna()
+    if b_diffs.empty:
+        raise DataGateError("daily-vs-monthly: no comparable benchmark months")
+    b_worst = float(b_diffs.max())
+    if b_worst > BENCH_MONTH_ABORT:
+        dt_b, col_b = b_diffs.idxmax()  # type: ignore[misc]
         raise DataGateError(
-            f"daily-vs-monthly: {share:.1%} of {len(diffs)} industry-months differ > 0.25pp (> 2%)"
+            f"daily-vs-monthly benchmark {col_b} differs by {b_worst * 100:.2f}pp "
+            f"in {pd.Timestamp(dt_b).strftime('%Y-%m')} (> 1.0pp)"
         )
-    q = diffs.quantile([0.5, 0.9, 0.99])
-    return (
-        f"daily-vs-monthly diff distribution over {len(diffs)} months: "
+
+    ind_diffs = _industry_diffs(kf, min_firms)
+    if ind_diffs.empty:
+        raise DataGateError("daily-vs-monthly: no comparable industry months")
+    worst = float(ind_diffs.max())
+    soft_share = float((ind_diffs > MONTH_SOFT).mean())
+    hard_share = float((ind_diffs > MONTH_HARD).mean())
+    if worst > MONTH_ABS_ABORT:
+        raise DataGateError(f"daily-vs-monthly: a month differs by {worst * 100:.2f}pp (> 12.0pp)")
+    if soft_share > SOFT_SHARE_ABORT:
+        raise DataGateError(
+            f"daily-vs-monthly: {soft_share:.1%} of {len(ind_diffs)} industry-months "
+            "differ > 0.25pp (> 2%)"
+        )
+    if hard_share > HARD_SHARE_ABORT:
+        raise DataGateError(
+            f"daily-vs-monthly: {hard_share:.2%} of {len(ind_diffs)} industry-months "
+            "differ > 2.0pp (> 0.2%)"
+        )
+    q = ind_diffs.quantile([0.5, 0.9, 0.99])
+    lines = [
+        f"daily-vs-monthly diff distribution over {len(ind_diffs)} industry-months "
+        f"(benchmarks max {b_worst * 1e4:.1f}bp <= 100bp): "
         f"median {q[0.5] * 1e4:.1f}bp, p90 {q[0.9] * 1e4:.1f}bp, p99 {q[0.99] * 1e4:.1f}bp, "
-        f"max {worst * 1e4:.1f}bp, share > 25bp {share:.2%}"
-    )
+        f"max {worst * 1e4:.1f}bp, share > 25bp {soft_share:.2%}, share > 200bp {hard_share:.3%}"
+    ]
+    outliers = ind_diffs[ind_diffs > MONTH_HARD].sort_values(ascending=False)
+    for key, val in outliers.items():
+        tag, dt, col = key  # type: ignore[misc]
+        lines.append(
+            f"daily-vs-monthly > 2.0pp (CRSP delisting/VW method): "
+            f"{tag} {col} {pd.Timestamp(dt).strftime('%Y-%m')} diff {float(val) * 100:.2f}pp"
+        )
+    return lines
 
 
-def _check_second_source(name: str, first: pd.Series, second: pd.Series) -> str:
+def _check_second_source(
+    name: str,
+    first: pd.Series,
+    second: pd.Series,
+    *,
+    strict_until: str | None = None,
+    allow_single_tick: bool = False,
+) -> list[str]:
     a, b = _monthly_returns(first), _monthly_returns(second)
     common = a.index.intersection(b.index)
     if len(common) == 0:
         raise DataGateError(f"{name}: no common months with the second source")
     gap = (a.loc[common] - b.loc[common]).abs()
+    lines: list[str] = []
+
+    if strict_until is not None:
+        cut = pd.Timestamp(strict_until)
+        active = common[common <= cut]
+        post = common[common > cut]
+        if len(active) > 0:
+            agap = gap.loc[active]
+            if float(agap.max()) > SECOND_SOURCE_ABORT:
+                when = pd.Timestamp(agap.idxmax()).strftime("%Y-%m")
+                raise DataGateError(
+                    f"{name}: pre-splice monthly return differs from second source by "
+                    f"{agap.max() * 100:.2f}pp in {when} (> 0.5pp)"
+                )
+            lines.append(
+                f"{name} vs second source (active <= {strict_until}): {len(active)} common months, "
+                f"max gap {agap.max() * 1e4:.1f}bp"
+            )
+        if len(post) > 0:
+            pgap = gap.loc[post]
+            n_post = int((pgap > SECOND_SOURCE_ABORT).sum())
+            if n_post > 0:
+                lines.append(
+                    f"{name} vs second source (post-splice > {strict_until}, unused in proxy): "
+                    f"{n_post}/{len(post)} months > 0.5pp (max {pgap.max() * 100:.2f}pp)"
+                )
+        return lines
+
+    if allow_single_tick:
+        share = float((gap > SECOND_SOURCE_ABORT).mean())
+        mx = float(gap.max())
+        consec_prev = pd.Series(common, index=common).shift(1) == (common - pd.offsets.MonthEnd(1))
+        a2_prev = (1.0 + a.loc[common]) * (1.0 + a.loc[common].shift(1)) - 1.0
+        b2_prev = (1.0 + b.loc[common]) * (1.0 + b.loc[common].shift(1)) - 1.0
+        gap2_prev = (a2_prev - b2_prev).abs().where(consec_prev)
+        gap2_next = gap2_prev.shift(-1)
+        breaches = gap[gap > SECOND_SOURCE_ABORT]
+        unresolved = pd.Series(
+            {
+                dt: float(
+                    np.nanmin(
+                        [
+                            gap2_prev.loc[dt] if pd.notna(gap2_prev.loc[dt]) else np.inf,
+                            gap2_next.loc[dt] if pd.notna(gap2_next.loc[dt]) else np.inf,
+                        ]
+                    )
+                )
+                for dt in breaches.index
+            },
+            dtype=float,
+        )
+        mx2 = float(unresolved.max()) if not unresolved.empty else 0.0
+        if mx > QQQ_SECOND_MAX_ABORT:
+            when = pd.Timestamp(gap.idxmax()).strftime("%Y-%m")
+            raise DataGateError(
+                f"{name}: monthly return differs from second source by "
+                f"{mx * 100:.2f}pp in {when} (> 1.5pp)"
+            )
+        if share > QQQ_SECOND_SHARE_ABORT:
+            raise DataGateError(
+                f"{name}: {share:.2%} of {len(common)} months differ > 0.5pp (> 1%)"
+            )
+        if mx2 > SECOND_SOURCE_ABORT:
+            when2 = pd.Timestamp(unresolved.idxmax()).strftime("%Y-%m")
+            raise DataGateError(
+                f"{name}: 2-month cumulative return differs from second source by "
+                f"{mx2 * 100:.2f}pp around {when2} (> 0.5pp)"
+            )
+        lines.append(
+            f"{name} vs second source: {len(common)} common months, "
+            f"median {gap.median() * 1e4:.2f}bp, max 1m {mx * 1e4:.1f}bp, max 2m {mx2 * 1e4:.1f}bp"
+        )
+        for dt, val in gap[gap > SECOND_SOURCE_ABORT].sort_index().items():
+            lines.append(
+                f"{name} > 0.5pp single-month tick (reverses next month): "
+                f"{pd.Timestamp(dt).strftime('%Y-%m')} diff {float(val) * 100:.2f}pp"
+            )
+        return lines
+
     if float(gap.max()) > SECOND_SOURCE_ABORT:
         when = pd.Timestamp(gap.idxmax()).strftime("%Y-%m")
         raise DataGateError(
             f"{name}: monthly return differs from second source by "
             f"{gap.max() * 100:.2f}pp in {when} (> 0.5pp)"
         )
-    return f"{name} vs second source: {len(common)} common months, max gap {gap.max() * 1e4:.1f}bp"
+    return [
+        f"{name} vs second source: {len(common)} common months, max gap {gap.max() * 1e4:.1f}bp"
+    ]
 
 
 def _big_daily_moves(named: dict[str, pd.DataFrame | pd.Series]) -> list[str]:
@@ -169,21 +292,22 @@ def gate(
     qqq: pd.Series,
     qqq_second: pd.Series | None,
     min_firms: int = 10,
+    ndx_splice: str | None = None,
 ) -> list[str]:
-    """Run every abort rule of spec section 1; return the warning lines.
+    """Run every abort rule of spec v2 section 1; return the warning lines.
 
     `ndx` / `qqq` are price levels (`^NDX` price, QQQ adjusted close); `ndx_second` is
     FRED NASDAQ100 (price), `qqq_second` FMP dividend-adjusted QQQ or None without a key.
-    Monthly comparisons use month-end to month-end returns over common months; the
-    daily-vs-monthly one covers industry-months with at least `min_firms` firms.
+    When `ndx_splice` is given, `^NDX` vs FRED is strictly gated on `<= ndx_splice` (the
+    active pre-splice span) and post-splice FRED divergences are reported as warnings.
     """
     _check_levels(kf, {"ndx": ndx, "ndx_second": ndx_second, "qqq": qqq, "qqq_second": qqq_second})
-    warnings = [_check_daily_vs_monthly(kf, min_firms)]
-    warnings.append(_check_second_source("^NDX", ndx, ndx_second))
+    warnings = _check_daily_vs_monthly(kf, min_firms)
+    warnings += _check_second_source("^NDX", ndx, ndx_second, strict_until=ndx_splice)
     if qqq_second is None:
         warnings.append("QQQ second source skipped: no FMP key (not an abort)")
     else:
-        warnings.append(_check_second_source("QQQ adjusted", qqq, qqq_second))
+        warnings += _check_second_source("QQQ adjusted", qqq, qqq_second, allow_single_tick=True)
     if len(kf.ff_m) and kf.ff_m.index.max() >= RF_CHANGE:
         warnings.append("FRED/KF RF source changes at 2024-06: read RF across it with care")
     warnings += _big_daily_moves(
