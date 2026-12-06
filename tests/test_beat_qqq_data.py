@@ -796,3 +796,173 @@ def test_signal_panel_size_is_firm_size_times_firms_for_kf49_only() -> None:
         _panel_daily(), None, _month_ends(pd.DatetimeIndex(_panel_daily().index))
     )
     assert q.size is not None and np.isnan(q.size).all()
+
+
+# ---- Task 11: ETF bed, MEM variants/drag & U2 tracking table ---------------------------
+
+
+def _synthetic_etf_closes(
+    start: str = "2000-01-03", end: str = "2010-12-31", seed: int = 101
+) -> dict[str, pd.Series]:
+    rng = np.random.default_rng(seed)
+    idx = pd.bdate_range(start, end)
+    n = len(idx)
+
+    def walk(mu: float, sig: float, p0: float = 100.0, s_idx: pd.DatetimeIndex = idx) -> pd.Series:
+        r = rng.normal(mu, sig, len(s_idx))
+        return pd.Series(p0 * np.cumprod(1.0 + r), index=s_idx)
+
+    closes: dict[str, pd.Series] = {
+        "QQQ": walk(0.0003, 0.012, 50.0),
+        "SPY": walk(0.00025, 0.010, 100.0),
+        "XLK": walk(0.00035, 0.012),
+        "XLE": walk(0.00025, 0.014),
+        "XLF": walk(0.00020, 0.013),
+        "XLU": walk(0.00020, 0.009),
+        "SMH": walk(0.00045, 0.018),
+        "VGT": walk(0.00035, 0.012),
+        "IGV": walk(0.00032, 0.013),
+        "MU": walk(0.0005, 0.025, 20.0),
+        "000660.KS": walk(0.0004, 0.022, 30000.0),
+        "005930.KS": walk(0.00035, 0.018, 40000.0),
+        "KRW=X": pd.Series(1100.0 + np.linspace(0.0, 100.0, n), index=idx),
+    }
+    # Late-listed ETF: XLRE lists 2002-06-03
+    late_idx = idx[idx >= pd.Timestamp("2002-06-03")]
+    closes["XLRE"] = walk(0.0002, 0.011, 30.0, s_idx=late_idx)
+    return closes
+
+
+def test_mem_never_in_u1_or_u2() -> None:
+    etf_cfg = load_run_config()["beat_qqq_test"]
+    closes = _synthetic_etf_closes()
+    mem = pd.Series(
+        np.linspace(1.0, 2.5, len(closes["QQQ"])), index=closes["QQQ"].index, name="MEM"
+    )
+    # Even if MEM is also placed in closes, it must NEVER enter u1, u2, kf49 or kf10
+    closes_with_mem = {**closes, "MEM": mem}
+    for umap in ("u1", "u2"):
+        bed = bd.build_etf_bed(closes_with_mem, etf_cfg, mem=mem, universe_map=umap)
+        assert "MEM" in bed.panel.assets
+        mem_idx = bed.panel.assets.index("MEM")
+        for u_key in ("u1", "u2", "kf49", "kf10"):
+            assert mem_idx not in bed.universes[u_key], f"MEM leaked into {u_key} (map={umap})"
+        if umap == "u1":
+            np.testing.assert_array_equal(bed.universes["kf49"], bed.universes["u1"])
+            np.testing.assert_array_equal(bed.universes["kf10"], bed.universes["u1"])
+        else:
+            np.testing.assert_array_equal(bed.universes["kf49"], bed.universes["u2"])
+            np.testing.assert_array_equal(bed.universes["kf10"], bed.universes["u1"])
+
+
+def test_etf_eligible_after_12_months_listing() -> None:
+    etf_cfg = load_run_config()["beat_qqq_test"]
+    closes = _synthetic_etf_closes(start="2000-01-03", end="2010-12-31")
+    bed = bd.build_etf_bed(closes, etf_cfg, universe_map="u1")
+    p = bed.panel
+    xlre = p.assets.index("XLRE")
+    xlk = p.assets.index("XLK")
+    min_firms = int(etf_cfg["min_firms"])
+    me = p.month_ends
+
+    # XLRE starts 2002-06-03: 11 months later (2003-05-30) NOT eligible; 12 months (2003-06-30) YES
+    t_11m = int(np.flatnonzero(me == pd.Timestamp("2003-05-30"))[0])
+    t_12m = int(np.flatnonzero(me == pd.Timestamp("2003-06-30"))[0])
+    assert not bool(p.eligible(t_11m, 0, min_firms)[xlre])
+    assert not bool(p.eligible(t_11m, 12, min_firms)[xlre])
+    assert bool(p.eligible(t_12m, 0, min_firms)[xlre])
+    assert bool(p.eligible(t_12m, 12, min_firms)[xlre])
+
+    # XLK starts 2000-01-03: not eligible at month 11 (2000-12-29), eligible at month 12 (2001-01-31)
+    t_xlk_11 = int(np.flatnonzero(me == pd.Timestamp("2000-12-29"))[0])
+    t_xlk_12 = int(np.flatnonzero(me == pd.Timestamp("2001-01-31"))[0])
+    assert not bool(p.eligible(t_xlk_11, 0, min_firms)[xlk])
+    assert bool(p.eligible(t_xlk_12, 0, min_firms)[xlk])
+    # All ETF costs on 1999+ fills are 15 bp
+    assert np.allclose(bed.costs[bed.starts], 0.0015)
+
+
+def test_drag_and_swap_spread_reduce_mem_daily_return_exactly() -> None:
+    days_2021 = pd.bdate_range("2021-01-01", "2021-12-31").drop(
+        pd.to_datetime(
+            [
+                "2021-01-01",
+                "2021-01-18",
+                "2021-02-15",
+                "2021-04-02",
+                "2021-05-31",
+                "2021-07-05",
+                "2021-09-06",
+                "2021-11-25",
+                "2021-12-24",
+            ]
+        )
+    )
+    assert len(days_2021) == 252
+    year = pd.Timedelta(days=365)
+    cal = (days_2021 - year).append(days_2021)
+    r = pd.Series(0.001, index=cal, name="MEM")
+    r.iloc[5] = np.nan
+
+    out = bd.apply_mem_drag(r, drag_annual=-0.03, swap_spread=0.007)
+    assert np.isnan(out.iloc[5])
+    # In the 2021 year every trailing 365-day window has exactly 252 rows
+    np.testing.assert_allclose(
+        out.loc[days_2021].to_numpy(), 0.001 + (-0.03 - 0.007) / 252.0, rtol=1e-13, atol=1e-15
+    )
+
+    out_swap = bd.apply_mem_drag(r, drag_annual=0.0, swap_spread=0.007)
+    np.testing.assert_allclose(
+        out_swap.loc[days_2021].to_numpy(), 0.001 - 0.007 / 252.0, rtol=1e-13, atol=1e-15
+    )
+
+    with pytest.raises(ValueError, match="drag_annual"):
+        bd.apply_mem_drag(r, drag_annual=0.03)
+    with pytest.raises(ValueError, match="swap_spread"):
+        bd.apply_mem_drag(r, drag_annual=-0.03, swap_spread=-0.001)
+
+    # Also verify build_mem_variants builds both equal and kr_45_45_10 with exact weighting
+    full_cfg = load_run_config()
+    lev_cfg = {
+        **full_cfg["leverage_test"],
+        "basket": {**full_cfg["leverage_test"]["basket"], "start": "2004-01-02"},
+    }
+    idx = pd.bdate_range("2004-01-02", "2006-12-29")
+    # Constant daily returns in USD: MU +0.001, 000660.KS +0.002, 005930.KS +0.003, flat FX
+    mu = pd.Series(10.0 * (1.001 ** np.arange(len(idx))), index=idx)
+    sk = pd.Series(10000.0 * (1.002 ** np.arange(len(idx))), index=idx)
+    ss = pd.Series(20000.0 * (1.003 ** np.arange(len(idx))), index=idx)
+    fx = pd.Series(1000.0, index=idx)
+    variants = bd.build_mem_variants(
+        {"MU": mu, "000660.KS": sk, "005930.KS": ss, "KRW=X": fx},
+        lev_cfg,
+        full_cfg["beat_qqq_test"],
+    )
+    assert set(variants.keys()) == {"equal", "kr_45_45_10"}
+    # kr_45_45_10 puts 90% in higher-drift KR stocks -> strictly above equal-weight
+    assert float(variants["kr_45_45_10"].iloc[-1]) > float(variants["equal"].iloc[-1])
+    # Check exact daily return difference: (0.45*0.003 + 0.45*0.002 + 0.10*0.001) - mean(0.001,0.002,0.003)
+    exp_diff = (0.45 * 0.003 + 0.45 * 0.002 + 0.10 * 0.001) - (0.001 + 0.002 + 0.003) / 3.0
+    got_diff = float(
+        variants["kr_45_45_10"].pct_change().iloc[10] - variants["equal"].pct_change().iloc[10]
+    )
+    assert got_diff == pytest.approx(exp_diff, abs=1e-12)
+
+
+def test_u2_tracking_table_reports_corr_te_and_return_gap() -> None:
+    etf_cfg = load_run_config()["beat_qqq_test"]
+    kf = _long_kf("2005-01-03", "2008-12-31", seed=23)
+    # Build real monthly returns in kf.ind49_m from kf.ind49_d
+    ind49_m = bd.compound_monthly(kf.ind49_d)
+    kf = kfrench.KFData(**{**kf.__dict__, "ind49_m": ind49_m})
+    # SMH tracks Chips exactly + 0.001/mo extra; IGV tracks Softw with small noise
+    chips_lv = (1.0 + kf.ind49_d["Chips"] + 0.00005).cumprod() * 100.0
+    softw_lv = (1.0 + kf.ind49_d["Softw"]).cumprod() * 100.0
+    tbl = bd.u2_tracking_table(kf, {"SMH": chips_lv, "IGV": softw_lv}, etf_cfg)
+    by_ind = tbl.set_index("kf49_industry")
+    assert "Chips" in by_ind.index and "Softw" in by_ind.index
+    assert by_ind.loc["Chips", "etf"] == "SMH"
+    assert by_ind.loc["Chips", "monthly_corr"] == pytest.approx(1.0, abs=1e-4)
+    assert by_ind.loc["Chips", "ann_return_gap"] > 0.0
+    assert by_ind.loc["Softw", "tracking_error_ann"] == pytest.approx(0.0, abs=1e-4)
+    assert int(by_ind.loc["Chips", "n_months"]) >= 40

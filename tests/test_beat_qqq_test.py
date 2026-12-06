@@ -436,9 +436,79 @@ def test_fmp_qqq_paging_combines_chunks_and_handles_missing_key(
     assert bt._fetch_fmp_qqq() is None
 
 
-def test_cli_etf_raises_not_implemented() -> None:
-    with pytest.raises(NotImplementedError, match="etf"):
-        bt.main(["--stage", "etf"])
+def test_cli_etf_end_to_end_with_mocked_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`--stage etf` CLI loads inputs, runs Part B, writes .md/.csv/.json/sidecar/ledger."""
+    syn = _synthetic_etf_stage_inputs(seed=202)
+    confirm_json = tmp_path / "beat_qqq_confirm.json"
+    confirm_payload = {
+        "spec_sha": bt.SPEC_BLOB_SHA,
+        "git_sha": "abc1234",
+        "generated_utc": "2026-12-06T00:00:00+00:00",
+        "rerun": False,
+        "kf_vintage": "synthetic",
+        "kf_shas": {"49_Industry_Portfolios_CSV.zip": "a" * 64},
+        "seed": int(CFG["boot"]["seed"]),
+        "M": 188,
+        "carried": [],
+        "confirm_data_touched": False,
+        "provisional_pass": [],
+        "verdicts": {
+            "A00": {
+                "verdict": "REF",
+                "reason": "reference",
+                "r6_pending": False,
+                "source_stage": "design",
+            },
+            "A02": {
+                "verdict": "FAIL",
+                "reason": "wrong sign",
+                "r6_pending": False,
+                "source_stage": "design",
+            },
+        },
+        "confirm_rows": [],
+    }
+    confirm_json.write_text(json.dumps(confirm_payload))
+
+    monkeypatch.setattr(
+        bt,
+        "_load_etf_inputs",
+        lambda cfg, full_cfg, *, as_of, confirm_path=None: (
+            syn["closes"],
+            syn["mem_variants"],
+            syn["rf_daily"],
+            syn["dexthus"],
+            syn["kf"],
+            confirm_payload,
+            ["synthetic loader"],
+        ),
+    )
+    orig_run_etf = bt.run_etf
+
+    def _fast_etf(*args, **kwargs):
+        kwargs["boot_override"] = {
+            "output_B": 19,
+            "input_B": 6,
+            "cohort_B": 19,
+            "blocks": ["pw", 12, 24],
+        }
+        kwargs["u1_configs"] = {"A02": br.CONFIGS["A02"]}
+        return orig_run_etf(*args, **kwargs)
+
+    monkeypatch.setattr(bt, "run_etf", _fast_etf)
+    monkeypatch.setattr(bt, "TRIALS_PATH", tmp_path / "trials.csv")
+    monkeypatch.setattr(bt, "ETF_JSON_PATH", tmp_path / "beat_qqq_etf.json")
+    stem = tmp_path / "beat_qqq_test_etf"
+    bt.main(["--stage", "etf", "--stem", str(stem)])
+    assert stem.with_suffix(".md").exists()
+    assert stem.with_suffix(".csv").exists()
+    assert stem.with_suffix(".csv.meta.json").exists()
+    assert (tmp_path / "beat_qqq_etf.json").exists()
+    with (tmp_path / "trials.csv").open(newline="") as f:
+        t_rows = list(csv.DictReader(f))
+    assert len(t_rows) == 1 and t_rows[0]["stage"] == "etf"
 
 
 def test_supplementary_m60_matches_full_horizon_60_sim() -> None:
@@ -1178,3 +1248,638 @@ def test_confirm_end_to_end_synthetic_non_empty(tmp_path: Path) -> None:
     # Spec appendix ก: A09 uses min_months=60 in confirm stage
     a09_confirm = bt._rule_for_confirm("A09")
     assert isinstance(a09_confirm, br.VolManaged) and a09_confirm.min_months == 60
+
+
+# ---- Task 11: ETF stage (Part B), DRAM stresses, shocks, abandonment, THB & R6 ---------
+
+
+def _synthetic_etf_stage_inputs(
+    seed: int = 303, start: str = "2000-01-03", end: str = "2022-12-30"
+) -> dict:
+    """Offline synthetic ETF universe + MEM variants + RF + DEXTHUS + KF spanning 2000s-2020s."""
+    rng = np.random.default_rng(seed)
+    idx = pd.bdate_range(start, end)
+    n = len(idx)
+
+    def walk(mu: float, sig: float, p0: float = 100.0, s_idx: pd.DatetimeIndex = idx) -> pd.Series:
+        r = rng.normal(mu, sig, len(s_idx))
+        return pd.Series(p0 * np.cumprod(1.0 + r), index=s_idx)
+
+    # Inject a deterministic >35% market drawdown in 2008 so contribution shocks fire
+    spy_r = rng.normal(0.0003, 0.009, n)
+    crash_mask = (idx >= pd.Timestamp("2008-03-01")) & (idx <= pd.Timestamp("2008-11-30"))
+    spy_r[crash_mask] = -0.004
+    spy = pd.Series(100.0 * np.cumprod(1.0 + spy_r), index=idx, name="SPY")
+
+    qqq_r = spy_r * 1.1 + rng.normal(0.00005, 0.005, n)
+    qqq = pd.Series(50.0 * np.cumprod(1.0 + qqq_r), index=idx, name="QQQ")
+
+    etf_cfg = load_run_config()["beat_qqq_test"]
+    u1_tks = list(etf_cfg["etf_universe"]["u1"])
+    u2_tks = list(dict.fromkeys(etf_cfg["etf_universe"]["u2"].values()))
+    named_tks = ["SMH", "VGT", "IGV", "CIBR"]
+    closes: dict[str, pd.Series] = {"QQQ": qqq, "SPY": spy}
+    for j, tk in enumerate(dict.fromkeys([*u1_tks, *u2_tks, *named_tks])):
+        if tk in closes:
+            continue
+        mu = 0.00035 if tk in ("SMH", "VGT", "XLK", "IGV") else 0.00022
+        if tk == "XLRE":
+            s_idx = idx[idx >= pd.Timestamp("2015-10-01")]
+        elif tk == "XLC":
+            s_idx = idx[idx >= pd.Timestamp("2018-06-01")]
+        elif tk == "CIBR":
+            s_idx = idx[idx >= pd.Timestamp("2015-07-01")]
+        else:
+            s_idx = idx
+        closes[tk] = walk(mu + 0.00001 * (j % 5), 0.013, 40.0 + j, s_idx=s_idx)
+
+    # Memory makers (starting 2003-12)
+    m_idx = idx[idx >= pd.Timestamp("2003-12-01")]
+    mu_s = walk(0.00055, 0.022, 15.0, s_idx=m_idx)
+    sk_s = walk(0.00050, 0.020, 25000.0, s_idx=m_idx)
+    ss_s = walk(0.00045, 0.016, 35000.0, s_idx=m_idx)
+    krw_fx = pd.Series(1150.0 + 100.0 * np.sin(np.linspace(0, 6, len(m_idx))), index=m_idx)
+    closes.update({"MU": mu_s, "000660.KS": sk_s, "005930.KS": ss_s, "KRW=X": krw_fx})
+
+    full_cfg = load_run_config()
+    mem_variants = bd.build_mem_variants(closes, full_cfg["leverage_test"], etf_cfg)
+    rf_daily = pd.Series(0.0001, index=idx, name="RF")
+    dexthus = pd.Series(32.0 + 6.0 * np.sin(np.linspace(0, 8, n)), index=idx, name="DEXTHUS")
+
+    # Tiny synthetic KFData covering U2 industry names for tracking table
+    u2_inds = list(etf_cfg["etf_universe"]["u2"].keys())
+    ind49_d = pd.DataFrame(
+        {
+            ind: closes[etf_cfg["etf_universe"]["u2"][ind]].pct_change().reindex(idx).fillna(0.0)
+            + rng.normal(0.0, 0.002, n)
+            for ind in u2_inds
+        },
+        index=idx,
+    )
+    ind49_m = bd.compound_monthly(ind49_d)
+    empty_m = pd.DataFrame(index=ind49_m.index)
+    kf = kfrench.KFData(
+        ind49_d=ind49_d,
+        ind49_m=ind49_m,
+        ind49_m_xd=ind49_m,
+        firms49_m=pd.DataFrame(30.0, index=ind49_m.index, columns=ind49_m.columns),
+        size49_m=pd.DataFrame(500.0, index=ind49_m.index, columns=ind49_m.columns),
+        ind10_d=ind49_d.iloc[:, :2],
+        ind10_m=ind49_m.iloc[:, :2],
+        ind10_m_xd=ind49_m.iloc[:, :2],
+        firms10_m=pd.DataFrame(30.0, index=ind49_m.index, columns=ind49_m.columns[:2]),
+        p6_d=ind49_d.iloc[:, :2],
+        p6_m=empty_m,
+        p6_m_xd=empty_m,
+        ff_d=pd.DataFrame({"Mkt-RF": spy_r, "SMB": 0.0, "HML": 0.0, "RF": 0.0001}, index=idx),
+        ff_m=empty_m,
+    )
+    return {
+        "closes": closes,
+        "mem_variants": mem_variants,
+        "rf_daily": rf_daily,
+        "dexthus": dexthus,
+        "kf": kf,
+    }
+
+
+def _flat_bed_for_stress(
+    n_months: int = 100,
+    *,
+    mem_rets: np.ndarray | None = None,
+    smh_rets: np.ndarray | None = None,
+    qqq_rets: np.ndarray | None = None,
+    spy_rets: np.ndarray | None = None,
+    rf_rets: np.ndarray | None = None,
+    cost: float = 0.0015,
+) -> bd.Bed:
+    """Deterministic synthetic ETF bed on monthly rows (exact fill-to-fill returns & levels)."""
+    me = pd.date_range("2004-01-31", periods=n_months, freq="ME")
+    fills = pd.DatetimeIndex([*(d + pd.offsets.BDay(1) for d in me[:-1]), pd.NaT])
+    assets = ("SMH", "VGT", "IGV", "MEM", "B", "M", "RF")
+    n_a = len(assets)
+    mret = np.zeros((n_months, n_a))
+    mret[:, 0] = 0.01 if smh_rets is None else smh_rets
+    mret[:, 1] = 0.008
+    mret[:, 2] = 0.006
+    mret[:, 3] = 0.01 if mem_rets is None else mem_rets
+    mret[:, 4] = 0.01 if qqq_rets is None else qqq_rets
+    mret[:, 5] = 0.008 if spy_rets is None else spy_rets
+    mret[:, 6] = 0.001 if rf_rets is None else rf_rets
+    mret[-2:, :] = np.nan
+
+    # Levels consistent with monthly returns (month-end level[t] = prod_{0..t-1}(1+r))
+    lv = np.ones((n_months, n_a))
+    for t in range(1, n_months):
+        r_prev = np.nan_to_num(mret[t - 1], nan=0.0)
+        lv[t] = lv[t - 1] * (1.0 + r_prev)
+    hi365 = np.empty_like(lv)
+    for t in range(n_months):
+        hi365[t] = lv[max(0, t - 12) : t + 1].max(axis=0)
+
+    panel = bd.SignalPanel(
+        assets=assets,
+        month_ends=me,
+        fill_level=lv.copy(),
+        month_ret=mret,
+        me_level=lv,
+        hi365=hi365,
+        rv_month=np.full((n_months, n_a), 0.0002),
+        vol182=np.full((n_months, n_a), 0.15),
+        firms=np.full((n_months, n_a), np.inf),
+        alive=np.ones((n_months, n_a), dtype=bool),
+        month_ok=np.ones((n_months, n_a), dtype=bool),
+        fills=fills,
+    )
+    costs = np.full(n_months, cost)
+    costs[-1] = np.nan
+    last_out = n_months - 3
+    starts = np.array([0], dtype=int)
+    return bd.Bed(
+        panel=panel,
+        universes={
+            "u1": np.array([], dtype=int),
+            "u2": np.array([0, 2]),
+            "kf49": np.array([]),
+            "kf10": np.array([]),
+        },
+        col={"B": 4, "M": 5, "RF": 6},
+        benchmarks=("B",),
+        costs=costs,
+        starts=starts,
+        last_outcome=last_out,
+    )
+
+
+def test_closure_moves_to_smh_after_one_cash_month() -> None:
+    n_m = 95
+    mem_r = np.full(n_m, 0.01)
+    # MEM crashes in months 8 & 9 -> hits deepest drawdown at month-end 10 (age 10)
+    mem_r[8] = -0.25
+    mem_r[9] = -0.30
+    # After closure, MEM surges wildly (must NOT be earned after age 10!)
+    mem_r[10:] = 0.20
+
+    smh_r = np.full(n_m, 0.01)
+    smh_r[10] = 0.05  # month 10 (cash month): cohort must earn RF, NOT SMH!
+    smh_r[11] = 0.12  # month 11 (moved into SMH): cohort MUST earn SMH!
+    smh_r[12:] = 0.02
+
+    rf_r = np.full(n_m, 0.001)
+    rf_r[10] = 0.005  # distinct RF return during the 1-month cash parking
+
+    bed = _flat_bed_for_stress(n_m, mem_rets=mem_r, smh_rets=smh_r, rf_rets=rf_r, cost=0.0015)
+    etf_cfg = load_run_config()["beat_qqq_test"]
+    h1 = bt.NamedPortfolioRule("H1", weights={"MEM": 1.0}, mode="drift")
+
+    # Use lump-only schedule (1.0 at age 0, 0 after) to verify exact month-by-month returns
+    lump_only = np.zeros(84)
+    lump_only[0] = 1.0
+    res, closure_ages = bt.simulate_closure(
+        h1, bed, etf_cfg, starts=np.array([0]), contrib=lump_only
+    )
+    assert int(closure_ages[0]) == 10
+    k = 0.0015
+    # Before closure: earns MEM identically
+    np.testing.assert_allclose(res.cohort_ret[0, 1:10], mem_r[1:10], rtol=1e-12)
+    # Month 10 (closure fill -> fill 11): pays 1-side sell cost k on MEM, earns RF (0.005)
+    assert res.cohort_ret[0, 10] == pytest.approx((1.0 - k) * (1.0 + rf_r[10]) - 1.0, rel=1e-12)
+    # Month 11 (reinvest cash -> SMH): pays 1-side buy cost k on SMH, earns SMH (0.12)
+    assert res.cohort_ret[0, 11] == pytest.approx((1.0 - k) * (1.0 + smh_r[11]) - 1.0, rel=1e-12)
+    # Month 12+ (held in SMH): earns SMH (0.02), never MEM (0.20)
+    np.testing.assert_allclose(res.cohort_ret[0, 12:20], smh_r[12:20], rtol=1e-12)
+
+    # Multi-sleeve H2: after closure + 1m cash, MEM weight merges into SMH
+    h2 = bt.NamedPortfolioRule(
+        "H2", weights={"SMH": 0.35, "MEM": 0.30, "VGT": 0.20, "IGV": 0.15}, mode="deep_dip"
+    )
+    res_h2, c_ages_h2 = bt.simulate_closure(h2, bed, etf_cfg, starts=np.array([0]))
+    assert int(c_ages_h2[0]) == 10
+    assert np.isfinite(res_h2.wealth).all()
+    # Without MEM surge after month 10, closed H2 must have much lower wealth than disciplined H2
+    res_h2_disc = bt.sim.simulate(h2, bed, starts=np.array([0]))
+    assert res_h2.wealth[0, 60] < res_h2_disc.wealth[0, 60]
+
+
+def test_closure_separate_dd_horizon_60_vs_84_and_monotone_floor() -> None:
+    n_m = 95
+    mem_r = np.full(n_m, 0.01)
+    # Moderate -35% crash at age 30 (inside m=60), followed by recovery to new peak,
+    # then deeper -60% crash at age 70 (only inside m=84).
+    mem_r[29] = -0.35
+    mem_r[30:40] = 0.08
+    mem_r[69] = -0.60
+    mem_r[70:] = 0.10
+    smh_r = np.full(n_m, 0.01)
+    bed = _flat_bed_for_stress(n_m, mem_rets=mem_r, smh_rets=smh_r, cost=0.0015)
+    etf_cfg = load_run_config()["beat_qqq_test"]
+    h1 = bt.NamedPortfolioRule("H1", weights={"MEM": 1.0}, mode="drift")
+    lump_only = np.zeros(84)
+    lump_only[0] = 1.0
+
+    res_disc = bt.sim.simulate(h1, bed, starts=np.array([0]), contrib=lump_only)
+    res_60, ages_60 = bt.simulate_closure(
+        h1, bed, etf_cfg, starts=np.array([0]), contrib=lump_only, dd_horizon=60
+    )
+    res_84, ages_84 = bt.simulate_closure(
+        h1, bed, etf_cfg, starts=np.array([0]), contrib=lump_only, dd_horizon=84
+    )
+    # 5Y horizon closes at age 30 (does not leak year 6-7 crash or escape closure)
+    assert int(ages_60[0]) == 30
+    assert res_60.wealth[0, 60] < res_disc.wealth[0, 60]
+    # 7Y horizon closes at age 70 (leaves m=60 untouched, alters m=84)
+    assert int(ages_84[0]) == 70
+    assert res_84.wealth[0, 60] == pytest.approx(res_disc.wealth[0, 60], rel=1e-12)
+    assert res_84.wealth[0, 84] < res_disc.wealth[0, 84]
+
+    # Monotone non-decreasing MEM still closes at age >= 1 (never 0)
+    bed_mono = _flat_bed_for_stress(n_m, mem_rets=np.full(n_m, 0.01), cost=0.0015)
+    _, ages_mono = bt.simulate_closure(
+        h1, bed_mono, etf_cfg, starts=np.array([0]), contrib=lump_only, dd_horizon=60
+    )
+    assert int(ages_mono[0]) >= 1
+
+
+def test_contribution_pause_starts_at_first_30pct_drawdown_month() -> None:
+    n_m = 115
+    spy_r = np.full(n_m, 0.005)
+    # Months 10, 11 drop SPY sharply so at month-end 12 (age 12 for start 0) DD <= -30%.
+    # With +0.5%/mo afterwards, the 12-month peak rolls off after row 22 so rows 12..22 stay <= -30%
+    # and row 23+ recovers above -30%.
+    spy_r[10] = -0.20
+    spy_r[11] = -0.20  # (0.8)*(0.8) = 0.64 -> DD = -36% at row 12
+    bed = _flat_bed_for_stress(n_m, spy_rets=spy_r)
+    etf_cfg = load_run_config()["beat_qqq_test"]
+
+    # Confirm start 15 truly begins mid-crash (both row 14 and row 15 have DD <= -30%)
+    m_col = bed.col["M"]
+    dd_spy = bed.panel.me_level[:, m_col] / bed.panel.hi365[:, m_col] - 1.0
+    assert dd_spy[14] <= -0.30 and dd_spy[15] <= -0.30
+    assert (dd_spy[24:] > -0.30).all()
+
+    # Start 0 hits at age 12; start 12 hits at age 0 (entry); start 15 hits at age 0 (mid-crash);
+    # start 24 starts post-recovery and never hits -30%.
+    starts = np.array([0, 12, 15, 24], dtype=int)
+    c_p6, hit_p6 = bt.build_contribution_shock(bed, starts, etf_cfg, kind="pause", months=6)
+    assert list(hit_p6) == [12, 0, 0, -1]
+    assert c_p6.shape == (4, 84)
+    np.testing.assert_allclose(c_p6.sum(axis=1), 1.0, rtol=1e-12)
+    # Cohort 0: ages 12..17 paused (0.0), age 18 resumes with same rate as age 11, ages 60+ still 0
+    np.testing.assert_allclose(c_p6[0, 12:18], 0.0)
+    assert c_p6[0, 18] == pytest.approx(c_p6[0, 11], rel=1e-12)
+    np.testing.assert_allclose(c_p6[0, 60:], 0.0)
+    # Cohort 1 (entry at age 0) & Cohort 2 (mid-crash at age 0): lump preserved, ages 1..5 paused
+    for ci in (1, 2):
+        assert c_p6[ci, 0] > 0.0
+        np.testing.assert_allclose(c_p6[ci, 1:6], 0.0)
+        assert c_p6[ci, 6] > 0.0
+    # Cohort 3 (post-recovery, never hits -30%): identical to default cash_schedule
+    np.testing.assert_allclose(c_p6[3], bt.sim.cash_schedule(etf_cfg), rtol=1e-12)
+
+    # Pause 12m
+    c_p12, _ = bt.build_contribution_shock(bed, starts, etf_cfg, kind="pause", months=12)
+    np.testing.assert_allclose(c_p12[0, 12:24], 0.0)
+    assert c_p12[0, 24] == pytest.approx(c_p12[0, 11], rel=1e-12)
+
+    # Cut 50% for 12m
+    c_cut, _ = bt.build_contribution_shock(
+        bed, starts, etf_cfg, kind="cut", months=12, cut_frac=0.50
+    )
+    np.testing.assert_allclose(c_cut[0, 12:24], 0.50 * c_cut[0, 11], rtol=1e-12)
+    assert c_cut[0, 24] == pytest.approx(c_cut[0, 11], rel=1e-12)
+
+
+def test_abandonment_switches_once_and_stays_in_qqq() -> None:
+    etf_cfg = load_run_config()["beat_qqq_test"]
+    n_m = 95
+    # Case A: W_k / W_B <= 0.75 trigger (QQQ flat 0%, MEM falls so W_k/W_B <= 0.75 at age 5, then MEM moons)
+    qqq_r = np.full(n_m, 0.005)
+    mem_r = np.full(n_m, 0.005)
+    mem_r[0:5] = -0.06  # after 5 months, rel wealth drops below 0.75
+    mem_r[5:] = 0.15  # massive rally AFTER abandonment -> abandoned investor MUST miss it!
+
+    bed = _flat_bed_for_stress(n_m, mem_rets=mem_r, qqq_rets=qqq_r, cost=0.0015)
+    h1 = bt.NamedPortfolioRule("H1", weights={"MEM": 1.0}, mode="drift")
+    lump_only = np.zeros(84)
+    lump_only[0] = 1.0
+    res_b = bt.sim.simulate(br.NULL_RULE, bed, starts=np.array([0]), contrib=lump_only)
+    res_disc = bt.sim.simulate(h1, bed, starts=np.array([0]), contrib=lump_only)
+    res_ab, ab_age = bt.simulate_abandonment(
+        h1, bed, res_b, etf_cfg, starts=np.array([0]), contrib=lump_only
+    )
+    trig = int(ab_age[0])
+    assert 1 <= trig <= 6
+    # Before trigger: identical to disciplined run
+    np.testing.assert_allclose(
+        res_ab.cohort_ret[0, :trig], res_disc.cohort_ret[0, :trig], rtol=1e-12
+    )
+    # At trigger: liquidated 100% into QQQ paying two-way cost (2*k)
+    k = 0.0015
+    assert res_ab.cohort_ret[0, trig] == pytest.approx(
+        (1.0 - 2.0 * k) * (1.0 + qqq_r[trig]) - 1.0, rel=1e-12
+    )
+    # After trigger: stays 100% in QQQ forever, never switches back even as MEM returns +15%/mo
+    np.testing.assert_allclose(res_ab.cohort_ret[0, trig + 1 :], qqq_r[trig + 1 : 84], rtol=1e-12)
+    assert res_ab.wealth[0, 60] < res_disc.wealth[0, 60] * 0.1
+
+    # Case B: TWR DD <= -0.50 trigger when W_k / W_B == 1.0 (both crash together)
+    crash_r = np.full(n_m, 0.005)
+    crash_r[2:5] = -0.25  # (0.75)^3 = 0.421875 -> TWR DD = -57.8% <= -50%
+    bed_dd = _flat_bed_for_stress(n_m, mem_rets=crash_r, qqq_rets=crash_r, cost=0.0015)
+    res_b_dd = bt.sim.simulate(br.NULL_RULE, bed_dd, starts=np.array([0]), contrib=lump_only)
+    _, ab_age_dd = bt.simulate_abandonment(
+        h1, bed_dd, res_b_dd, etf_cfg, starts=np.array([0]), contrib=lump_only
+    )
+    assert int(ab_age_dd[0]) == 5
+
+    # Case C: Never triggers -> identical to disciplined run
+    calm_r = np.full(n_m, 0.01)
+    bed_calm = _flat_bed_for_stress(n_m, mem_rets=calm_r, qqq_rets=calm_r, cost=0.0015)
+    res_b_c = bt.sim.simulate(br.NULL_RULE, bed_calm, starts=np.array([0]), contrib=lump_only)
+    res_d_c = bt.sim.simulate(h1, bed_calm, starts=np.array([0]), contrib=lump_only)
+    res_a_c, ab_age_c = bt.simulate_abandonment(
+        h1, bed_calm, res_b_c, etf_cfg, starts=np.array([0]), contrib=lump_only
+    )
+    assert int(ab_age_c[0]) == -1
+    np.testing.assert_allclose(res_a_c.wealth, res_d_c.wealth, rtol=1e-12)
+
+
+def test_r6_can_only_downgrade() -> None:
+    confirm_payload = {
+        "verdicts": {
+            "A00": {
+                "verdict": "REF",
+                "reason": "reference",
+                "r6_pending": False,
+                "source_stage": "design",
+            },
+            "PASS_OK": {
+                "verdict": "PASS",
+                "reason": "provisional PASS",
+                "r6_pending": True,
+                "source_stage": "confirm",
+            },
+            "PASS_ZERO": {
+                "verdict": "PASS",
+                "reason": "provisional PASS",
+                "r6_pending": True,
+                "source_stage": "confirm",
+            },
+            "PASS_NEG_E1": {
+                "verdict": "PASS",
+                "reason": "provisional PASS",
+                "r6_pending": True,
+                "source_stage": "confirm",
+            },
+            "PASS_NEG_E2": {
+                "verdict": "PASS",
+                "reason": "provisional PASS",
+                "r6_pending": True,
+                "source_stage": "confirm",
+            },
+            "PASS_MISSING": {
+                "verdict": "PASS",
+                "reason": "provisional PASS",
+                "r6_pending": True,
+                "source_stage": "confirm",
+            },
+            "UNP_GOOD_ETF": {
+                "verdict": "UNPROVEN",
+                "reason": "failed C1",
+                "r6_pending": False,
+                "source_stage": "confirm",
+            },
+            "FAIL_GOOD_ETF": {
+                "verdict": "FAIL",
+                "reason": "wrong sign",
+                "r6_pending": False,
+                "source_stage": "design",
+            },
+        }
+    }
+    u1_metrics = {
+        "PASS_OK": {"E1_60": 0.04, "E2_60": 0.08, "E1_84": 0.05, "E2_84": 0.10},
+        "PASS_ZERO": {"E1_60": 0.0, "E2_60": 0.0, "E1_84": 0.0, "E2_84": 0.0},
+        "PASS_NEG_E1": {"E1_60": 0.04, "E2_60": 0.08, "E1_84": -0.001, "E2_84": 0.10},
+        "PASS_NEG_E2": {"E1_60": 0.04, "E2_60": -0.01, "E1_84": 0.05, "E2_84": 0.10},
+        "UNP_GOOD_ETF": {"E1_60": 0.25, "E2_60": 0.40, "E1_84": 0.30, "E2_84": 0.45},
+        "FAIL_GOOD_ETF": {"E1_60": 0.25, "E2_60": 0.40, "E1_84": 0.30, "E2_84": 0.45},
+    }
+    df = bt.apply_r6_downgrade(confirm_payload, u1_metrics).set_index("config")
+
+    assert df.loc["A00", "final_verdict"] == "REF"
+    assert df.loc["PASS_OK", "final_verdict"] == "PASS"
+    assert df.loc["PASS_OK", "r6_status"] == "PASS"
+    # Boundary >= 0 passes R6
+    assert df.loc["PASS_ZERO", "final_verdict"] == "PASS"
+    # Failures & missing downgrade PASS -> UNPROVEN
+    assert df.loc["PASS_NEG_E1", "final_verdict"] == "UNPROVEN"
+    assert df.loc["PASS_NEG_E2", "final_verdict"] == "UNPROVEN"
+    assert df.loc["PASS_MISSING", "final_verdict"] == "UNPROVEN"
+    # NEVER upgrades UNPROVEN or FAIL even with giant positive ETF outcomes
+    assert df.loc["UNP_GOOD_ETF", "final_verdict"] == "UNPROVEN"
+    assert df.loc["FAIL_GOOD_ETF", "final_verdict"] == "FAIL"
+
+
+def test_run_etf_end_to_end_synthetic(tmp_path: Path) -> None:
+    """Synthetic end-to-end ETF stage verifying H1-H4, stresses, shocks, LOO, THB, abandon, decades & outputs."""
+    syn = _synthetic_etf_stage_inputs(seed=404)
+    etf_cfg = load_run_config()["beat_qqq_test"]
+    confirm_payload = {
+        "spec_sha": bt.SPEC_BLOB_SHA,
+        "git_sha": "abc1234",
+        "generated_utc": "2026-12-06T00:00:00+00:00",
+        "rerun": False,
+        "kf_vintage": "synthetic",
+        "kf_shas": {"49_Industry_Portfolios_CSV.zip": "a" * 64},
+        "seed": int(etf_cfg["boot"]["seed"]),
+        "M": 188,
+        "carried": ["A02"],
+        "confirm_data_touched": True,
+        "provisional_pass": ["A02"],
+        "verdicts": {
+            "A00": {
+                "verdict": "REF",
+                "reason": "reference",
+                "r6_pending": False,
+                "source_stage": "design",
+            },
+            "A02": {
+                "verdict": "PASS",
+                "reason": "provisional PASS",
+                "r6_pending": True,
+                "source_stage": "confirm",
+            },
+            "A03": {
+                "verdict": "FAIL",
+                "reason": "wrong sign",
+                "r6_pending": False,
+                "source_stage": "design",
+            },
+        },
+        "confirm_rows": [],
+    }
+    res = bt.run_etf(
+        etf_cfg,
+        closes=syn["closes"],
+        mem_variants=syn["mem_variants"],
+        rf_daily=syn["rf_daily"],
+        dexthus=syn["dexthus"],
+        kf=syn["kf"],
+        confirm_payload=confirm_payload,
+        u1_configs={"A02": br.CONFIGS["A02"], "A03": br.CONFIGS["A03"]},
+        boot_override={"output_B": 19, "input_B": 6, "cohort_B": 19, "blocks": ["pw", 12, 24]},
+    )
+
+    # H1-H4 are descriptive hypotheses only — NEVER PASS
+    named = res["named_table"].set_index("config")
+    for h in ("H1", "H2", "H3", "H4"):
+        assert h in named.index
+        assert named.loc[h, "verdict"] == "HYPOTHESIS"
+        assert math.isfinite(float(named.loc[h, "E1_lo_60"]))
+        assert math.isfinite(float(named.loc[h, "E1_hi_60"]))
+        assert math.isfinite(float(named.loc[h, "E1_lo_84"]))
+        assert math.isfinite(float(named.loc[h, "E1_hi_84"]))
+
+    # DRAM stress matrix covers both proxies, swap spread, all drag levels and closure
+    ds = res["dram_stress"]
+    assert set(ds["proxy"].unique()) == {"equal", "kr_45_45_10"}
+    assert {
+        "drag_0pct",
+        "base_with_swap",
+        "drag_-3pct",
+        "drag_-8pct",
+        "drag_-15pct",
+        "closure_to_SMH_1m_cash",
+    }.issubset(set(ds["scenario"].unique()))
+
+    # Contribution shocks cover pause_6m, pause_12m, cut_50_12m and actually triggered on 2008 crash
+    cs = res["contrib_shocks"]
+    assert {"pause_6m", "pause_12m", "cut_50_12m"}.issubset(set(cs["scenario"].unique()))
+    assert (cs["n_hit"] > 0).any()
+
+    # Leave-one-sleeve-out covers H2, H3, H4 with fragile boolean flag
+    loo = res["loo"]
+    assert {"H2", "H3", "H4"}.issubset(set(loo["config"].unique()))
+    assert "fragile" in loo.columns
+
+    # THB row present with rank comparison
+    thb = res["thb"]
+    assert not thb.empty and "rank_changed" in thb.columns
+
+    # Abandonment row present side-by-side (with separate 60m & 84m abandonment counts)
+    ab = res["abandonment"]
+    assert not ab.empty and {"H1", "H2", "H3", "H4"}.issubset(set(ab["config"].unique()))
+    assert {"n_ab_60", "n_ab_84"}.issubset(ab.columns)
+    assert {"closure_age_med_60", "closure_age_med_84"}.issubset(ds.columns)
+
+    # U2 tracking table present before U2 usage
+    assert not res["u2_tracking"].empty
+    assert {"monthly_corr", "tracking_error_ann", "ann_return_gap"}.issubset(
+        res["u2_tracking"].columns
+    )
+
+    # Decade breakdowns present for main tables AND all 5 stress tables (2000s, 2010s)
+    for dk in ("named", "u1", "u2", "dram_stress", "contrib_shocks", "loo", "thb", "abandonment"):
+        dec_df = res["decades"][dk]
+        assert not dec_df.empty, f"missing decade breakdown for {dk}"
+        assert {"2000s", "2010s"}.issubset(set(dec_df["decade"].unique())), dk
+
+    # Report markdown checks: all required sections, ZERO blank cells, ZERO raw tuple rows
+    md = res["report_md"]
+    assert "อ่านก่อนอ้าง" in md and "Read Before Quoting" in md
+    assert bt.SPEC_BLOB_SHA in md
+    assert "R6" in md and "H1" in md and "H4" in md
+    assert "A11_v1" in md and "ci_src" in md
+    assert "Leave-One-Sleeve-Out" in md
+    assert "DEXTHUS" in md and "Abandonment" in md
+    assert "DRAM Stress Matrix — By Decade of Cohort Start" in md
+    assert "Contribution Shocks — By Decade of Cohort Start" in md
+    assert "Leave-One-Sleeve-Out — By Decade of Cohort Start" in md
+    assert "THB Cash-Flow Sensitivity — By Decade of Cohort Start" in md
+    assert "Behavioral Abandonment — By Decade of Cohort Start" in md
+    assert "|  |" not in md
+    assert "| ('" not in md
+    h1_rows = [ln for ln in md.splitlines() if ln.startswith("| H1 | ")]
+    assert len(h1_rows) >= 2 and all("|  |" not in r for r in h1_rows)
+
+    # Write outputs and verify strict JSON (no NaN/Inf)
+    stem = tmp_path / "etf_out"
+    etf_json = tmp_path / "beat_qqq_etf.json"
+    trials = tmp_path / "trials.csv"
+    bt.write_etf_outputs(res, stem=stem, etf_json_path=etf_json, trials_path=trials, rerun=False)
+    assert stem.with_suffix(".md").exists()
+    assert stem.with_suffix(".csv").exists()
+    assert stem.with_suffix(".csv.meta.json").exists()
+    parsed = json.loads(etf_json.read_text())
+    assert parsed["spec_sha"] == bt.SPEC_BLOB_SHA
+    assert "final_verdicts" in parsed and "named_summary" in parsed
+
+
+def test_read_confirm_payload_and_run_etf_reject_bad_spec_sha(tmp_path: Path) -> None:
+    missing = tmp_path / "does_not_exist.json"
+    with pytest.raises(RuntimeError, match="missing confirmation JSON"):
+        bt._read_confirm_payload(missing)
+
+    bad_path = tmp_path / "bad_confirm.json"
+    bad_path.write_text(json.dumps({"spec_sha": "0" * 40, "verdicts": {}}))
+    with pytest.raises(RuntimeError, match="spec_sha mismatch"):
+        bt._read_confirm_payload(bad_path)
+
+    syn = _synthetic_etf_stage_inputs(seed=405)
+    etf_cfg = load_run_config()["beat_qqq_test"]
+    with pytest.raises(RuntimeError, match="spec_sha mismatch"):
+        bt.run_etf(
+            etf_cfg,
+            closes=syn["closes"],
+            mem_variants=syn["mem_variants"],
+            rf_daily=syn["rf_daily"],
+            dexthus=syn["dexthus"],
+            kf=syn["kf"],
+            confirm_payload={"spec_sha": "0" * 40, "carried": [], "verdicts": {}},
+        )
+
+
+def test_load_etf_inputs_aborts_on_missing_u1_spdr_and_warns_on_u2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import collect
+    import fred
+
+    syn = _synthetic_etf_stage_inputs(seed=406)
+    full_cfg = load_run_config()
+    etf_cfg = full_cfg["beat_qqq_test"]
+    vdir = tmp_path / "2026-12-06"
+    vdir.mkdir()
+    cpath = tmp_path / "confirm.json"
+    cpath.write_text(
+        json.dumps(
+            {
+                "spec_sha": bt.SPEC_BLOB_SHA,
+                "kf_shas": {"49_Industry_Portfolios_CSV.zip": "old" + "0" * 61},
+                "verdicts": {},
+            }
+        )
+    )
+    monkeypatch.setattr(bt.kfrench, "latest_vintage", lambda: vdir)
+    monkeypatch.setattr(bt.kfrench, "load", lambda _: syn["kf"])
+    monkeypatch.setattr(
+        bt.kfrench, "sha256s", lambda _: {"49_Industry_Portfolios_CSV.zip": "new" + "1" * 61}
+    )
+    monkeypatch.setattr(collect, "_download", lambda tks, period: {"raw": tks})
+    monkeypatch.setattr(fred, "fetch_fred_series", lambda sid, as_of=None: syn["dexthus"])
+
+    # Missing ANY U1 SPDR (e.g. XLK) must abort with DataGateError
+    no_xlk = {k: v for k, v in syn["closes"].items() if k != "XLK"}
+    monkeypatch.setattr(collect, "completed_closes", lambda raw, as_of: no_xlk)
+    with pytest.raises(bd.DataGateError, match="XLK"):
+        bt._load_etf_inputs(etf_cfg, full_cfg, as_of=None, confirm_path=cpath)
+
+    # Missing a U2-only ticker (e.g. WOOD) warns instead of crashing, and KF SHA diff warns too
+    no_wood = {k: v for k, v in syn["closes"].items() if k != "WOOD"}
+    monkeypatch.setattr(collect, "completed_closes", lambda raw, as_of: no_wood)
+    _, _, _, _, _, _, warnings = bt._load_etf_inputs(
+        etf_cfg, full_cfg, as_of=None, confirm_path=cpath
+    )
+    assert any("WOOD" in w for w in warnings)
+    assert any("SHA-256" in w for w in warnings)

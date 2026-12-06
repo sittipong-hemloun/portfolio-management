@@ -13,7 +13,9 @@ Stages:
 - `confirm`: sealed 1932-1984 confirmation (spec lock, vintage SHA-256 check, rerun guard,
   zero-carried fast path, C1/C2/R1-R4 gates, input bootstrap, placebo, R5 exploratory,
   `data/beat_qqq_test_confirm.{md,csv,csv.meta.json}`, `data/beat_qqq_confirm.json`).
-- `etf`: Part B ETF stage & named hypotheses H1-H4 (Task 11).
+- `etf`: Part B ETF stage (U1 R6 gate, U2 tracking + descriptive, named hypotheses H1-H4,
+  DRAM proxy/swap/drag/closure stresses, contribution shocks, leave-one-sleeve-out, THB
+  sensitivity, behavioral abandonment, decade splits, and `data/beat_qqq_etf.json`).
 """
 
 from __future__ import annotations
@@ -27,9 +29,10 @@ import math
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -56,6 +59,8 @@ SPEC_PATH = (
 TRIALS_PATH = _ROOT / "analysis" / "beat_qqq_trials.csv"
 CARRIED_PATH = _ROOT / "data" / "beat_qqq_carried.json"
 CONFIRM_PATH = _ROOT / "data" / "beat_qqq_confirm.json"
+ETF_JSON_PATH = _ROOT / "data" / "beat_qqq_etf.json"
+NAMED_MODES: tuple[str, ...] = ("drift", "band_5pp", "deep_dip")
 CONFIRM_A09_MIN_MONTHS = 60  # spec appendix ก & decision #11: A09 uses 60m min window in confirm
 R5_DEFAULT_EVAL_START = "1945-01"
 R5_STEP_MONTHS = 60
@@ -3087,7 +3092,2624 @@ def execute_confirm(
     return res
 
 
+# ---- Part B: ETF stage (spec §§8 R6, 9, 10) --------------------------------------------
+
+
+@dataclass(frozen=True, eq=False)
+class NamedPortfolioRule:
+    """Fixed-sleeve named hypothesis (H1-H4) running through A17's RepoSleeves machinery."""
+
+    name: str
+    weights: Mapping[str, float]
+    mode: str = "deep_dip"
+    band: float = 0.05
+    dip_dd: float = -0.25
+    cap: float | None = None
+    universe: str = "named"
+    min_firms: int = field(default_factory=br._min_firms)
+    _inner: br.RepoSleeves = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.mode not in NAMED_MODES:
+            raise ValueError(f"{self.name}: mode {self.mode!r}, expected one of {NAMED_MODES}")
+        w = {str(k): float(v) for k, v in self.weights.items()}
+        if not w or any(not (math.isfinite(v) and v > 0.0) for v in w.values()):
+            raise ValueError(f"{self.name}: weights must be non-empty positive numbers")
+        object.__setattr__(self, "weights", MappingProxyType(w))
+        inner_mode = "deep_dip" if self.mode == "drift" else self.mode
+        object.__setattr__(
+            self,
+            "_inner",
+            br.RepoSleeves(
+                name=self.name,
+                mode=inner_mode,
+                band=self.band,
+                dip_dd=self.dip_dd,
+                cap=self.cap,
+                fixed=self.weights,
+                universe=self.universe,
+                min_firms=self.min_firms,
+            ),
+        )
+
+    @property
+    def path_dependent(self) -> bool:
+        return True
+
+    @property
+    def lookback(self) -> int:
+        return 12
+
+    def decide(
+        self, t: int, bed: bd.Bed, held: np.ndarray, age: np.ndarray, t0: np.ndarray, memo: dict
+    ) -> sim.Decision:
+        if self.mode == "drift":
+            base = self._inner.sleeve_weights(t, bed, t0, memo)
+            w, _ = self._inner.targets(t, bed, base, None, None)
+            return sim.Decision(contrib=w)
+        return self._inner.decide(t, bed, held, age, t0, memo)
+
+
+def _rule_for_etf(rule: sim.Rule) -> sim.Rule:
+    """Adapt a locked procedure for Part B (spec appendix ก: A18 sends flagged sleeves to B)."""
+    if isinstance(rule, br.RunupExit):
+        return dataclasses.replace(rule, dest="B")
+    return rule
+
+
+def _named_rules_from_cfg(cfg: dict) -> dict[str, NamedPortfolioRule]:
+    out: dict[str, NamedPortfolioRule] = {}
+    for name, spec in cfg.get("named", {}).items():
+        out[str(name)] = NamedPortfolioRule(
+            name=str(name),
+            weights=dict(spec["weights"]),
+            mode=str(spec["mode"]),
+        )
+    return out
+
+
+def apply_r6_downgrade(
+    confirm_payload: Mapping[str, Any], u1_metrics: Mapping[str, Mapping[str, float]]
+) -> pd.DataFrame:
+    """Apply spec §8 R6: U1 at 15 bp can ONLY downgrade provisional PASS -> UNPROVEN.
+
+    Never upgrades FAIL or UNPROVEN to PASS. Requires finite E1 >= 0 and E2 >= 0 at both
+    m = 60 and m = 84 on U1 for a provisional PASS to stand.
+    """
+    rows: list[dict[str, Any]] = []
+    for key, info in confirm_payload.get("verdicts", {}).items():
+        prior = str(info.get("verdict", "UNPROVEN"))
+        prior_reason = str(info.get("reason", ""))
+        src = str(info.get("source_stage", ""))
+        m = u1_metrics.get(str(key))
+        vals = {
+            c: _to_float(m.get(c)) if m is not None else float("nan")
+            for c in ("E1_60", "E2_60", "E1_84", "E2_84")
+        }
+        r6_ok = m is not None and all(math.isfinite(v) and v >= 0.0 for v in vals.values())
+        if prior == "REF":
+            r6_status, final_v, reason = "N/A", "REF", prior_reason
+        elif prior == "PASS":
+            if r6_ok:
+                r6_status, final_v = "PASS", "PASS"
+                reason = f"{prior_reason}; R6 PASS on U1 (15 bp)"
+            else:
+                r6_status = "MISSING" if m is None else "FAIL"
+                final_v = "UNPROVEN"
+                detail = "missing U1 metrics" if m is None else "failed E1>=0 & E2>=0 on U1"
+                reason = f"downgraded PASS -> UNPROVEN by R6 ({detail})"
+        else:
+            r6_status = "N/A"
+            final_v = prior
+            reason = prior_reason
+        rows.append(
+            {
+                "config": str(key),
+                "prior_verdict": prior,
+                "source_stage": src,
+                "U1_E1_60": vals["E1_60"],
+                "U1_E2_60": vals["E2_60"],
+                "U1_E1_84": vals["E1_84"],
+                "U1_E2_84": vals["E2_84"],
+                "r6_status": r6_status,
+                "final_verdict": final_v,
+                "reason": reason,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _apply_mem_level_drag(
+    mem_level: pd.Series, drag_annual: float, swap_spread: float
+) -> pd.Series:
+    """Convert a MEM level series into a stressed level series with annual drag + swap spread."""
+    lv = bd._strip_tz_series(mem_level)
+    r = lv.pct_change()
+    r_adj = bd.apply_mem_drag(r, drag_annual=drag_annual, swap_spread=swap_spread)
+    r_adj.iloc[0] = 0.0
+    return (1.0 + r_adj.fillna(0.0)).cumprod().rename("MEM")
+
+
+def _deepest_dd_ages(bed: bd.Bed, starts: np.ndarray, dd_hz: int, asset_col: int) -> np.ndarray:
+    """Age in 1..dd_hz-1 at which `asset_col` hits its deepest peak-to-trough DD per cohort."""
+    if dd_hz < 2:
+        raise ValueError(f"dd_horizon must be >= 2, got {dd_hz}")
+    lv = bed.panel.me_level[:, asset_col]
+    out = np.empty(len(starts), dtype=int)
+    for i, s in enumerate(starts):
+        seg = lv[int(s) : int(s) + dd_hz]
+        peak = np.maximum.accumulate(np.where(np.isfinite(seg), seg, -np.inf))
+        with np.errstate(invalid="ignore", divide="ignore"):
+            dd = np.where((peak > 0.0) & np.isfinite(seg), seg / peak - 1.0, 0.0)
+        out[i] = 1 + int(np.argmin(dd[1:dd_hz]))
+    return out
+
+
+def _closure_rules(
+    rule: NamedPortfolioRule, to_ticker: str
+) -> tuple[NamedPortfolioRule | None, NamedPortfolioRule]:
+    """Build interim (non-MEM sleeves during cash month) and post-closure (MEM -> `to_ticker`)."""
+    rem = {k: float(v) for k, v in rule.weights.items() if k != "MEM"}
+    interim: NamedPortfolioRule | None = None
+    if rem:
+        tot = sum(rem.values())
+        interim_w = {k: v / tot for k, v in rem.items()}
+        interim_mode = "drift" if len(interim_w) == 1 else rule.mode
+        interim = NamedPortfolioRule(
+            f"{rule.name}_interim",
+            weights=interim_w,
+            mode=interim_mode,
+            band=rule.band,
+            dip_dd=rule.dip_dd,
+            cap=rule.cap,
+            min_firms=rule.min_firms,
+        )
+    merged = dict(rem)
+    merged[to_ticker] = merged.get(to_ticker, 0.0) + float(rule.weights["MEM"])
+    post_mode = "drift" if len(merged) == 1 else rule.mode
+    post = NamedPortfolioRule(
+        f"{rule.name}_post",
+        weights=merged,
+        mode=post_mode,
+        band=rule.band,
+        dip_dd=rule.dip_dd,
+        cap=rule.cap,
+        min_firms=rule.min_firms,
+    )
+    return interim, post
+
+
+def _apply_subrule(
+    sub_rule: NamedPortfolioRule,
+    t: int,
+    bed: bd.Bed,
+    h: np.ndarray,
+    c: np.ndarray,
+    age: np.ndarray,
+    t0: np.ndarray,
+    k_t: float,
+    memo: dict,
+) -> tuple[np.ndarray, np.ndarray]:
+    memo[sim.CASH_KEY] = c.copy()
+    dec = sub_rule.decide(t, bed, h.copy(), age, t0.copy(), memo)
+    return sim._apply(dec, h, c, k_t, f"{sub_rule.name} at row {t}")
+
+
+def _finalize_sim_result(
+    wealth: np.ndarray,
+    base: np.ndarray,
+    sold: np.ndarray,
+    starts: np.ndarray,
+    n_excluded: int,
+    hz: int,
+) -> sim.SimResult:
+    nan = np.full_like(base, np.nan)
+    cohort_ret = np.divide(wealth[:, 1:], base, out=nan, where=base > 0) - 1.0
+    share = np.divide(sold, base, out=np.zeros_like(base), where=base > 0)
+    turnover = share.sum(axis=1) * sim.MONTHS_PER_YEAR / hz
+    return sim.SimResult(wealth, cohort_ret, turnover, starts.copy(), n_excluded)
+
+
+def _closure_park_step(
+    interim: NamedPortfolioRule | None,
+    t: int,
+    bed: bd.Bed,
+    h_sub: np.ndarray,
+    c_sub: np.ndarray,
+    age_sub: np.ndarray,
+    t0_sub: np.ndarray,
+    p_cash: np.ndarray,
+    k_t: float,
+    rf: int,
+    m_int: dict,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Run interim sleeves while keeping `p_cash` parked in RF (or park new cash if H1)."""
+    if interim is not None:
+        nb, s_int = _apply_subrule(interim, t, bed, h_sub, c_sub, age_sub, t0_sub, k_t, m_int)
+        nb[:, rf] += p_cash
+        return nb, s_int, p_cash
+    nb = h_sub.copy()
+    p_out = p_cash + c_sub
+    nb[:, rf] += p_out
+    return nb, np.zeros(len(age_sub)), p_out
+
+
+def _closure_step_groups(
+    t: int,
+    bed: bd.Bed,
+    h: np.ndarray,
+    c: np.ndarray,
+    age: np.ndarray,
+    t0: np.ndarray,
+    c_age: np.ndarray,
+    parked: np.ndarray,
+    k_t: float,
+    *,
+    rule: NamedPortfolioRule,
+    interim: NamedPortfolioRule | None,
+    post: NamedPortfolioRule,
+    mem_col: int,
+    to_col: int,
+    rf: int,
+    cash_months: int,
+    memos: tuple[dict, dict, dict],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Execute one month of closure mechanics across pre / close / wait / reinvest / post rows."""
+    new, sold, new_parked = np.zeros_like(h), np.zeros(len(age)), parked.copy()
+    m_pre, m_int, m_post = memos
+
+    pre = age < c_age
+    if pre.any():
+        new[pre], sold[pre] = _apply_subrule(
+            rule, t, bed, h[pre], c[pre], age[pre], t0[pre], k_t, m_pre
+        )
+
+    closing = age == c_age
+    if closing.any():
+        h_c = h[closing].copy()
+        h_mem = h_c[:, mem_col].copy()
+        h_c[:, mem_col] = 0.0
+        nb, s_int, p_out = _closure_park_step(
+            interim,
+            t,
+            bed,
+            h_c,
+            c[closing],
+            age[closing],
+            t0[closing],
+            h_mem * (1.0 - k_t),
+            k_t,
+            rf,
+            m_int,
+        )
+        new[closing], sold[closing], new_parked[closing] = nb, h_mem + s_int, p_out
+
+    waiting = (age > c_age) & (age < c_age + cash_months)
+    if waiting.any():
+        h_w = h[waiting].copy()
+        h_w[:, rf] = np.clip(h_w[:, rf] - parked[waiting], 0.0, None)
+        nb, s_w, p_out = _closure_park_step(
+            interim,
+            t,
+            bed,
+            h_w,
+            c[waiting],
+            age[waiting],
+            t0[waiting],
+            parked[waiting].copy(),
+            k_t,
+            rf,
+            m_int,
+        )
+        new[waiting], sold[waiting], new_parked[waiting] = nb, s_w, p_out
+
+    reinv = age == c_age + cash_months
+    if reinv.any():
+        h_r = h[reinv].copy()
+        p_r = parked[reinv]
+        h_r[:, rf] = np.clip(h_r[:, rf] - p_r, 0.0, None)
+        h_r[:, to_col] += p_r * (1.0 - k_t)
+        new[reinv], sold[reinv] = _apply_subrule(
+            post, t, bed, h_r, c[reinv], age[reinv], t0[reinv], k_t, m_post
+        )
+        new_parked[reinv] = 0.0
+
+    after = age > c_age + cash_months
+    if after.any():
+        new[after], sold[after] = _apply_subrule(
+            post, t, bed, h[after], c[after], age[after], t0[after], k_t, m_post
+        )
+    return new, sold, new_parked
+
+
+def simulate_closure(
+    rule: NamedPortfolioRule,
+    bed: bd.Bed,
+    cfg: dict,
+    *,
+    starts: np.ndarray | None = None,
+    cost_mult: float = 1.0,
+    contrib: np.ndarray | None = None,
+    dd_horizon: int | None = None,
+) -> tuple[sim.SimResult, np.ndarray]:
+    """Simulate DRAM fund closure: sell MEM at deepest DD month in 1..dd_horizon-1 (1-side k),
+    park in RF for `cash_months`, then reinvest into `to` (SMH, 1-side k) and merge weights."""
+    hz = sim.horizon(cfg)
+    dd_hz = hz if dd_horizon is None else int(dd_horizon)
+    if not 2 <= dd_hz <= hz:
+        raise ValueError(f"dd_horizon must be in 2..{hz}, got {dd_hz}")
+    s_in, keep = sim._kept_starts(bed, starts, hz)
+    s = s_in[keep]
+    if "MEM" not in rule.weights or "MEM" not in bed.panel.assets:
+        res = sim.simulate(rule, bed, starts=starts, cost_mult=cost_mult, contrib=contrib)
+        return res, np.full(len(res.starts), -1, dtype=int)
+
+    close_cfg = cfg["dram_stress"]["closure"]
+    to_ticker, cash_months = str(close_cfg["to"]), int(close_cfg["cash_months"])
+    if cash_months < 1 or to_ticker not in bed.panel.assets:
+        raise ValueError(f"invalid closure config: to={to_ticker!r}, cash_months={cash_months}")
+
+    cash = sim._cash(contrib, keep, hz)
+    ret = bed.panel.month_ret
+    k = np.asarray(bed.costs, dtype=float) * float(cost_mult)
+    sim._check_rows(bed, ret, k, int(s.min()), int(s.max()) + hz - 1)
+
+    mem_col, to_col, rf = (
+        bed.panel.assets.index("MEM"),
+        bed.panel.assets.index(to_ticker),
+        bed.col["RF"],
+    )
+    c_ages = _deepest_dd_ages(bed, s, dd_hz, mem_col)
+    interim, post = _closure_rules(rule, to_ticker)
+
+    n_c, n_a = len(s), ret.shape[1]
+    hold, parked = np.zeros((n_c, n_a)), np.zeros(n_c)
+    wealth, base, sold = np.zeros((n_c, hz + 1)), np.zeros((n_c, hz)), np.zeros((n_c, hz))
+    memos: tuple[dict, dict, dict] = ({}, {}, {})
+    for t in range(int(s.min()), int(s.max()) + hz):
+        idx = np.flatnonzero((s <= t) & (t < s + hz))
+        if not len(idx):
+            continue
+        age = t - s[idx]
+        h = sim._to_rf(hold[idx], ret[t], rf)
+        c = cash[idx, age]
+        new, s_step, p_step = _closure_step_groups(
+            t,
+            bed,
+            h,
+            c,
+            age,
+            s[idx],
+            c_ages[idx],
+            parked[idx],
+            float(k[t]),
+            rule=rule,
+            interim=interim,
+            post=post,
+            mem_col=mem_col,
+            to_col=to_col,
+            rf=rf,
+            cash_months=cash_months,
+            memos=memos,
+        )
+        new = sim._to_rf(new, ret[t], rf)
+        pre_v = h.sum(axis=1)
+        wealth[idx, age] = np.where(age == 0, new.sum(axis=1), pre_v)
+        base[idx, age], sold[idx, age] = pre_v + c, s_step
+        hold[idx] = new * (1.0 + np.nan_to_num(ret[t]))
+        parked[idx] = p_step * (1.0 + float(ret[t, rf]))
+    wealth[:, hz] = hold.sum(axis=1)
+    return _finalize_sim_result(wealth, base, sold, s, int((~keep).sum()), hz), c_ages
+
+
+def build_contribution_shock(
+    bed: bd.Bed,
+    starts: np.ndarray,
+    cfg: dict,
+    *,
+    kind: str,
+    months: int,
+    cut_frac: float = 0.50,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build per-cohort contribution shock schedules (sum to 1) & trigger ages (-1 if none).
+
+    Triggers at the first month-end inside a cohort's contribution phase where the broad
+    market `M` is <= `dd_trigger` (-30%) below its 365-day high (cohorts starting mid-crash
+    trigger immediately at age 0); lump at age 0 stays intact, and missed DCA months are
+    never caught up.
+    """
+    if kind not in ("pause", "cut"):
+        raise ValueError(f"kind must be 'pause' or 'cut', got {kind!r}")
+    hz, n_contrib, lump = sim.horizon(cfg), int(cfg["months_contrib"]), float(cfg["lump"])
+    dca = (1.0 - lump) / n_contrib
+    trigger = float(cfg.get("contrib_shock", {}).get("dd_trigger", -0.30))
+    m_col = bed.col["M"]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        dd = bed.panel.me_level[:, m_col] / bed.panel.hi365[:, m_col] - 1.0
+    below = np.isfinite(dd) & (dd <= trigger)
+
+    s_arr = np.asarray(starts, dtype=int)
+    sched = np.zeros((len(s_arr), hz), dtype=float)
+    hits = np.full(len(s_arr), -1, dtype=int)
+    for i, s in enumerate(s_arr):
+        found = np.flatnonzero(below[int(s) : min(int(s) + n_contrib, len(below))])
+        dca_vec = np.zeros(hz, dtype=float)
+        dca_vec[:n_contrib] = dca
+        if len(found):
+            hit = int(found[0])
+            hits[i] = hit
+            end_a = min(hit + int(months), n_contrib)
+            dca_vec[hit:end_a] = (
+                0.0 if kind == "pause" else dca_vec[hit:end_a] * (1.0 - float(cut_frac))
+            )
+        dca_vec[0] += lump
+        sched[i] = dca_vec / float(dca_vec.sum())
+    return sched, hits
+
+
+def _abandon_trigger_ages(res_disc: sim.SimResult, res_b: sim.SimResult, cfg: dict) -> np.ndarray:
+    """First age in 1..H-1 where W_k/W_B <= rel_wealth_max or TWR DD <= twr_dd_max (-1 else)."""
+    ab_cfg = cfg.get("abandonment", {})
+    rel_max = float(ab_cfg.get("rel_wealth_max", 0.75))
+    dd_max = float(ab_cfg.get("twr_dd_max", -0.50))
+    n_c, hz = res_disc.cohort_ret.shape
+    ages = np.full(n_c, -1, dtype=int)
+    for i in range(n_c):
+        rel = res_disc.wealth[i, 1:hz] / res_b.wealth[i, 1:hz]
+        twr = np.cumprod(np.r_[1.0, 1.0 + res_disc.cohort_ret[i, : hz - 1]])
+        twr_dd = (twr / np.maximum.accumulate(twr) - 1.0)[1:]
+        hit = np.flatnonzero((rel <= rel_max) | (twr_dd <= dd_max))
+        if len(hit):
+            ages[i] = int(hit[0]) + 1
+    return ages
+
+
+def simulate_abandonment(
+    rule: sim.Rule,
+    bed: bd.Bed,
+    res_b: sim.SimResult,
+    cfg: dict,
+    *,
+    starts: np.ndarray | None = None,
+    cost_mult: float = 1.0,
+    contrib: np.ndarray | None = None,
+) -> tuple[sim.SimResult, np.ndarray]:
+    """Switch 100% into QQQ (`B`) once at first age with W_k/W_B <= 0.75 or TWR DD <= -50%."""
+    res_disc = sim.simulate(rule, bed, starts=starts, cost_mult=cost_mult, contrib=contrib)
+    if not np.array_equal(res_disc.starts, res_b.starts):
+        raise ValueError("simulate_abandonment: res_b starts do not match kept starts")
+    ab_ages = _abandon_trigger_ages(res_disc, res_b, cfg)
+    if (ab_ages < 0).all():
+        return res_disc, ab_ages
+
+    hz = sim.horizon(cfg)
+    s_in, keep = sim._kept_starts(bed, starts, hz)
+    s, cash = s_in[keep], sim._cash(contrib, keep, hz)
+    ret = bed.panel.month_ret
+    k = np.asarray(bed.costs, dtype=float) * float(cost_mult)
+    sim._check_rows(bed, ret, k, int(s.min()), int(s.max()) + hz - 1)
+
+    n_c, n_a = len(s), ret.shape[1]
+    rf, b_col = bed.col["RF"], bed.col["B"]
+    e_b = np.eye(1, n_a, b_col)[0]
+    hold = np.zeros((n_c, n_a))
+    wealth, base, sold = np.zeros((n_c, hz + 1)), np.zeros((n_c, hz)), np.zeros((n_c, hz))
+    inner_decide = (
+        sim._full_decide(rule, bed)
+        if rule.path_dependent
+        else sim._Unit(rule, bed, int(s.min()), k, ret).decide
+    )
+    for t in range(int(s.min()), int(s.max()) + hz):
+        idx = np.flatnonzero((s <= t) & (t < s + hz))
+        if not len(idx):
+            continue
+        age = t - s[idx]
+        h, c, k_t = sim._to_rf(hold[idx], ret[t], rf), cash[idx, age], float(k[t])
+        switched = (ab_ages[idx] >= 0) & (age >= ab_ages[idx])
+        active = ~switched
+        new, s_step = np.empty_like(h), np.zeros(len(idx))
+        if active.any():
+            dec_a = inner_decide(t, h[active], age[active], s[idx[active]], c[active])
+            new[active], s_step[active] = sim._apply(
+                dec_a, h[active], c[active], k_t, f"{rule.name} at row {t}"
+            )
+        if switched.any():
+            tgt_b = np.tile(e_b, (int(switched.sum()), 1))
+            new[switched], s_step[switched] = sim._rebalance(h[switched], c[switched], tgt_b, k_t)
+        new = sim._to_rf(new, ret[t], rf)
+        pre_v = h.sum(axis=1)
+        wealth[idx, age] = np.where(age == 0, new.sum(axis=1), pre_v)
+        base[idx, age], sold[idx, age] = pre_v + c, s_step
+        hold[idx] = new * (1.0 + np.nan_to_num(ret[t]))
+    wealth[:, hz] = hold.sum(axis=1)
+    return _finalize_sim_result(wealth, base, sold, s, int((~keep).sum()), hz), ab_ages
+
+
+def _align_fx_month_ends(dexthus: pd.Series, month_ends: pd.DatetimeIndex) -> np.ndarray:
+    """Align FRED DEXTHUS (THB per USD) to `month_ends` via forward-fill (no look-ahead)."""
+    fx = bd._strip_tz_series(dexthus)
+    if fx.empty or bool((fx <= 0.0).any()):
+        raise ValueError("dexthus must be non-empty and strictly positive")
+    me = pd.DatetimeIndex(month_ends)
+    aligned = fx.reindex(me.union(fx.index)).ffill().reindex(me)
+    if aligned.isna().any():
+        aligned = aligned.bfill()
+    return aligned.to_numpy(dtype=float)
+
+
+def thb_contrib_schedule(
+    bed: bd.Bed, starts: np.ndarray, dexthus: pd.Series, cfg: dict
+) -> np.ndarray:
+    """Fixed-THB contribution schedule converted to USD at month-end FRED DEXTHUS (len(s) x H)."""
+    fx_me = _align_fx_month_ends(dexthus, bed.panel.month_ends)
+    base = sim.cash_schedule(cfg)
+    s = np.asarray(starts, dtype=int)
+    hz = len(base)
+    out = np.zeros((len(s), hz), dtype=float)
+    for i, s0 in enumerate(s):
+        out[i] = base / fx_me[int(s0) : int(s0) + hz]
+    return out
+
+
+# ---- fast whole-month ETF input bootstrap builder & vectorized named sim ---------------
+
+
+def _col_var_no_warn(block: np.ndarray) -> np.ndarray:
+    """Per-column sample variance (ddof=1) returning NaN where < 2 finite rows (no warnings)."""
+    valid = np.isfinite(block)
+    n = valid.sum(axis=0)
+    vals = np.where(valid, block, 0.0)
+    mean = np.divide(vals.sum(axis=0), n, out=np.zeros(block.shape[1]), where=n > 0)
+    ss = np.where(valid, (block - mean) ** 2, 0.0).sum(axis=0)
+    return np.divide(ss, n - 1.0, out=np.full(block.shape[1], np.nan), where=n > 1)
+
+
+def _rolling_vol182_from_rv(rv_month: np.ndarray) -> np.ndarray:
+    """6-month trailing mean monthly variance -> annualized vol (no empty-slice warnings)."""
+    m_n, k_n = rv_month.shape
+    out = np.full((m_n, k_n), np.nan)
+    for t in range(m_n):
+        seg = rv_month[max(0, t - 5) : t + 1]
+        ok = np.isfinite(seg)
+        cnt = ok.sum(axis=0)
+        tot = np.where(ok, seg, 0.0).sum(axis=0)
+        mean_v = np.divide(tot, cnt, out=np.full(k_n, np.nan), where=cnt > 0)
+        out[t] = np.sqrt(np.clip(mean_v, 0.0, None) * 252.0)
+    return out
+
+
+class EtfBedBuilder:
+    """Fast whole-month numpy resampling builder for ETF-stage input bootstrap (spec §§5, 7)."""
+
+    def __init__(
+        self,
+        bed: bd.Bed,
+        cols: Sequence[str],
+        starts: np.ndarray,
+        cfg: dict,
+        *,
+        universe_map: str = "u1",
+    ) -> None:
+        p = bed.panel
+        if p.daily_ret is None or p.me_day_pos is None or p.fills is None:
+            raise ValueError("EtfBedBuilder requires a full SignalPanel with daily returns")
+        self.cfg = cfg
+        self.assets = tuple(cols)
+        col_idx = np.array([p.assets.index(c) for c in cols], dtype=int)
+        self.col = {n: self.assets.index(n) for n in ("B", "M", "RF")}
+        u_names = {
+            u: [p.assets[j] for j in idxs if p.assets[j] in self.assets]
+            for u, idxs in bed.universes.items()
+        }
+        self.universes = {
+            u: np.array([self.assets.index(n) for n in ns], dtype=int) for u, ns in u_names.items()
+        }
+        if universe_map == "u1":
+            self.universes["kf49"] = self.universes["u1"].copy()
+            self.universes["kf10"] = self.universes["u1"].copy()
+
+        s0 = int(starts[0])
+        lo_m, hi_m = max(1, s0 - 11), int(bed.last_outcome) + 1
+        me_pos = p.me_day_pos
+        self._donor_daily = [
+            p.daily_ret[(int(me_pos[m - 1]) + 1 if m > 0 else 0) : int(me_pos[m]) + 1][
+                :, col_idx
+            ].copy()
+            for m in range(lo_m, hi_m + 1)
+        ]
+        self._donor_rv_arr = np.vstack([_col_var_no_warn(b) for b in self._donor_daily])
+        close_pos = int(me_pos[hi_m]) + 1
+        self._close_fill = p.daily_ret[close_pos : close_pos + 1][:, col_idx].copy()
+        self.n_donor = len(self._donor_daily)
+        self.n_months = self.n_donor + 1
+        self._periods = pd.period_range(
+            p.month_ends[lo_m].to_period("M") - 1, periods=self.n_months, freq="M"
+        )
+        self._close_date = pd.DatetimeIndex([(self._periods[-1] + 1).to_timestamp("D")])
+        self._date_cache: dict[tuple[pd.Period, int], pd.DatetimeIndex] = {}
+        self._cost = float(bed.costs[s0])
+        hz = sim.horizon(cfg)
+        self._last_out = self.n_months - 2
+        self._starts = np.arange(12, self._last_out - hz + 2, dtype=int)
+
+    def _dates(self, period: pd.Period, n: int) -> pd.DatetimeIndex:
+        key = (period, n)
+        if key not in self._date_cache:
+            self._date_cache[key] = st._month_dates(period, n)
+        return self._date_cache[key]
+
+    def _levels_and_returns(
+        self, order: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Compute daily_r, lens, me_pos, me_level, fill_level, month_ret, hi365 in numpy."""
+        parts = [self._donor_daily[int(d)] for d in order]
+        lens = np.array([len(b) for b in parts], dtype=int)
+        day_ends = np.cumsum(lens)
+        day_starts = np.concatenate(([0], day_ends[:-1]))
+        me_pos = day_ends - 1
+        parts.append(self._close_fill)
+        daily_r = np.vstack(parts)
+
+        valid = np.isfinite(daily_r)
+        lv = np.cumprod(1.0 + np.where(valid, daily_r, 0.0), axis=0)
+        seen = np.maximum.accumulate(valid, axis=0)
+        lv = np.where(seen, lv, np.nan)
+
+        me_level = lv[me_pos]
+        fill_level = lv[me_pos + 1]
+        month_ret = np.full_like(me_level, np.nan)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            month_ret[:-1] = fill_level[1:] / fill_level[:-1] - 1.0
+        cum_v = valid.cumsum(axis=0)
+        month_ret[:-1][(cum_v[me_pos[1:] + 1] - cum_v[me_pos[:-1] + 1]) == 0] = np.nan
+
+        lv_safe = np.where(np.isfinite(lv[:-1]), lv[:-1], -np.inf)
+        m_max = np.maximum.reduceat(lv_safe, day_starts, axis=0)
+        hi365 = np.empty_like(me_level)
+        for t in range(len(order)):
+            mx = m_max[max(0, t - 11) : t + 1].max(axis=0)
+            hi365[t] = np.where(np.isfinite(mx), mx, np.nan)
+        return daily_r, lens, me_pos, me_level, fill_level, month_ret, hi365
+
+    def draw_arrays(self, month_order: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Fast numpy-only (month_ret, dd = me_level / hi365 - 1) for vectorized named boot."""
+        order = np.asarray(month_order, dtype=int) % self.n_donor
+        _, _, _, me_level, _, month_ret, hi365 = self._levels_and_returns(order)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            dd = me_level / hi365 - 1.0
+        return month_ret, dd
+
+    def __call__(self, month_order: np.ndarray) -> bd.Bed:
+        order = np.asarray(month_order, dtype=int) % self.n_donor
+        m_n, k_n = len(order), len(self.assets)
+        daily_r, lens, me_pos, me_level, fill_level, month_ret, hi365 = self._levels_and_returns(
+            order
+        )
+        valid = np.isfinite(daily_r)
+        seen = np.maximum.accumulate(valid, axis=0)
+        alive = np.isfinite(me_level) & valid[me_pos]
+        gap = (~valid & seen).cumsum(axis=0)[me_pos]
+        month_ok = np.zeros_like(alive)
+        month_ok[1:] = alive[1:] & np.isfinite(me_level[:-1]) & (gap[1:] == gap[:-1])
+
+        rv_month = self._donor_rv_arr[order]
+        vol182 = _rolling_vol182_from_rv(rv_month)
+        date_parts = [self._dates(self._periods[k], int(lens[k])) for k in range(m_n)]
+        date_parts.append(self._close_date)
+        days = pd.DatetimeIndex(np.concatenate(date_parts))
+        panel = bd.SignalPanel(
+            assets=self.assets,
+            month_ends=days[me_pos],
+            fill_level=fill_level,
+            month_ret=month_ret,
+            me_level=me_level,
+            hi365=hi365,
+            rv_month=rv_month,
+            vol182=vol182,
+            firms=np.full((m_n, k_n), np.inf),
+            alive=alive,
+            month_ok=month_ok,
+            fills=days[me_pos + 1],
+            daily_ret=daily_r,
+            days=days,
+            me_day_pos=me_pos,
+            size=np.full((m_n, k_n), np.nan),
+        )
+        return bd.Bed(
+            panel=panel,
+            universes=self.universes,
+            col=self.col,
+            benchmarks=("B",),
+            costs=np.full(m_n, self._cost),
+            starts=self._starts,
+            last_outcome=self._last_out,
+        )
+
+
+def _sim_bench_fast(
+    month_ret: np.ndarray,
+    b_col: int,
+    row_idx: np.ndarray,
+    cash: np.ndarray,
+    k: float,
+    m0: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized age-0..H-1 terminal wealth for 100% B (A00) at m0 and H."""
+    rb = month_ret[row_idx, b_col]
+    w = np.zeros(row_idx.shape[0], dtype=float)
+    w0 = w
+    for a in range(len(cash)):
+        if a == m0:
+            w0 = w.copy()
+        c = float(cash[a])
+        if c > 0.0:
+            w = w + c * (1.0 - k)
+        w = w * (1.0 + rb[:, a])
+    return w0, w
+
+
+def _sim_named_fast(
+    rule: NamedPortfolioRule,
+    assets: tuple[str, ...],
+    month_ret: np.ndarray,
+    dd: np.ndarray,
+    row_idx: np.ndarray,
+    cash: np.ndarray,
+    k: float,
+    lump_share: float,
+    m0: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact age-vectorized simulator for fixed-sleeve `NamedPortfolioRule` (zero dead assets)."""
+    ordered = sorted(
+        ((assets.index(t), float(w)) for t, w in rule.weights.items()), key=lambda x: x[0]
+    )
+    cols = [c for c, _ in ordered]
+    wt = np.array([w for _, w in ordered], dtype=float)
+    wt = wt / float(wt.sum())
+    R = month_ret[row_idx][:, :, cols]
+    D = dd[row_idx][:, :, cols]
+    n_c, n_s = row_idx.shape[0], len(cols)
+    c0 = float(cash[0])
+
+    if rule.mode == "deep_dip":
+        lump, rest = lump_share * c0, c0 - lump_share * c0
+        cand = np.isfinite(D[:, 0]) & (D[:, 0] <= rule.dip_dd)
+        has_dip = cand.any(axis=1)
+        book = np.broadcast_to(c0 * wt, (n_c, n_s)).copy()
+        if has_dip.any():
+            pick = np.argmin(np.where(cand, D[:, 0], np.inf), axis=1)
+            rows_d = np.flatnonzero(has_dip)
+            book[rows_d] = lump * wt
+            book[rows_d, pick[rows_d]] += rest
+        h = book * (1.0 - k)
+    else:
+        h = np.broadcast_to(c0 * (1.0 - k) * wt, (n_c, n_s)).copy()
+    h = h * (1.0 + R[:, 0])
+
+    w0 = np.zeros(n_c, dtype=float)
+    for a in range(1, len(cash)):
+        if a == m0:
+            w0 = h.sum(axis=1)
+        c = float(cash[a])
+        if rule.mode == "drift":
+            if c > 0.0:
+                h = h + (c * (1.0 - k)) * wt
+        elif rule.mode == "band_5pp":
+            val = h.sum(axis=1) + c
+            if c > 0.0:
+                defc = np.clip(val[:, None] * wt - h, 0.0, None)
+                dsum = defc.sum(axis=1, keepdims=True)
+                share = np.divide(
+                    defc, dsum, out=np.broadcast_to(wt, h.shape).copy(), where=dsum > 0
+                )
+                cur = (h + share * c) / val[:, None]
+            else:
+                share = np.empty_like(h)
+                cur = h / val[:, None]
+            full = np.abs(cur - wt).max(axis=1) >= rule.band
+            if full.any():
+                fee = k * np.abs(val[full, None] * wt - h[full]).sum(axis=1)
+                h[full] = (val[full] - fee)[:, None] * wt
+            if c > 0.0 and (~full).any():
+                h[~full] = h[~full] + share[~full] * (c * (1.0 - k))
+        elif c > 0.0:
+            cand = np.isfinite(D[:, a]) & (D[:, a] <= rule.dip_dd)
+            if rule.cap is not None:
+                tot = h.sum(axis=1, keepdims=True)
+                cur_w = np.divide(h, tot, out=np.zeros_like(h), where=tot > 0)
+                cand &= ~(cur_w > wt[None, :] + rule.cap)
+            has_dip = cand.any(axis=1)
+            if has_dip.any():
+                pick = np.argmin(np.where(cand, D[:, a], np.inf), axis=1)
+                rows_d = np.flatnonzero(has_dip)
+                h[rows_d, pick[rows_d]] += c * (1.0 - k)
+            no_dip = ~has_dip
+            if no_dip.any():
+                h_nd = h[no_dip]
+                val_nd = h_nd.sum(axis=1) + c
+                defc = np.clip(val_nd[:, None] * wt - h_nd, 0.0, None)
+                dsum = defc.sum(axis=1, keepdims=True)
+                share = np.divide(
+                    defc, dsum, out=np.broadcast_to(wt, h_nd.shape).copy(), where=dsum > 0
+                )
+                h[no_dip] = h_nd + share * (c * (1.0 - k))
+        h = h * (1.0 + R[:, a])
+    return w0, h.sum(axis=1)
+
+
+def _etf_input_bootstrap_multi(
+    rules: Mapping[str, sim.Rule],
+    builder: EtfBedBuilder,
+    *,
+    B: int,
+    seed: int,
+    blocks: Sequence[float],
+    cfg: dict,
+    sample_p_beats: Mapping[str, Mapping[int, float]],
+) -> dict[str, dict[int, dict[str, Any]]]:
+    """Shared-draw whole-month input bootstrap across multiple rules on one `EtfBedBuilder`."""
+    m0, m1 = sorted(int(h) for h in cfg["horizons"])
+    horizons = (m0, m1)
+    B_n, block_list = int(B), [float(b) for b in blocks]
+    longest = float(max(block_list))
+    all_named = all(isinstance(r, NamedPortfolioRule) for r in rules.values())
+    cash = sim.cash_schedule(cfg)
+    lump_share = float(cfg["lump"]) / float(cash[0])
+    row_idx = builder._starts[:, None] + np.arange(len(cash))[None, :]
+    b_col = builder.col["B"]
+
+    per_rule: dict[str, dict[int, dict[float, dict[str, float]]]] = {
+        k: {m0: {}, m1: {}} for k in rules
+    }
+    for blk, sub in zip(
+        block_list, np.random.SeedSequence(int(seed)).spawn(len(block_list)), strict=True
+    ):
+        rng = np.random.default_rng(sub)
+        e1_buf = {k: {m: np.empty(B_n) for m in horizons} for k in rules}
+        e2_buf = {k: {m: np.empty(B_n) for m in horizons} for k in rules}
+        for i in range(B_n):
+            order = st.stationary_indices(builder.n_donor, blk, rng)
+            if builder.n_months > builder.n_donor:
+                order = np.concatenate(([order[0]], order))
+            if all_named:
+                mret, dd = builder.draw_arrays(order)
+                if np.isfinite(mret[:-1]).all():
+                    wb0, wb1 = _sim_bench_fast(mret, b_col, row_idx, cash, builder._cost, m0)
+                    for k_name, rule in rules.items():
+                        assert isinstance(rule, NamedPortfolioRule)
+                        wk0, wk1 = _sim_named_fast(
+                            rule,
+                            builder.assets,
+                            mret,
+                            dd,
+                            row_idx,
+                            cash,
+                            builder._cost,
+                            lump_share,
+                            m0,
+                        )
+                        ep0, ep1 = st.endpoints(wk0, wb0), st.endpoints(wk1, wb1)
+                        e1_buf[k_name][m0][i], e2_buf[k_name][m0][i] = ep0["E1"], ep0["E2"]
+                        e1_buf[k_name][m1][i], e2_buf[k_name][m1][i] = ep1["E1"], ep1["E2"]
+                    continue
+            bed_i = builder(order)
+            res_b = sim.simulate(br.NULL_RULE, bed_i)
+            for k_name, rule in rules.items():
+                res_k = sim.simulate(rule, bed_i)
+                for m in horizons:
+                    ep = st.endpoints(res_k.wealth[:, m], res_b.wealth[:, m])
+                    e1_buf[k_name][m][i], e2_buf[k_name][m][i] = ep["E1"], ep["E2"]
+        for k_name in rules:
+            for m in horizons:
+                per_rule[k_name][m][blk] = st._summarize_input_block(
+                    e1_buf[k_name][m], e2_buf[k_name][m], float(sample_p_beats[k_name][m])
+                )
+    return {
+        k_name: {
+            m: {
+                "E1_lo": min(d["E1_lo"] for d in per_rule[k_name][m].values()),
+                "E1_hi": max(d["E1_hi"] for d in per_rule[k_name][m].values()),
+                "E2_lo": min(d["E2_lo"] for d in per_rule[k_name][m].values()),
+                "E2_hi": max(d["E2_hi"] for d in per_rule[k_name][m].values()),
+                "n_eff": per_rule[k_name][m][longest]["n_eff"],
+            }
+            for m in horizons
+        }
+        for k_name in rules
+    }
+
+
+# ---- ETF-stage evaluation blocks -------------------------------------------------------
+
+
+def _eligible_counts(bed: bd.Bed, univ_key: str, min_firms: int) -> dict[str, int]:
+    idx = bed.universes[univ_key]
+    if not len(idx) or not len(bed.starts):
+        return {"min": 0, "med": 0, "max": 0}
+    counts = [int(bed.panel.eligible(int(s), 0, min_firms)[idx].sum()) for s in bed.starts]
+    return {"min": min(counts), "med": int(round(float(np.median(counts)))), "max": max(counts)}
+
+
+def _decade_breakdown(
+    sims: Mapping[str, sim.SimResult], res_b: sim.SimResult, bed: bd.Bed, cfg: dict
+) -> pd.DataFrame:
+    """Split cohort endpoints by decade of cohort first-fill date (`2000s`, `2010s`, ...)."""
+    if bed.panel.fills is None or not len(res_b.starts):
+        return pd.DataFrame()
+    m0, m1 = sorted(int(h) for h in cfg["horizons"])
+    decades = np.array([f"{(int(y) // 10) * 10}s" for y in bed.panel.fills[res_b.starts].year])
+    rows: list[dict[str, Any]] = []
+    for dec in sorted(set(decades)):
+        mask = decades == dec
+        n_c = int(mask.sum())
+        for key, res_k in sims.items():
+            e60 = st.endpoints(res_k.wealth[mask, m0], res_b.wealth[mask, m0])
+            e84 = st.endpoints(res_k.wealth[mask, m1], res_b.wealth[mask, m1])
+            rows.append(
+                {
+                    "decade": dec,
+                    "config": key,
+                    "n_cohorts": n_c,
+                    "E1_60": e60["E1"],
+                    "E2_60": e60["E2"],
+                    "E1_84": e84["E1"],
+                    "E2_84": e84["E2"],
+                    "median_w_60": e60["median_w"],
+                    "median_w_84": e84["median_w"],
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def _apply_etf_input_boot(
+    rows: list[dict[str, Any]],
+    rules: Mapping[str, sim.Rule],
+    input_boot_keys: set[str],
+    builder: EtfBedBuilder | None,
+    sample_p: Mapping[str, Mapping[int, float]],
+    boot_cfg: dict,
+    cfg: dict,
+    seed: int,
+) -> None:
+    """Replace cohort-block CIs with whole-month input-bootstrap CIs & `n_eff` for target keys."""
+    ib_targets = {k: rules[k] for k in rules if k in input_boot_keys}
+    if not ib_targets or builder is None:
+        return
+    m0, m1 = sorted(int(h) for h in cfg["horizons"])
+    blocks = list(boot_cfg["blocks"])
+    pw_max = max(
+        [
+            st.PW_FLOOR,
+            *(
+                float(r.get(f"pw_block_C{h}", st.PW_FLOOR))
+                for r in rows
+                if r["config"] in ib_targets
+                for h in (m0, m1)
+            ),
+        ]
+    )
+    ib_res = _etf_input_bootstrap_multi(
+        ib_targets,
+        builder,
+        B=int(boot_cfg["input_B"]),
+        seed=seed,
+        blocks=_resolve_input_boot_blocks(blocks, pw_max),
+        cfg=cfg,
+        sample_p_beats=sample_p,
+    )
+    for row in rows:
+        k = str(row["config"])
+        if k in ib_res:
+            for m in (m0, m1):
+                for field_name in ("E1_lo", "E1_hi", "E2_lo", "E2_hi", "n_eff"):
+                    row[f"{field_name}_{m}"] = float(ib_res[k][m][field_name])
+
+
+def _eval_etf_panel(
+    rules: Mapping[str, sim.Rule],
+    bed: bd.Bed,
+    starts: np.ndarray,
+    cfg: dict,
+    boot_cfg: dict,
+    seq: np.random.SeedSequence,
+    *,
+    default_verdict: str,
+    input_boot_keys: set[str],
+    builder: EtfBedBuilder | None = None,
+) -> tuple[pd.DataFrame, dict[str, sim.SimResult], sim.SimResult, pd.DataFrame]:
+    """Simulate A00 + `rules` on `bed`, attach output boot, CIs (input or approx), scorecard & decades."""
+    m0, m1 = sorted(int(h) for h in cfg["horizons"])
+    res_b = sim.simulate(br.NULL_RULE, bed, starts=starts)
+    T = len(bed.panel.month_ends)
+    all_items: list[tuple[str, sim.Rule]] = [(br.NULL_RULE.name, br.NULL_RULE), *rules.items()]
+    s_b60, s_b84, s_ci, s_ib = seq.spawn(4)
+    cblock, cB = int(boot_cfg["cohort_block"]), int(boot_cfg["cohort_B"])
+
+    rows: list[dict[str, Any]] = []
+    sims_map: dict[str, sim.SimResult] = {br.NULL_RULE.name: res_b}
+    c60_cols: list[np.ndarray] = []
+    c84_cols: list[np.ndarray] = []
+    sample_p: dict[str, dict[int, float]] = {}
+
+    for (key, rule), sub in zip(all_items, s_ci.spawn(len(all_items)), strict=True):
+        res_k = res_b if key == br.NULL_RULE.name else sim.simulate(rule, bed, starts=starts)
+        sims_map[key] = res_k
+        c60_cols.append(st.calendar_series(res_k, res_b, m0, T))
+        c84_cols.append(st.calendar_series(res_k, res_b, m1, T))
+        ci_seeds = [int(x) for x in sub.generate_state(2)]
+        row: dict[str, Any] = {
+            "config": key,
+            "verdict": "REF" if key == br.NULL_RULE.name else default_verdict,
+            "ci_method": "input_boot" if key in input_boot_keys else "cohort_block_approx",
+        }
+        sample_p[key] = {}
+        for m, cseed in ((m0, ci_seeds[0]), (m1, ci_seeds[1])):
+            wk, wb = res_k.wealth[:, m], res_b.wealth[:, m]
+            ep = st.endpoints(wk, wb)
+            row.update({f"{k}_{m}": v for k, v in ep.items()})
+            sample_p[key][m] = float(ep["E2"] + st.COIN)
+            ci = st.cohort_block_ci(wk, wb, block=cblock, B=cB, seed=cseed)
+            row.update({f"{k}_{m}": v for k, v in ci.items() if k != "p_beat"})
+            row.update({f"{k}_{m}": v for k, v in st.scorecard(res_k, res_b, m=m).items()})
+        rows.append(row)
+
+    blocks, out_B = list(boot_cfg["blocks"]), int(boot_cfg["output_B"])
+    _attach_output_boot(
+        rows, np.column_stack(c60_cols), m0, blocks, out_B, int(s_b60.generate_state(1)[0])
+    )
+    _attach_output_boot(
+        rows, np.column_stack(c84_cols), m1, blocks, out_B, int(s_b84.generate_state(1)[0])
+    )
+    _apply_etf_input_boot(
+        rows,
+        rules,
+        input_boot_keys,
+        builder,
+        sample_p,
+        boot_cfg,
+        cfg,
+        int(s_ib.generate_state(1)[0]),
+    )
+    return pd.DataFrame(rows), sims_map, res_b, _decade_breakdown(sims_map, res_b, bed, cfg)
+
+
+def _shared_named_starts(
+    bed: bd.Bed, named_rules: Mapping[str, NamedPortfolioRule], cfg: dict
+) -> np.ndarray:
+    """Starts where every sleeve used in H1-H4 + B/M/RF has >= 12 complete months & H returns."""
+    p = bed.panel
+    if p.fills is None:
+        raise ValueError("named bed has no fill dates")
+    hz = sim.horizon(cfg)
+    sleeves = sorted({tk for r in named_rules.values() for tk in r.weights if tk in p.assets})
+    req = [p.assets.index(t) for t in sleeves] + [bed.col["B"], bed.col["M"], bed.col["RF"]]
+    keep = [
+        s
+        for s in range(len(p.month_ends))
+        if s + hz - 1 <= bed.last_outcome
+        and pd.notna(p.fills[s])
+        and all(bool(p.eligible(s, 12, 0)[j]) for j in req)
+    ]
+    if not keep:
+        raise ValueError("no valid cohort starts for named hypotheses H1-H4")
+    return np.array(keep, dtype=int)
+
+
+def _cohort_decades(bed: bd.Bed, starts: np.ndarray) -> np.ndarray:
+    """Decade label (`2000s`, `2010s`, ...) for each cohort's first-fill year."""
+    if bed.panel.fills is None or not len(starts):
+        return np.array([], dtype=object)
+    return np.array([f"{(int(y) // 10) * 10}s" for y in bed.panel.fills[starts].year], dtype=object)
+
+
+def _dram_decade_rows(
+    decs: np.ndarray,
+    w_k60: np.ndarray,
+    w_b60: np.ndarray,
+    w_k84: np.ndarray,
+    w_b84: np.ndarray,
+    *,
+    proxy: str,
+    scenario: str,
+    config: str,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for dec in sorted(set(decs)):
+        mask = decs == dec
+        d60 = st.endpoints(w_k60[mask], w_b60[mask])
+        d84 = st.endpoints(w_k84[mask], w_b84[mask])
+        out.append(
+            {
+                "decade": str(dec),
+                "proxy": proxy,
+                "scenario": scenario,
+                "config": config,
+                "n_cohorts": int(mask.sum()),
+                "E1_60": d60["E1"],
+                "E2_60": d60["E2"],
+                "E1_84": d84["E1"],
+                "E2_84": d84["E2"],
+                "median_w_60": d60["median_w"],
+                "median_w_84": d84["median_w"],
+            }
+        )
+    return out
+
+
+def _dram_closure_rows(
+    proxy_name: str,
+    base_bed: bd.Bed,
+    base_res_b: sim.SimResult,
+    named_rules: Mapping[str, NamedPortfolioRule],
+    named_starts: np.ndarray,
+    cfg: dict,
+    m0: int,
+    m1: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    close_cfg = cfg["dram_stress"]["closure"]
+    c_lbl = f"closure_to_{close_cfg['to']}_{int(close_cfg['cash_months'])}m_cash"
+    decs = _cohort_decades(base_bed, named_starts)
+    rows: list[dict[str, Any]] = []
+    dec_rows: list[dict[str, Any]] = []
+    for h_key, rule in named_rules.items():
+        res_cl60, ages60 = simulate_closure(rule, base_bed, cfg, starts=named_starts, dd_horizon=m0)
+        res_cl84, ages84 = simulate_closure(rule, base_bed, cfg, starts=named_starts, dd_horizon=m1)
+        e60 = st.endpoints(res_cl60.wealth[:, m0], base_res_b.wealth[:, m0])
+        e84 = st.endpoints(res_cl84.wealth[:, m1], base_res_b.wealth[:, m1])
+        v60, v84 = ages60[ages60 >= 0], ages84[ages84 >= 0]
+        med60 = float(np.median(v60)) if len(v60) else float("nan")
+        med84 = float(np.median(v84)) if len(v84) else float("nan")
+        rows.append(
+            {
+                "proxy": proxy_name,
+                "scenario": c_lbl,
+                "config": h_key,
+                "E1_60": e60["E1"],
+                "E2_60": e60["E2"],
+                "E1_84": e84["E1"],
+                "E2_84": e84["E2"],
+                "median_w_60": e60["median_w"],
+                "median_w_84": e84["median_w"],
+                "closure_age_med_60": med60,
+                "closure_age_med_84": med84,
+                "closure_age_med": med84,
+            }
+        )
+        dec_rows += _dram_decade_rows(
+            decs,
+            res_cl60.wealth[:, m0],
+            base_res_b.wealth[:, m0],
+            res_cl84.wealth[:, m1],
+            base_res_b.wealth[:, m1],
+            proxy=proxy_name,
+            scenario=c_lbl,
+            config=h_key,
+        )
+    return rows, dec_rows
+
+
+def _eval_dram_proxy_arms(
+    proxy_name: str,
+    raw_mem: pd.Series,
+    named_rules: Mapping[str, NamedPortfolioRule],
+    closes: Mapping[str, pd.Series],
+    rf_daily: pd.Series | None,
+    named_starts: np.ndarray,
+    cfg: dict,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Run drag_0pct, base_with_swap, all negative drags, and m=60/84 closures for one MEM proxy."""
+    m0, m1 = sorted(int(h) for h in cfg["horizons"])
+    ds_cfg = cfg["dram_stress"]
+    swap = float(ds_cfg["swap_spread"])
+    arms: list[tuple[str, float, float]] = [("drag_0pct", 0.0, 0.0), ("base_with_swap", 0.0, swap)]
+    arms += [
+        (f"drag_{int(round(float(d) * 100))}pct", float(d), swap)
+        for d in ds_cfg["drag"]
+        if float(d) < 0.0
+    ]
+
+    rows: list[dict[str, Any]] = []
+    dec_rows: list[dict[str, Any]] = []
+    base_bed: bd.Bed | None = None
+    base_res_b: sim.SimResult | None = None
+    for scen, d_ann, s_ann in arms:
+        mem_s = _apply_mem_level_drag(raw_mem, drag_annual=d_ann, swap_spread=s_ann)
+        bed_s = bd.build_etf_bed(closes, cfg, mem=mem_s, rf_daily=rf_daily, universe_map="u1")
+        res_b = sim.simulate(br.NULL_RULE, bed_s, starts=named_starts)
+        decs = _cohort_decades(bed_s, named_starts)
+        if scen == "base_with_swap":
+            base_bed, base_res_b = bed_s, res_b
+        for h_key, rule in named_rules.items():
+            res_k = sim.simulate(rule, bed_s, starts=named_starts)
+            e60 = st.endpoints(res_k.wealth[:, m0], res_b.wealth[:, m0])
+            e84 = st.endpoints(res_k.wealth[:, m1], res_b.wealth[:, m1])
+            rows.append(
+                {
+                    "proxy": proxy_name,
+                    "scenario": scen,
+                    "config": h_key,
+                    "E1_60": e60["E1"],
+                    "E2_60": e60["E2"],
+                    "E1_84": e84["E1"],
+                    "E2_84": e84["E2"],
+                    "median_w_60": e60["median_w"],
+                    "median_w_84": e84["median_w"],
+                    "closure_age_med_60": float("nan"),
+                    "closure_age_med_84": float("nan"),
+                    "closure_age_med": float("nan"),
+                }
+            )
+            dec_rows += _dram_decade_rows(
+                decs,
+                res_k.wealth[:, m0],
+                res_b.wealth[:, m0],
+                res_k.wealth[:, m1],
+                res_b.wealth[:, m1],
+                proxy=proxy_name,
+                scenario=scen,
+                config=h_key,
+            )
+    if base_bed is not None and base_res_b is not None:
+        c_rows, c_dec = _dram_closure_rows(
+            proxy_name, base_bed, base_res_b, named_rules, named_starts, cfg, m0, m1
+        )
+        rows += c_rows
+        dec_rows += c_dec
+    return rows, dec_rows
+
+
+def _run_dram_stress_matrix(
+    named_rules: Mapping[str, NamedPortfolioRule],
+    closes: Mapping[str, pd.Series],
+    mem_variants: Mapping[str, pd.Series],
+    rf_daily: pd.Series | None,
+    named_starts: np.ndarray,
+    cfg: dict,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Run DRAM stress grid: 2 proxies x {drag_0pct, base_with_swap, -3/-8/-15%, closure} + decades."""
+    rows: list[dict[str, Any]] = []
+    dec_rows: list[dict[str, Any]] = []
+    for proxy_name in [str(p) for p in cfg["dram_stress"]["proxy"]]:
+        if proxy_name in mem_variants:
+            r_p, d_p = _eval_dram_proxy_arms(
+                proxy_name,
+                mem_variants[proxy_name],
+                named_rules,
+                closes,
+                rf_daily,
+                named_starts,
+                cfg,
+            )
+            rows += r_p
+            dec_rows += d_p
+    return pd.DataFrame(rows), pd.DataFrame(dec_rows)
+
+
+def _run_contrib_shocks(
+    targets: Sequence[tuple[str, str, sim.Rule, bd.Bed, np.ndarray, Mapping[str, float]]],
+    cfg: dict,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Apply locked contribution shocks (`pause_6m`, `pause_12m`, `cut_50_12m`) + decade split."""
+    m0, m1 = sorted(int(h) for h in cfg["horizons"])
+    cache_b: dict[tuple[int, str], tuple[np.ndarray, np.ndarray, sim.SimResult]] = {}
+    rows: list[dict[str, Any]] = []
+    dec_rows: list[dict[str, Any]] = []
+    for key, bed_tag, rule, bed, starts, base_ep in targets:
+        decs = _cohort_decades(bed, starts)
+        for sc in cfg["contrib_shock"]["scenarios"]:
+            sname = str(sc["name"])
+            ckey = (id(bed), sname)
+            if ckey not in cache_b:
+                c_mat, hits = build_contribution_shock(
+                    bed,
+                    starts,
+                    cfg,
+                    kind=str(sc["kind"]),
+                    months=int(sc["months"]),
+                    cut_frac=float(sc.get("cut_frac", 0.50)),
+                )
+                cache_b[ckey] = (
+                    c_mat,
+                    hits,
+                    sim.simulate(br.NULL_RULE, bed, starts=starts, contrib=c_mat),
+                )
+            c_mat, hits, res_b = cache_b[ckey]
+            res_k = sim.simulate(rule, bed, starts=starts, contrib=c_mat)
+            e60 = st.endpoints(res_k.wealth[:, m0], res_b.wealth[:, m0])
+            e84 = st.endpoints(res_k.wealth[:, m1], res_b.wealth[:, m1])
+            n_hit = int((hits >= 0).sum())
+            rows.append(
+                {
+                    "config": key,
+                    "bed": bed_tag,
+                    "scenario": sname,
+                    "n_cohorts": len(starts),
+                    "n_hit": n_hit,
+                    "hit_share": n_hit / len(starts) if len(starts) else 0.0,
+                    "E1_60": e60["E1"],
+                    "E2_60": e60["E2"],
+                    "E1_84": e84["E1"],
+                    "E2_84": e84["E2"],
+                    "dE1_60": e60["E1"] - base_ep["E1_60"],
+                    "dE2_60": e60["E2"] - base_ep["E2_60"],
+                    "dE1_84": e84["E1"] - base_ep["E1_84"],
+                    "dE2_84": e84["E2"] - base_ep["E2_84"],
+                }
+            )
+            for dec in sorted(set(decs)):
+                mask = decs == dec
+                d60 = st.endpoints(res_k.wealth[mask, m0], res_b.wealth[mask, m0])
+                d84 = st.endpoints(res_k.wealth[mask, m1], res_b.wealth[mask, m1])
+                dec_rows.append(
+                    {
+                        "decade": str(dec),
+                        "config": key,
+                        "bed": bed_tag,
+                        "scenario": sname,
+                        "n_cohorts": int(mask.sum()),
+                        "n_hit": int((hits[mask] >= 0).sum()),
+                        "E1_60": d60["E1"],
+                        "E2_60": d60["E2"],
+                        "E1_84": d84["E1"],
+                        "E2_84": d84["E2"],
+                    }
+                )
+    return pd.DataFrame(rows), pd.DataFrame(dec_rows)
+
+
+def _run_leave_one_sleeve_out(
+    named_rules: Mapping[str, NamedPortfolioRule],
+    named_bed: bd.Bed,
+    res_b_named: sim.SimResult,
+    named_starts: np.ndarray,
+    cfg: dict,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Drop one sleeve at a time from multi-sleeve named portfolios; flag fragile + decade split."""
+    m0, m1 = sorted(int(h) for h in cfg["horizons"])
+    decs = _cohort_decades(named_bed, named_starts)
+    rows: list[dict[str, Any]] = []
+    dec_rows: list[dict[str, Any]] = []
+    for h_key, rule in named_rules.items():
+        if len(rule.weights) < 2:
+            continue
+        for dropped in rule.weights:
+            rem = {k: float(v) for k, v in rule.weights.items() if k != dropped}
+            tot = sum(rem.values())
+            rem_w = {k: v / tot for k, v in rem.items()}
+            sub_rule = NamedPortfolioRule(
+                f"{h_key}_no_{dropped}",
+                weights=rem_w,
+                mode="drift" if len(rem_w) == 1 else rule.mode,
+                band=rule.band,
+                dip_dd=rule.dip_dd,
+                cap=rule.cap,
+                min_firms=rule.min_firms,
+            )
+            res_k = sim.simulate(sub_rule, named_bed, starts=named_starts)
+            e60 = st.endpoints(res_k.wealth[:, m0], res_b_named.wealth[:, m0])
+            e84 = st.endpoints(res_k.wealth[:, m1], res_b_named.wealth[:, m1])
+            fragile = not (
+                e60["E1"] >= 0.0 and e60["E2"] >= 0.0 and e84["E1"] >= 0.0 and e84["E2"] >= 0.0
+            )
+            rows.append(
+                {
+                    "config": h_key,
+                    "dropped_sleeve": dropped,
+                    "remaining": ",".join(rem_w.keys()),
+                    "E1_60": e60["E1"],
+                    "E2_60": e60["E2"],
+                    "E1_84": e84["E1"],
+                    "E2_84": e84["E2"],
+                    "fragile": bool(fragile),
+                }
+            )
+            for dec in sorted(set(decs)):
+                mask = decs == dec
+                d60 = st.endpoints(res_k.wealth[mask, m0], res_b_named.wealth[mask, m0])
+                d84 = st.endpoints(res_k.wealth[mask, m1], res_b_named.wealth[mask, m1])
+                d_frag = not (
+                    d60["E1"] >= 0.0 and d60["E2"] >= 0.0 and d84["E1"] >= 0.0 and d84["E2"] >= 0.0
+                )
+                dec_rows.append(
+                    {
+                        "decade": str(dec),
+                        "config": h_key,
+                        "dropped_sleeve": dropped,
+                        "n_cohorts": int(mask.sum()),
+                        "E1_60": d60["E1"],
+                        "E2_60": d60["E2"],
+                        "E1_84": d84["E1"],
+                        "E2_84": d84["E2"],
+                        "fragile": bool(d_frag),
+                    }
+                )
+    return pd.DataFrame(rows), pd.DataFrame(dec_rows)
+
+
+def _attach_thb_rank_flags(df: pd.DataFrame, group_cols: list[str]) -> pd.DataFrame:
+    if df.empty:
+        return df
+    out = df.copy()
+    rank_changed = np.zeros(len(out), dtype=bool)
+    r_usd_60, r_thb_60 = np.zeros(len(out), dtype=int), np.zeros(len(out), dtype=int)
+    by: str | list[str] = group_cols[0] if len(group_cols) == 1 else group_cols
+    for _, idx_arr in out.groupby(by, sort=False).groups.items():
+        pos = out.index.get_indexer(idx_arr)
+        sub = out.iloc[pos]
+        ru60 = sub["E1_60_USD"].rank(ascending=False, method="min").to_numpy(dtype=int)
+        rt60 = sub["E1_60_THB"].rank(ascending=False, method="min").to_numpy(dtype=int)
+        ru84 = sub["E1_84_USD"].rank(ascending=False, method="min").to_numpy(dtype=int)
+        rt84 = sub["E1_84_THB"].rank(ascending=False, method="min").to_numpy(dtype=int)
+        r_usd_60[pos], r_thb_60[pos] = ru60, rt60
+        rank_changed[pos] = (ru60 != rt60) | (ru84 != rt84)
+    out["rank_usd_60"], out["rank_thb_60"], out["rank_changed"] = r_usd_60, r_thb_60, rank_changed
+    return out
+
+
+def _run_thb_sensitivity(
+    targets: Sequence[tuple[str, str, sim.Rule, bd.Bed, np.ndarray, Mapping[str, float]]],
+    sims_by_key: Mapping[tuple[int, str], sim.SimResult],
+    res_b_by_bed: Mapping[int, sim.SimResult],
+    dexthus: pd.Series,
+    cfg: dict,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Fixed-THB cash flows converted via DEXTHUS on both arms, overall + decade split."""
+    m0, m1 = sorted(int(h) for h in cfg["horizons"])
+    cache_b: dict[int, tuple[np.ndarray, np.ndarray, sim.SimResult]] = {}
+    rows: list[dict[str, Any]] = []
+    dec_rows: list[dict[str, Any]] = []
+    for key, bed_tag, rule, bed, starts, base_ep in targets:
+        if id(bed) not in cache_b:
+            fx_me = _align_fx_month_ends(dexthus, bed.panel.month_ends)
+            thb_c = thb_contrib_schedule(bed, starts, dexthus, cfg)
+            cache_b[id(bed)] = (
+                fx_me,
+                thb_c,
+                sim.simulate(br.NULL_RULE, bed, starts=starts, contrib=thb_c),
+            )
+        fx_me, thb_c, res_b = cache_b[id(bed)]
+        res_k = sim.simulate(rule, bed, starts=starts, contrib=thb_c)
+        e60 = st.endpoints(
+            res_k.wealth[:, m0] * fx_me[starts + m0], res_b.wealth[:, m0] * fx_me[starts + m0]
+        )
+        e84 = st.endpoints(
+            res_k.wealth[:, m1] * fx_me[starts + m1], res_b.wealth[:, m1] * fx_me[starts + m1]
+        )
+        rows.append(
+            {
+                "config": key,
+                "bed": bed_tag,
+                "E1_60_USD": base_ep["E1_60"],
+                "E1_60_THB": e60["E1"],
+                "E2_60_USD": base_ep["E2_60"],
+                "E2_60_THB": e60["E2"],
+                "E1_84_USD": base_ep["E1_84"],
+                "E1_84_THB": e84["E1"],
+                "E2_84_USD": base_ep["E2_84"],
+                "E2_84_THB": e84["E2"],
+                "median_w_60_THB": e60["median_w"],
+                "median_w_84_THB": e84["median_w"],
+            }
+        )
+        decs = _cohort_decades(bed, starts)
+        usd_k, usd_b = sims_by_key[(id(bed), key)], res_b_by_bed[id(bed)]
+        for dec in sorted(set(decs)):
+            mask = decs == dec
+            u60 = st.endpoints(usd_k.wealth[mask, m0], usd_b.wealth[mask, m0])
+            u84 = st.endpoints(usd_k.wealth[mask, m1], usd_b.wealth[mask, m1])
+            s_m = starts[mask]
+            t60 = st.endpoints(
+                res_k.wealth[mask, m0] * fx_me[s_m + m0], res_b.wealth[mask, m0] * fx_me[s_m + m0]
+            )
+            t84 = st.endpoints(
+                res_k.wealth[mask, m1] * fx_me[s_m + m1], res_b.wealth[mask, m1] * fx_me[s_m + m1]
+            )
+            dec_rows.append(
+                {
+                    "decade": str(dec),
+                    "config": key,
+                    "bed": bed_tag,
+                    "n_cohorts": int(mask.sum()),
+                    "E1_60_USD": u60["E1"],
+                    "E1_60_THB": t60["E1"],
+                    "E2_60_USD": u60["E2"],
+                    "E2_60_THB": t60["E2"],
+                    "E1_84_USD": u84["E1"],
+                    "E1_84_THB": t84["E1"],
+                    "E2_84_USD": u84["E2"],
+                    "E2_84_THB": t84["E2"],
+                }
+            )
+    return _attach_thb_rank_flags(pd.DataFrame(rows), ["bed"]), _attach_thb_rank_flags(
+        pd.DataFrame(dec_rows), ["decade", "bed"]
+    )
+
+
+def _run_abandonment_table(
+    targets: Sequence[tuple[str, str, sim.Rule, bd.Bed, np.ndarray, Mapping[str, float]]],
+    sims_by_key: Mapping[tuple[int, str], sim.SimResult],
+    res_b_by_bed: Mapping[int, sim.SimResult],
+    cfg: dict,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Disciplined vs abandoned (switch to QQQ at W_k/W_B <= 0.75 or DD <= -50%) + decade split."""
+    m0, m1 = sorted(int(h) for h in cfg["horizons"])
+    rows: list[dict[str, Any]] = []
+    dec_rows: list[dict[str, Any]] = []
+    for key, bed_tag, rule, bed, starts, base_ep in targets:
+        res_b = res_b_by_bed[id(bed)]
+        res_ab, ab_ages = simulate_abandonment(rule, bed, res_b, cfg, starts=starts)
+        e60 = st.endpoints(res_ab.wealth[:, m0], res_b.wealth[:, m0])
+        e84 = st.endpoints(res_ab.wealth[:, m1], res_b.wealth[:, m1])
+        hit_60 = ab_ages[(ab_ages >= 0) & (ab_ages < m0)]
+        hit_84 = ab_ages[ab_ages >= 0]
+        rows.append(
+            {
+                "config": key,
+                "bed": bed_tag,
+                "n_cohorts": len(starts),
+                "n_ab_60": len(hit_60),
+                "n_ab_84": len(hit_84),
+                "n_abandoned": len(hit_84),
+                "abandon_share": len(hit_84) / len(starts) if len(starts) else 0.0,
+                "abandon_age_med": float(np.median(hit_84)) if len(hit_84) else float("nan"),
+                "disc_E1_60": base_ep["E1_60"],
+                "aband_E1_60": e60["E1"],
+                "disc_E2_60": base_ep["E2_60"],
+                "aband_E2_60": e60["E2"],
+                "disc_E1_84": base_ep["E1_84"],
+                "aband_E1_84": e84["E1"],
+                "disc_E2_84": base_ep["E2_84"],
+                "aband_E2_84": e84["E2"],
+            }
+        )
+        decs = _cohort_decades(bed, starts)
+        disc_k = sims_by_key[(id(bed), key)]
+        for dec in sorted(set(decs)):
+            mask = decs == dec
+            d_disc60 = st.endpoints(disc_k.wealth[mask, m0], res_b.wealth[mask, m0])
+            d_disc84 = st.endpoints(disc_k.wealth[mask, m1], res_b.wealth[mask, m1])
+            d_ab60 = st.endpoints(res_ab.wealth[mask, m0], res_b.wealth[mask, m0])
+            d_ab84 = st.endpoints(res_ab.wealth[mask, m1], res_b.wealth[mask, m1])
+            a_sub = ab_ages[mask]
+            dec_rows.append(
+                {
+                    "decade": str(dec),
+                    "config": key,
+                    "bed": bed_tag,
+                    "n_cohorts": int(mask.sum()),
+                    "n_ab_60": int(((a_sub >= 0) & (a_sub < m0)).sum()),
+                    "n_ab_84": int((a_sub >= 0).sum()),
+                    "disc_E1_60": d_disc60["E1"],
+                    "aband_E1_60": d_ab60["E1"],
+                    "disc_E2_60": d_disc60["E2"],
+                    "aband_E2_60": d_ab60["E2"],
+                    "disc_E1_84": d_disc84["E1"],
+                    "aband_E1_84": d_ab84["E1"],
+                    "disc_E2_84": d_disc84["E2"],
+                    "aband_E2_84": d_ab84["E2"],
+                }
+            )
+    return pd.DataFrame(rows), pd.DataFrame(dec_rows)
+
+
+# ---- ETF-stage report formatting (spec §10) --------------------------------------------
+
+
+def _sec_etf_read_first(
+    meta: Mapping[str, Any], confirm_payload: Mapping[str, Any], cfg: dict
+) -> list[str]:
+    boot = meta["boot"]
+    u1_c, u2_c = meta["u1_eligible"], meta["u2_eligible"]
+    return [
+        "# Beat-QQQ Procedure Test — ETF Stage / Part B (`etf`)",
+        "",
+        "> **เพื่อการศึกษาเชิงทฤษฎีเท่านั้น ไม่ถือเป็นคำแนะนำทางการเงิน** — "
+        "ผลต่อไปนี้คือข้อเท็จจริงและคำตัดสินตามเกณฑ์ที่ล็อกไว้ล่วงหน้า ไม่ใช่การจัดอันดับหรือน้ำหนักเป้าหมายของวันนี้ "
+        "(`src/prior.py` คือที่เดียวที่โค้ดจัดอันดับกอง).",
+        "",
+        "## อ่านก่อนอ้าง (Read Before Quoting)",
+        "",
+        "- **Stage:** `etf` (Part B — ETF translation, R6 gate, and descriptive named hypotheses H1–H4).",
+        "- **Gating rules (locked):** **R6 on U1 can ONLY downgrade a provisional `PASS -> UNPROVEN`** "
+        "(never upgrades `FAIL` or `UNPROVEN`). **Named hypotheses H1–H4 are descriptive only (`verdict = HYPOTHESIS`) "
+        "and are NEVER eligible for `PASS`** (selected with 2026 hindsight).",
+        f"- **Spec lock:** `SPEC_BLOB_SHA = {SPEC_BLOB_SHA}` (`docs/superpowers/specs/2026-12-05-beat-qqq-procedure-test-design.md`).",
+        f"- **Run UTC / git:** `{meta['generated_utc']}` | `git_sha = {meta['git_sha']}` | `rerun = {meta['rerun']}`"
+        + (f" | `as_of = {meta['as_of']}`" if meta.get("as_of") else ""),
+        f"- **Prior confirmation context:** `carried = {meta['carried'] or 'NONE'}`, "
+        f"`provisional_pass = {confirm_payload.get('provisional_pass', []) or 'NONE'}`, "
+        f"`seed = {boot['seed']}`, `M = {confirm_payload.get('M')}`.",
+        f"- **Universes & survivorship:** `U1` (11 Select Sector SPDRs, eligible >= {cfg['etf_universe']['min_listing_months']}m, "
+        f"{meta['n_cohorts_u1']} cohorts `{meta['u1_span']}`, eligible count min/med/max = "
+        f"{u1_c['min']}/{u1_c['med']}/{u1_c['max']}); `U2` (25 KF49 -> ETF proxies, descriptive only, "
+        f"{meta['n_cohorts_u2']} cohorts `{meta['u2_span']}`, eligible count min/med/max = "
+        f"{u2_c['min']}/{u2_c['med']}/{u2_c['max']}). Yahoo ETF history has **survivorship bias** "
+        "(delisted/merged ETFs disappear). **`MEM` NEVER enters `U1` or `U2`**.",
+        f"- **Named hypotheses (`H1`–`H4`) & `MEM` proxy:** {meta['n_cohorts_named']} common cohorts "
+        f"`{meta['named_span']}`. Base `MEM` = equal-weight USD basket of 3 surviving memory makers "
+        f"(MU, SK hynix, Samsung; survivorship caveat) net of 0.65%/yr fee + "
+        f"{float(cfg['dram_stress']['swap_spread']):.1%}/yr swap spread.",
+        "- **Benchmark & costs:** `B = QQQ` total return (dividend-adjusted close); `M = SPY` total return; "
+        "15 bp per side on both arms (1999+ schedule); ETF adjusted closes already reflect each fund's own ER.",
+        f"- **Bootstrap & `n_eff`:** `output_B = {boot['output_B']}`, `input_B = {boot['input_B']}`, "
+        f"`cohort_B = {boot['cohort_B']}`, block grid = `{boot['blocks']}`. 90% CIs for carried configs and H1–H4 "
+        "come from whole-month input bootstrap (widest across blocks) and `n_eff` at longest block; "
+        "all other U1/U2 rows use approximate (`โดยประมาณ`) circular cohort-block CIs.",
+        "- **ETF-bed rule note:** `A11_v1` (cap-weighted low-volatility) requires historical industry market-cap "
+        "sizes (`panel.size`), which ETF beds lack, so it falls back to 100% `RF` (T-bills) on U1/U2.",
+        "",
+    ]
+
+
+def _sec_etf_final_verdicts(final_verdicts: pd.DataFrame) -> list[str]:
+    if final_verdicts.empty:
+        return []
+    fv = final_verdicts.set_index("config")
+    disp = pd.DataFrame(
+        {
+            "prior": fv["prior_verdict"],
+            "source": fv["source_stage"],
+            "U1_E1_60": fv["U1_E1_60"].map(lambda v: _fmt_num(v, 3)),
+            "U1_E2_60": fv["U1_E2_60"].map(lambda v: _fmt_num(v, 3)),
+            "U1_E1_84": fv["U1_E1_84"].map(lambda v: _fmt_num(v, 3)),
+            "U1_E2_84": fv["U1_E2_84"].map(lambda v: _fmt_num(v, 3)),
+            "R6": fv["r6_status"],
+            "final": fv["final_verdict"],
+            "reason": fv["reason"],
+        },
+        index=fv.index,
+    )
+    return [
+        "## Final Verdicts & R6 Gate (U1 Select Sector SPDRs, 15 bp)",
+        "",
+        frame_md(disp, digits=4),
+        "",
+    ]
+
+
+def _sec_etf_u2_tracking(u2_tracking: pd.DataFrame) -> list[str]:
+    if u2_tracking.empty:
+        return []
+    ut = u2_tracking.set_index("kf49_industry")
+    disp = pd.DataFrame(
+        {
+            "etf": ut["etf"],
+            "start": ut["start"],
+            "end": ut["end"],
+            "n_mo": ut["n_months"].map(lambda v: _fmt_num(v, 0)),
+            "corr": ut["monthly_corr"].map(lambda v: _fmt_num(v, 3)),
+            "TE_ann": ut["tracking_error_ann"].map(
+                lambda v: _fmt_num(v, 1, pct=True, signed=False)
+            ),
+            "ret_gap_ann": ut["ann_return_gap"].map(lambda v: _fmt_num(v, 1, pct=True)),
+        },
+        index=ut.index,
+    )
+    return [
+        "## U2 Tracking Quality vs KF49 (Reported Before U2 Results)",
+        "",
+        frame_md(disp, digits=3),
+        "",
+    ]
+
+
+def _sec_etf_perf_table(title: str, df: pd.DataFrame, blocks: Sequence[float | str]) -> list[str]:
+    if df.empty:
+        return []
+    tbl = df.set_index("config")
+    labels = [_blk_label(b) for b in blocks]
+    lines = [f"## {title}", ""]
+    for m in (60, 84):
+        cols: dict[str, Any] = {
+            "verdict": tbl["verdict"],
+            "ci_src": tbl["ci_method"].map(
+                lambda v: "input" if str(v) == "input_boot" else "approx"
+            ),
+            f"E1_{m}": tbl[f"E1_{m}"].map(lambda v: _fmt_num(v, 3)),
+            f"E1_{m}_ci": [
+                f"[{_fmt_num(lo, 3)}, {_fmt_num(hi, 3)}]"
+                for lo, hi in zip(tbl[f"E1_lo_{m}"], tbl[f"E1_hi_{m}"], strict=True)
+            ],
+            f"E2_{m}": tbl[f"E2_{m}"].map(lambda v: _fmt_num(v, 3)),
+            f"E2_{m}_ci": [
+                f"[{_fmt_num(lo, 3)}, {_fmt_num(hi, 3)}]"
+                for lo, hi in zip(tbl[f"E2_lo_{m}"], tbl[f"E2_hi_{m}"], strict=True)
+            ],
+            "n_eff": tbl[f"n_eff_{m}"].map(lambda v: _fmt_num(v, 1)),
+            f"C{m}_mo": tbl[f"C{m}_mean"].map(lambda v: _fmt_num(v, 4)),
+            f"p_C{m}_worst": tbl[f"p_C{m}_worst"].map(lambda v: _fmt_num(v, 4)),
+        }
+        for lbl in labels:
+            if f"p_C{m}_{lbl}" in tbl.columns:
+                cols[f"p_{lbl}"] = tbl[f"p_C{m}_{lbl}"].map(lambda v: _fmt_num(v, 4))
+        lines += [
+            f"### {title} — m = {m}",
+            "",
+            frame_md(pd.DataFrame(cols, index=tbl.index), digits=4),
+            "",
+        ]
+    return lines
+
+
+def _sec_etf_scorecard(title: str, df: pd.DataFrame) -> list[str]:
+    if df.empty:
+        return []
+    tbl = df.set_index("config")
+    lines = [f"### {title} — Path Scorecard", ""]
+    for m in (60, 84):
+        disp = pd.DataFrame(
+            {
+                "med_W": tbl[f"median_w_{m}"].map(lambda v: _fmt_num(v, 3)),
+                "p10_W/B": tbl[f"p10_ratio_{m}"].map(lambda v: _fmt_num(v, 3)),
+                "P>1.10": tbl[f"p_ratio_gt_110_{m}"].map(
+                    lambda v: _fmt_num(v, 1, pct=True, signed=False)
+                ),
+                "P<0.80": tbl[f"p_ratio_lt_080_{m}"].map(
+                    lambda v: _fmt_num(v, 1, pct=True, signed=False)
+                ),
+                "twrDD_min": tbl[f"twr_maxdd_worst_{m}"].map(lambda v: _fmt_num(v, 1, pct=True)),
+                "basis_min": tbl[f"basis_loss_worst_{m}"].map(lambda v: _fmt_num(v, 1, pct=True)),
+                "relDD_min": tbl[f"rel_maxdd_worst_{m}"].map(lambda v: _fmt_num(v, 1, pct=True)),
+                "trail_max": tbl[f"rel_trail_months_worst_{m}"].map(lambda v: _fmt_num(v, 0)),
+                "below1_max": tbl[f"rel_below_parity_months_worst_{m}"].map(
+                    lambda v: _fmt_num(v, 0)
+                ),
+                "P(rel<0.8)": tbl[f"p_trail_gt_20_{m}"].map(
+                    lambda v: _fmt_num(v, 1, pct=True, signed=False)
+                ),
+                "turn/yr": tbl[f"turnover_mean_{m}"].map(
+                    lambda v: _fmt_num(v, 1, pct=True, signed=False)
+                ),
+            },
+            index=tbl.index,
+        )
+        lines += [f"#### m = {m}", "", frame_md(disp, digits=3), ""]
+    return lines
+
+
+def _sec_etf_decades(title: str, df: pd.DataFrame) -> list[str]:
+    if df.empty:
+        return []
+    disp = pd.DataFrame(
+        {
+            "decade": df["decade"],
+            "config": df["config"],
+            "n": df["n_cohorts"].map(lambda v: _fmt_num(v, 0)),
+            "E1_60": df["E1_60"].map(lambda v: _fmt_num(v, 3)),
+            "E2_60": df["E2_60"].map(lambda v: _fmt_num(v, 3)),
+            "E1_84": df["E1_84"].map(lambda v: _fmt_num(v, 3)),
+            "E2_84": df["E2_84"].map(lambda v: _fmt_num(v, 3)),
+            "med_W60": df["median_w_60"].map(lambda v: _fmt_num(v, 3)),
+            "med_W84": df["median_w_84"].map(lambda v: _fmt_num(v, 3)),
+        }
+    ).set_index("decade")
+    return [f"### {title} — By Decade of Cohort Start", "", frame_md(disp, digits=3), ""]
+
+
+def _sec_etf_dram(dram_stress: pd.DataFrame, dram_dec: pd.DataFrame) -> list[str]:
+    if dram_stress.empty:
+        return []
+    disp = pd.DataFrame(
+        {
+            "config": dram_stress["config"],
+            "proxy": dram_stress["proxy"],
+            "scenario": dram_stress["scenario"],
+            "E1_60": dram_stress["E1_60"].map(lambda v: _fmt_num(v, 3)),
+            "E2_60": dram_stress["E2_60"].map(lambda v: _fmt_num(v, 3)),
+            "E1_84": dram_stress["E1_84"].map(lambda v: _fmt_num(v, 3)),
+            "E2_84": dram_stress["E2_84"].map(lambda v: _fmt_num(v, 3)),
+            "med_W60": dram_stress["median_w_60"].map(lambda v: _fmt_num(v, 3)),
+            "med_W84": dram_stress["median_w_84"].map(lambda v: _fmt_num(v, 3)),
+            "close_60": dram_stress["closure_age_med_60"].map(lambda v: _fmt_num(v, 1)),
+            "close_84": dram_stress["closure_age_med_84"].map(lambda v: _fmt_num(v, 1)),
+        }
+    ).set_index("config")
+    lines = [
+        "## DRAM Stress Matrix (MEM Proxies, Swap Spread 0.7%/yr, Drag & Closure to SMH)",
+        "",
+        frame_md(disp, digits=3),
+        "",
+    ]
+    if not dram_dec.empty:
+        d_disp = pd.DataFrame(
+            {
+                "decade": dram_dec["decade"],
+                "proxy": dram_dec["proxy"],
+                "scenario": dram_dec["scenario"],
+                "config": dram_dec["config"],
+                "n": dram_dec["n_cohorts"].map(lambda v: _fmt_num(v, 0)),
+                "E1_60": dram_dec["E1_60"].map(lambda v: _fmt_num(v, 3)),
+                "E2_60": dram_dec["E2_60"].map(lambda v: _fmt_num(v, 3)),
+                "E1_84": dram_dec["E1_84"].map(lambda v: _fmt_num(v, 3)),
+                "E2_84": dram_dec["E2_84"].map(lambda v: _fmt_num(v, 3)),
+            }
+        ).set_index("decade")
+        lines += [
+            "### DRAM Stress Matrix — By Decade of Cohort Start",
+            "",
+            frame_md(d_disp, digits=3),
+            "",
+        ]
+    return lines
+
+
+def _sec_etf_contrib(contrib_shocks: pd.DataFrame, contrib_dec: pd.DataFrame) -> list[str]:
+    if contrib_shocks.empty:
+        return []
+    disp = pd.DataFrame(
+        {
+            "config": contrib_shocks["config"],
+            "bed": contrib_shocks["bed"],
+            "scenario": contrib_shocks["scenario"],
+            "n_hit": contrib_shocks["n_hit"].map(lambda v: _fmt_num(v, 0)),
+            "hit%": contrib_shocks["hit_share"].map(
+                lambda v: _fmt_num(v, 1, pct=True, signed=False)
+            ),
+            "E1_60": contrib_shocks["E1_60"].map(lambda v: _fmt_num(v, 3)),
+            "dE1_60": contrib_shocks["dE1_60"].map(lambda v: _fmt_num(v, 3)),
+            "E2_60": contrib_shocks["E2_60"].map(lambda v: _fmt_num(v, 3)),
+            "E1_84": contrib_shocks["E1_84"].map(lambda v: _fmt_num(v, 3)),
+            "dE1_84": contrib_shocks["dE1_84"].map(lambda v: _fmt_num(v, 3)),
+            "E2_84": contrib_shocks["E2_84"].map(lambda v: _fmt_num(v, 3)),
+        }
+    ).set_index("config")
+    lines = [
+        "## Contribution Shocks (Broad-Market −30% Drawdown: Pause 6m / 12m, Cut 50% 12m)",
+        "",
+        frame_md(disp, digits=3),
+        "",
+    ]
+    if not contrib_dec.empty:
+        d_disp = pd.DataFrame(
+            {
+                "decade": contrib_dec["decade"],
+                "config": contrib_dec["config"],
+                "bed": contrib_dec["bed"],
+                "scenario": contrib_dec["scenario"],
+                "n": contrib_dec["n_cohorts"].map(lambda v: _fmt_num(v, 0)),
+                "n_hit": contrib_dec["n_hit"].map(lambda v: _fmt_num(v, 0)),
+                "E1_60": contrib_dec["E1_60"].map(lambda v: _fmt_num(v, 3)),
+                "E2_60": contrib_dec["E2_60"].map(lambda v: _fmt_num(v, 3)),
+                "E1_84": contrib_dec["E1_84"].map(lambda v: _fmt_num(v, 3)),
+                "E2_84": contrib_dec["E2_84"].map(lambda v: _fmt_num(v, 3)),
+            }
+        ).set_index("decade")
+        lines += [
+            "### Contribution Shocks — By Decade of Cohort Start",
+            "",
+            frame_md(d_disp, digits=3),
+            "",
+        ]
+    return lines
+
+
+def _sec_etf_loo(loo: pd.DataFrame, loo_dec: pd.DataFrame) -> list[str]:
+    if loo.empty:
+        return []
+    disp = pd.DataFrame(
+        {
+            "config": loo["config"],
+            "dropped": loo["dropped_sleeve"],
+            "remaining": loo["remaining"],
+            "E1_60": loo["E1_60"].map(lambda v: _fmt_num(v, 3)),
+            "E2_60": loo["E2_60"].map(lambda v: _fmt_num(v, 3)),
+            "E1_84": loo["E1_84"].map(lambda v: _fmt_num(v, 3)),
+            "E2_84": loo["E2_84"].map(lambda v: _fmt_num(v, 3)),
+            "fragile": loo["fragile"],
+        }
+    ).set_index("config")
+    lines = [
+        "## Leave-One-Sleeve-Out Fragility (H2–H4)",
+        "",
+        "(`fragile = True` when removing that sleeve pushes any of E1_60, E2_60, E1_84, E2_84 < 0.)",
+        "",
+        frame_md(disp, digits=3),
+        "",
+    ]
+    if not loo_dec.empty:
+        d_disp = pd.DataFrame(
+            {
+                "decade": loo_dec["decade"],
+                "config": loo_dec["config"],
+                "dropped": loo_dec["dropped_sleeve"],
+                "n": loo_dec["n_cohorts"].map(lambda v: _fmt_num(v, 0)),
+                "E1_60": loo_dec["E1_60"].map(lambda v: _fmt_num(v, 3)),
+                "E2_60": loo_dec["E2_60"].map(lambda v: _fmt_num(v, 3)),
+                "E1_84": loo_dec["E1_84"].map(lambda v: _fmt_num(v, 3)),
+                "E2_84": loo_dec["E2_84"].map(lambda v: _fmt_num(v, 3)),
+                "fragile": loo_dec["fragile"],
+            }
+        ).set_index("decade")
+        lines += [
+            "### Leave-One-Sleeve-Out — By Decade of Cohort Start",
+            "",
+            frame_md(d_disp, digits=3),
+            "",
+        ]
+    return lines
+
+
+def _sec_etf_thb(thb: pd.DataFrame, thb_dec: pd.DataFrame) -> list[str]:
+    if thb.empty:
+        return []
+    disp = pd.DataFrame(
+        {
+            "config": thb["config"],
+            "bed": thb["bed"],
+            "E1_60_USD": thb["E1_60_USD"].map(lambda v: _fmt_num(v, 3)),
+            "E1_60_THB": thb["E1_60_THB"].map(lambda v: _fmt_num(v, 3)),
+            "E2_60_USD": thb["E2_60_USD"].map(lambda v: _fmt_num(v, 3)),
+            "E2_60_THB": thb["E2_60_THB"].map(lambda v: _fmt_num(v, 3)),
+            "E1_84_USD": thb["E1_84_USD"].map(lambda v: _fmt_num(v, 3)),
+            "E1_84_THB": thb["E1_84_THB"].map(lambda v: _fmt_num(v, 3)),
+            "E2_84_USD": thb["E2_84_USD"].map(lambda v: _fmt_num(v, 3)),
+            "E2_84_THB": thb["E2_84_THB"].map(lambda v: _fmt_num(v, 3)),
+            "medW60_THB": thb["median_w_60_THB"].map(lambda v: _fmt_num(v, 3)),
+            "rank_changed": thb["rank_changed"],
+        }
+    ).set_index("config")
+    lines = [
+        "## THB Cash-Flow Sensitivity (Fixed THB Converted at FRED DEXTHUS)",
+        "",
+        frame_md(disp, digits=3),
+        "",
+    ]
+    if not thb_dec.empty:
+        d_disp = pd.DataFrame(
+            {
+                "decade": thb_dec["decade"],
+                "config": thb_dec["config"],
+                "bed": thb_dec["bed"],
+                "n": thb_dec["n_cohorts"].map(lambda v: _fmt_num(v, 0)),
+                "E1_60_USD": thb_dec["E1_60_USD"].map(lambda v: _fmt_num(v, 3)),
+                "E1_60_THB": thb_dec["E1_60_THB"].map(lambda v: _fmt_num(v, 3)),
+                "E1_84_USD": thb_dec["E1_84_USD"].map(lambda v: _fmt_num(v, 3)),
+                "E1_84_THB": thb_dec["E1_84_THB"].map(lambda v: _fmt_num(v, 3)),
+                "rank_changed": thb_dec["rank_changed"],
+            }
+        ).set_index("decade")
+        lines += [
+            "### THB Cash-Flow Sensitivity — By Decade of Cohort Start",
+            "",
+            frame_md(d_disp, digits=3),
+            "",
+        ]
+    return lines
+
+
+def _sec_etf_abandon(abandonment: pd.DataFrame, ab_dec: pd.DataFrame) -> list[str]:
+    if abandonment.empty:
+        return []
+    disp = pd.DataFrame(
+        {
+            "config": abandonment["config"],
+            "bed": abandonment["bed"],
+            "n_ab60": abandonment["n_ab_60"].map(lambda v: _fmt_num(v, 0)),
+            "n_ab84": abandonment["n_ab_84"].map(lambda v: _fmt_num(v, 0)),
+            "ab84%": abandonment["abandon_share"].map(
+                lambda v: _fmt_num(v, 1, pct=True, signed=False)
+            ),
+            "age_med": abandonment["abandon_age_med"].map(lambda v: _fmt_num(v, 1)),
+            "disc_E1_60": abandonment["disc_E1_60"].map(lambda v: _fmt_num(v, 3)),
+            "ab_E1_60": abandonment["aband_E1_60"].map(lambda v: _fmt_num(v, 3)),
+            "disc_E2_60": abandonment["disc_E2_60"].map(lambda v: _fmt_num(v, 3)),
+            "ab_E2_60": abandonment["aband_E2_60"].map(lambda v: _fmt_num(v, 3)),
+            "disc_E1_84": abandonment["disc_E1_84"].map(lambda v: _fmt_num(v, 3)),
+            "ab_E1_84": abandonment["aband_E1_84"].map(lambda v: _fmt_num(v, 3)),
+            "disc_E2_84": abandonment["disc_E2_84"].map(lambda v: _fmt_num(v, 3)),
+            "ab_E2_84": abandonment["aband_E2_84"].map(lambda v: _fmt_num(v, 3)),
+        }
+    ).set_index("config")
+    lines = [
+        "## Behavioral Abandonment (Switch to QQQ at W_k/W_B <= 0.75 or TWR DD <= −50%)",
+        "",
+        frame_md(disp, digits=3),
+        "",
+    ]
+    if not ab_dec.empty:
+        d_disp = pd.DataFrame(
+            {
+                "decade": ab_dec["decade"],
+                "config": ab_dec["config"],
+                "bed": ab_dec["bed"],
+                "n": ab_dec["n_cohorts"].map(lambda v: _fmt_num(v, 0)),
+                "n_ab60": ab_dec["n_ab_60"].map(lambda v: _fmt_num(v, 0)),
+                "n_ab84": ab_dec["n_ab_84"].map(lambda v: _fmt_num(v, 0)),
+                "disc_E1_60": ab_dec["disc_E1_60"].map(lambda v: _fmt_num(v, 3)),
+                "ab_E1_60": ab_dec["aband_E1_60"].map(lambda v: _fmt_num(v, 3)),
+                "disc_E1_84": ab_dec["disc_E1_84"].map(lambda v: _fmt_num(v, 3)),
+                "ab_E1_84": ab_dec["aband_E1_84"].map(lambda v: _fmt_num(v, 3)),
+            }
+        ).set_index("decade")
+        lines += [
+            "### Behavioral Abandonment — By Decade of Cohort Start",
+            "",
+            frame_md(d_disp, digits=3),
+            "",
+        ]
+    return lines
+
+
+def format_etf_report(
+    *,
+    final_verdicts: pd.DataFrame,
+    u1_table: pd.DataFrame,
+    u2_tracking: pd.DataFrame,
+    u2_table: pd.DataFrame,
+    named_table: pd.DataFrame,
+    dram_stress: pd.DataFrame,
+    contrib_shocks: pd.DataFrame,
+    loo: pd.DataFrame,
+    thb: pd.DataFrame,
+    abandonment: pd.DataFrame,
+    decades: Mapping[str, pd.DataFrame],
+    confirm_payload: Mapping[str, Any],
+    meta: Mapping[str, Any],
+    cfg: dict,
+) -> str:
+    """Assemble full spec §10 Part B (`etf`) Markdown report."""
+    blocks = meta["boot"]["blocks"]
+    lines = [
+        *_sec_etf_read_first(meta, confirm_payload, cfg),
+        *_sec_provenance(
+            {
+                "kf_vintage": confirm_payload.get("kf_vintage", "unknown"),
+                "kf_shas": confirm_payload.get("kf_shas", {}),
+                "gate_warnings": meta.get("loader_warnings", []),
+            }
+        ),
+        *_sec_etf_final_verdicts(final_verdicts),
+        *_sec_etf_perf_table(
+            "U1 ETF Results (Select Sector SPDRs — R6 Universe)", u1_table, blocks
+        ),
+        *_sec_etf_scorecard("U1 ETF Results", u1_table),
+        *_sec_etf_decades("U1 ETF Results", decades.get("u1", pd.DataFrame())),
+        *_sec_etf_u2_tracking(u2_tracking),
+        *_sec_etf_perf_table(
+            "U2 ETF Results (Industry Proxies — Descriptive Only)", u2_table, blocks
+        ),
+        *_sec_etf_decades("U2 ETF Results", decades.get("u2", pd.DataFrame())),
+        *_sec_etf_perf_table(
+            "Named Hypotheses H1–H4 (Descriptive Only — NEVER PASS)", named_table, blocks
+        ),
+        *_sec_etf_scorecard("Named Hypotheses H1–H4", named_table),
+        *_sec_etf_decades("Named Hypotheses H1–H4", decades.get("named", pd.DataFrame())),
+        *_sec_etf_dram(dram_stress, decades.get("dram_stress", pd.DataFrame())),
+        *_sec_etf_contrib(contrib_shocks, decades.get("contrib_shocks", pd.DataFrame())),
+        *_sec_etf_loo(loo, decades.get("loo", pd.DataFrame())),
+        *_sec_etf_thb(thb, decades.get("thb", pd.DataFrame())),
+        *_sec_etf_abandon(abandonment, decades.get("abandonment", pd.DataFrame())),
+    ]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _cohort_span(bed: bd.Bed, starts: np.ndarray) -> str:
+    if bed.panel.fills is None or not len(starts):
+        return "empty"
+    a = bed.panel.fills[int(starts[0])].to_period("M")
+    b = bed.panel.fills[int(starts[-1])].to_period("M")
+    return f"{a}..{b}"
+
+
+def _build_etf_payload(
+    *,
+    final_verdicts: pd.DataFrame,
+    named_table: pd.DataFrame,
+    dram_stress: pd.DataFrame,
+    contrib_shocks: pd.DataFrame,
+    loo: pd.DataFrame,
+    thb: pd.DataFrame,
+    abandonment: pd.DataFrame,
+    u2_tracking: pd.DataFrame,
+    confirm_payload: Mapping[str, Any],
+    meta: Mapping[str, Any],
+) -> dict[str, Any]:
+    fv_cols = (
+        "prior_verdict",
+        "r6_status",
+        "final_verdict",
+        "U1_E1_60",
+        "U1_E2_60",
+        "U1_E1_84",
+        "U1_E2_84",
+        "reason",
+    )
+    nm_cols = (
+        "verdict",
+        "E1_60",
+        "E2_60",
+        "E1_84",
+        "E2_84",
+        "E1_lo_60",
+        "E1_hi_60",
+        "E1_lo_84",
+        "E1_hi_84",
+        "n_eff_60",
+        "n_eff_84",
+        "p_C60_worst",
+        "p_C84_worst",
+    )
+    return _json_safe(
+        {
+            "spec_sha": SPEC_BLOB_SHA,
+            "git_sha": meta["git_sha"],
+            "generated_utc": meta["generated_utc"],
+            "as_of": meta["as_of"],
+            "rerun": bool(meta["rerun"]),
+            "seed": int(meta["boot"]["seed"]),
+            "M": confirm_payload.get("M"),
+            "carried": list(meta["carried"]),
+            "final_verdicts": {
+                str(r["config"]): {c: r[c] for c in fv_cols} for _, r in final_verdicts.iterrows()
+            },
+            "named_summary": {
+                str(r["config"]): {c: r[c] for c in nm_cols}
+                for _, r in named_table.iterrows()
+                if str(r["config"]) != br.NULL_RULE.name
+            },
+            "dram_stress": dram_stress.to_dict(orient="records") if not dram_stress.empty else [],
+            "contrib_shocks": contrib_shocks.to_dict(orient="records")
+            if not contrib_shocks.empty
+            else [],
+            "loo": loo.to_dict(orient="records") if not loo.empty else [],
+            "thb": thb.to_dict(orient="records") if not thb.empty else [],
+            "abandonment": abandonment.to_dict(orient="records") if not abandonment.empty else [],
+            "u2_tracking": u2_tracking.to_dict(orient="records") if not u2_tracking.empty else [],
+        }
+    )
+
+
+def _etf_stress_targets(
+    carried: Sequence[str],
+    u1_rules: Mapping[str, sim.Rule],
+    u1_table: pd.DataFrame,
+    u1_bed: bd.Bed,
+    named_rules: Mapping[str, NamedPortfolioRule],
+    named_table: pd.DataFrame,
+    named_bed: bd.Bed,
+    named_starts: np.ndarray,
+) -> list[tuple[str, str, sim.Rule, bd.Bed, np.ndarray, Mapping[str, float]]]:
+    ep_cols = ("E1_60", "E2_60", "E1_84", "E2_84")
+    u1_by_cfg = u1_table.set_index("config")
+    nm_by_cfg = named_table.set_index("config")
+    targets: list[tuple[str, str, sim.Rule, bd.Bed, np.ndarray, Mapping[str, float]]] = []
+    for k in carried:
+        if k in u1_rules and k in u1_by_cfg.index:
+            ep = {c: float(u1_by_cfg.loc[k, c]) for c in ep_cols}
+            targets.append((k, "U1", u1_rules[k], u1_bed, u1_bed.starts, ep))
+    for k, rule in named_rules.items():
+        ep = {c: float(nm_by_cfg.loc[k, c]) for c in ep_cols}
+        targets.append((k, "named", rule, named_bed, named_starts, ep))
+    return targets
+
+
+def _etf_run_panels(
+    cfg: dict,
+    boot_cfg: dict,
+    closes: Mapping[str, pd.Series],
+    mem_variants: Mapping[str, pd.Series],
+    rf_daily: pd.Series | None,
+    carried_set: set[str],
+    u1_rules: Mapping[str, sim.Rule],
+    u2_rules: Mapping[str, sim.Rule],
+    named_rules: Mapping[str, NamedPortfolioRule],
+) -> dict[str, Any]:
+    u1_bed = bd.build_etf_bed(closes, cfg, rf_daily=rf_daily, universe_map="u1")
+    u2_bed = bd.build_etf_bed(closes, cfg, rf_daily=rf_daily, universe_map="u2")
+    mem_base = _apply_mem_level_drag(
+        mem_variants["equal"], drag_annual=0.0, swap_spread=float(cfg["dram_stress"]["swap_spread"])
+    )
+    named_bed = bd.build_etf_bed(closes, cfg, mem=mem_base, rf_daily=rf_daily, universe_map="u1")
+    named_starts = _shared_named_starts(named_bed, named_rules, cfg)
+
+    u1_builder: EtfBedBuilder | None = None
+    if carried_set & set(u1_rules):
+        u1_cols = [u1_bed.panel.assets[j] for j in u1_bed.universes["u1"]] + ["B", "M", "RF"]
+        u1_builder = EtfBedBuilder(u1_bed, u1_cols, u1_bed.starts, cfg, universe_map="u1")
+    named_cols = sorted({tk for r in named_rules.values() for tk in r.weights}) + ["B", "M", "RF"]
+    named_builder = EtfBedBuilder(named_bed, named_cols, named_starts, cfg, universe_map="u1")
+
+    s_u1, s_u2, s_nm = np.random.SeedSequence(int(boot_cfg["seed"])).spawn(3)
+    u1_table, sims_u1, res_b_u1, dec_u1 = _eval_etf_panel(
+        u1_rules,
+        u1_bed,
+        u1_bed.starts,
+        cfg,
+        boot_cfg,
+        s_u1,
+        default_verdict="DESCRIPTIVE",
+        input_boot_keys=carried_set,
+        builder=u1_builder,
+    )
+    u2_table, _, _, dec_u2 = _eval_etf_panel(
+        u2_rules,
+        u2_bed,
+        u2_bed.starts,
+        cfg,
+        boot_cfg,
+        s_u2,
+        default_verdict="DESCRIPTIVE",
+        input_boot_keys=set(),
+    )
+    named_table, sims_named, res_b_named, dec_named = _eval_etf_panel(
+        named_rules,
+        named_bed,
+        named_starts,
+        cfg,
+        boot_cfg,
+        s_nm,
+        default_verdict="HYPOTHESIS",
+        input_boot_keys=set(named_rules),
+        builder=named_builder,
+    )
+    sims_by_key: dict[tuple[int, str], sim.SimResult] = {
+        **{(id(u1_bed), k): v for k, v in sims_u1.items()},
+        **{(id(named_bed), k): v for k, v in sims_named.items()},
+    }
+    return {
+        "u1_bed": u1_bed,
+        "u2_bed": u2_bed,
+        "named_bed": named_bed,
+        "named_starts": named_starts,
+        "u1_table": u1_table,
+        "u2_table": u2_table,
+        "named_table": named_table,
+        "sims_by_key": sims_by_key,
+        "res_b_u1": res_b_u1,
+        "res_b_named": res_b_named,
+        "decades": {"named": dec_named, "u1": dec_u1, "u2": dec_u2},
+    }
+
+
+def run_etf(
+    cfg: dict,
+    *,
+    closes: Mapping[str, pd.Series],
+    mem_variants: Mapping[str, pd.Series],
+    rf_daily: pd.Series | None,
+    dexthus: pd.Series,
+    kf: kfrench.KFData,
+    confirm_payload: Mapping[str, Any],
+    u1_configs: Mapping[str, sim.Rule] | None = None,
+    u2_configs: Mapping[str, sim.Rule] | None = None,
+    boot_override: dict[str, Any] | None = None,
+    loader_warnings: Sequence[str] = (),
+    as_of: str | None = None,
+    rerun: bool = False,
+) -> dict[str, Any]:
+    """Run Part B ETF stage (pure, no disk writes): U1/R6, U2 tracking + panel, H1-H4 & stresses."""
+    got_spec = confirm_payload.get("spec_sha")
+    if got_spec != SPEC_BLOB_SHA:
+        raise RuntimeError(
+            f"run_etf: confirm_payload spec_sha mismatch: got {got_spec!r}, expected {SPEC_BLOB_SHA!r}"
+        )
+    boot_cfg = {**cfg["boot"], **(boot_override or {})}
+    carried = [str(k) for k in confirm_payload.get("carried", [])]
+    raw_u1 = br.CONFIGS if u1_configs is None else u1_configs
+    raw_u2 = raw_u1 if u2_configs is None else u2_configs
+    u1_rules = {k: _rule_for_etf(v) for k, v in raw_u1.items() if k != br.NULL_RULE.name}
+    u2_rules = {k: _rule_for_etf(v) for k, v in raw_u2.items() if k != br.NULL_RULE.name}
+    named_rules = _named_rules_from_cfg(cfg)
+
+    u2_tracking = bd.u2_tracking_table(kf, closes, cfg)
+    p = _etf_run_panels(
+        cfg, boot_cfg, closes, mem_variants, rf_daily, set(carried), u1_rules, u2_rules, named_rules
+    )
+    u1_by = p["u1_table"].set_index("config")
+    u1_metrics = {
+        str(k): {c: float(u1_by.loc[k, c]) for c in ("E1_60", "E2_60", "E1_84", "E2_84")}
+        for k in u1_rules
+        if k in u1_by.index
+    }
+    final_verdicts = apply_r6_downgrade(confirm_payload, u1_metrics)
+    targets = _etf_stress_targets(
+        carried,
+        u1_rules,
+        p["u1_table"],
+        p["u1_bed"],
+        named_rules,
+        p["named_table"],
+        p["named_bed"],
+        p["named_starts"],
+    )
+    res_b_by_bed = {id(p["u1_bed"]): p["res_b_u1"], id(p["named_bed"]): p["res_b_named"]}
+    dram_stress, dec_dram = _run_dram_stress_matrix(
+        named_rules, closes, mem_variants, rf_daily, p["named_starts"], cfg
+    )
+    contrib_shocks, dec_contrib = _run_contrib_shocks(targets, cfg)
+    loo, dec_loo = _run_leave_one_sleeve_out(
+        named_rules, p["named_bed"], p["res_b_named"], p["named_starts"], cfg
+    )
+    thb, dec_thb = _run_thb_sensitivity(targets, p["sims_by_key"], res_b_by_bed, dexthus, cfg)
+    abandonment, dec_ab = _run_abandonment_table(targets, p["sims_by_key"], res_b_by_bed, cfg)
+    decades = {
+        **p["decades"],
+        "dram_stress": dec_dram,
+        "contrib_shocks": dec_contrib,
+        "loo": dec_loo,
+        "thb": dec_thb,
+        "abandonment": dec_ab,
+    }
+    min_firms = int(cfg["min_firms"])
+    meta: dict[str, Any] = {
+        "stage": "etf",
+        "generated_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+        "git_sha": _git_sha(),
+        "as_of": as_of,
+        "rerun": bool(rerun),
+        "carried": carried,
+        "boot": boot_cfg,
+        "M": confirm_payload.get("M"),
+        "n_cohorts_u1": len(p["u1_bed"].starts),
+        "n_cohorts_u2": len(p["u2_bed"].starts),
+        "n_cohorts_named": len(p["named_starts"]),
+        "u1_span": _cohort_span(p["u1_bed"], p["u1_bed"].starts),
+        "u2_span": _cohort_span(p["u2_bed"], p["u2_bed"].starts),
+        "named_span": _cohort_span(p["named_bed"], p["named_starts"]),
+        "u1_eligible": _eligible_counts(p["u1_bed"], "u1", min_firms),
+        "u2_eligible": _eligible_counts(p["u2_bed"], "u2", min_firms),
+        "n_configs_eval": len(u1_rules) + len(named_rules),
+        "loader_warnings": list(loader_warnings),
+    }
+    report_md = format_etf_report(
+        final_verdicts=final_verdicts,
+        u1_table=p["u1_table"],
+        u2_tracking=u2_tracking,
+        u2_table=p["u2_table"],
+        named_table=p["named_table"],
+        dram_stress=dram_stress,
+        contrib_shocks=contrib_shocks,
+        loo=loo,
+        thb=thb,
+        abandonment=abandonment,
+        decades=decades,
+        confirm_payload=confirm_payload,
+        meta=meta,
+        cfg=cfg,
+    )
+    etf_payload = _build_etf_payload(
+        final_verdicts=final_verdicts,
+        named_table=p["named_table"],
+        dram_stress=dram_stress,
+        contrib_shocks=contrib_shocks,
+        loo=loo,
+        thb=thb,
+        abandonment=abandonment,
+        u2_tracking=u2_tracking,
+        confirm_payload=confirm_payload,
+        meta=meta,
+    )
+    return {
+        "final_verdicts": final_verdicts,
+        "u1_table": p["u1_table"],
+        "u2_tracking": u2_tracking,
+        "u2_table": p["u2_table"],
+        "named_table": p["named_table"],
+        "dram_stress": dram_stress,
+        "contrib_shocks": contrib_shocks,
+        "loo": loo,
+        "thb": thb,
+        "abandonment": abandonment,
+        "decades": decades,
+        "report_md": report_md,
+        "etf_payload": etf_payload,
+        "meta": meta,
+    }
+
+
+def write_etf_outputs(
+    res: Mapping[str, Any],
+    *,
+    stem: Path,
+    etf_json_path: Path | None = ETF_JSON_PATH,
+    trials_path: Path | None = TRIALS_PATH,
+    as_of: str | None = None,
+    rerun: bool = False,
+) -> None:
+    """Persist ETF-stage `.md`, `.csv`, `.csv.meta.json`, `beat_qqq_etf.json` & ledger row."""
+    stem = Path(stem)
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    csv_path = stem.with_suffix(".csv")
+    parts = [
+        res[key].assign(section=tag)
+        for tag, key in (("U1", "u1_table"), ("U2", "u2_table"), ("NAMED", "named_table"))
+        if not res[key].empty
+    ]
+    (pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()).to_csv(csv_path, index=False)
+    stem.with_suffix(".md").write_text(str(res["report_md"]))
+
+    meta, fv = res["meta"], res["final_verdicts"]
+    final_pass = (
+        [str(k) for k in fv[fv["final_verdict"] == "PASS"]["config"]] if not fv.empty else []
+    )
+    runmeta.write_sidecar(
+        csv_path,
+        runmeta.run_meta(
+            as_of=as_of,
+            stage="etf",
+            spec_sha=SPEC_BLOB_SHA,
+            rerun=bool(rerun or meta["rerun"]),
+            seed=int(meta["boot"]["seed"]),
+            M=meta["M"],
+            carried=list(meta["carried"]),
+            final_pass=final_pass,
+            n_cohorts_u1=int(meta["n_cohorts_u1"]),
+            n_cohorts_u2=int(meta["n_cohorts_u2"]),
+            n_cohorts_named=int(meta["n_cohorts_named"]),
+            loader_warnings=list(meta["loader_warnings"]),
+        ),
+    )
+    if etf_json_path is not None:
+        ep = Path(etf_json_path)
+        ep.parent.mkdir(parents=True, exist_ok=True)
+        ep.write_text(json.dumps(res["etf_payload"], indent=2, allow_nan=False) + "\n")
+    if trials_path is not None:
+        note = (
+            f"u1_cohorts={meta['n_cohorts_u1']}; named_cohorts={meta['n_cohorts_named']}; "
+            f"final_pass={','.join(final_pass) if final_pass else 'NONE'}"
+            + (f"; as_of={as_of}" if as_of is not None else "")
+        )
+        append_trial(
+            Path(trials_path),
+            stage="etf",
+            configs=int(meta["n_configs_eval"]),
+            spec_sha=SPEC_BLOB_SHA,
+            git_sha=str(meta["git_sha"]),
+            rerun=bool(rerun or meta["rerun"]),
+            notes=note,
+        )
+
+
+def _extend_rf_with_dff(
+    kf_rf: pd.Series, qqq_index: pd.DatetimeIndex, as_of: str | None
+) -> tuple[pd.Series, str | None]:
+    """Extend KF daily RF past KF's last month using FRED DFF / `_accrual_rows` when needed."""
+    import fred
+
+    rf = bd._strip_tz_series(kf_rf)
+    last_rf = rf.index.max()
+    if qqq_index.max() <= last_rf:
+        return rf, None
+    try:
+        dff = fred.fetch_fred_series("DFF", as_of=as_of).dropna() / 100.0
+    except Exception as exc:
+        return rf, f"FRED DFF unavailable past {last_rf.date()} ({exc}); forward-filling KF RF"
+    if dff.empty:
+        return rf, f"FRED DFF empty past {last_rf.date()}; forward-filling KF RF"
+    dff_clean = bd._strip_tz_series(dff)
+    days = pd.DatetimeIndex(qqq_index).sort_values().unique()
+    dff_daily = dff_clean.reindex(days.union(dff_clean.index)).ffill().reindex(
+        days
+    ) / bd._accrual_rows(days, days)
+    tail = dff_daily[dff_daily.index > last_rf].dropna()
+    if tail.empty:
+        return rf, None
+    combined = pd.concat([rf, tail]).sort_index()
+    combined = combined[~combined.index.duplicated(keep="last")]
+    return combined.rename(
+        "RF"
+    ), f"RF extended past KF end ({last_rf.date()}) using FRED DFF ({len(tail)} trading days)"
+
+
+def _read_confirm_payload(confirm_path: Path | None) -> dict[str, Any]:
+    cpath = Path(confirm_path or CONFIRM_PATH)
+    if not cpath.exists():
+        raise RuntimeError(f"missing confirmation JSON {cpath}: run `--stage confirm` first")
+    try:
+        payload = json.loads(cpath.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"unreadable confirmation JSON {cpath}: {exc}") from exc
+    if payload.get("spec_sha") != SPEC_BLOB_SHA:
+        raise RuntimeError(
+            f"confirmation JSON spec_sha mismatch: got {payload.get('spec_sha')!r}, "
+            f"expected {SPEC_BLOB_SHA!r}"
+        )
+    return payload
+
+
+def _load_etf_inputs(
+    cfg: dict,
+    full_cfg: dict,
+    *,
+    as_of: str | None,
+    confirm_path: Path | None = None,
+) -> tuple[
+    dict[str, pd.Series],
+    dict[str, pd.Series],
+    pd.Series,
+    pd.Series,
+    kfrench.KFData,
+    dict[str, Any],
+    list[str],
+]:
+    """Load ETF closes, MEM variants, RF (KF+DFF), DEXTHUS, KFData, and confirm JSON."""
+    import collect
+    import fred
+
+    confirm_payload = _read_confirm_payload(confirm_path)
+    vdir = kfrench.latest_vintage()
+    kf = kfrench.load(vdir)
+    warnings: list[str] = []
+    exp_shas = confirm_payload.get("kf_shas")
+    if isinstance(exp_shas, dict) and exp_shas:
+        cur_shas = kfrench.sha256s(vdir)
+        if dict(cur_shas) != dict(exp_shas):
+            warnings.append(
+                f"KF vintage {vdir.name} SHA-256 differs from confirmation stage "
+                "(U2 tracking and KF RF use current vintage)"
+            )
+
+    u1_tks = [str(t) for t in cfg["etf_universe"]["u1"]]
+    u2_tks = list(dict.fromkeys(str(t) for t in cfg["etf_universe"]["u2"].values()))
+    named_tks = sorted(
+        {
+            str(tk)
+            for info in cfg.get("named", {}).values()
+            for tk in info.get("weights", {})
+            if str(tk) != "MEM"
+        }
+        | {str(cfg["dram_stress"]["closure"]["to"])}
+    )
+    basket_cfg = full_cfg["leverage_test"]["basket"]
+    basket_tks = [*[str(m) for m in basket_cfg["members"]], str(basket_cfg["fx"])]
+    all_tks = sorted({"QQQ", "SPY", *u1_tks, *u2_tks, *named_tks, *basket_tks})
+
+    closes = collect.completed_closes(collect._download(all_tks, "max"), as_of)
+    missing_req = [
+        t
+        for t in ("QQQ", "SPY", *u1_tks, *named_tks, *basket_tks)
+        if t not in closes or closes[t].dropna().empty
+    ]
+    if missing_req:
+        raise bd.DataGateError(f"missing required ETF/basket series: {', '.join(missing_req)}")
+
+    miss_u2 = [t for t in u2_tks if t not in closes or closes[t].dropna().empty]
+    if miss_u2:
+        warnings.append(f"U2 ticker(s) unavailable on Yahoo (skipped): {', '.join(miss_u2)}")
+
+    mem_variants = bd.build_mem_variants(closes, full_cfg["leverage_test"], cfg)
+    qqq_idx = pd.DatetimeIndex(bd._strip_tz_series(closes["QQQ"]).index)
+    rf_daily, rf_note = _extend_rf_with_dff(kf.ff_d["RF"], qqq_idx, as_of)
+    if rf_note:
+        warnings.append(rf_note)
+
+    dexthus = fred.fetch_fred_series("DEXTHUS", as_of=as_of).dropna()
+    if dexthus.empty:
+        raise bd.DataGateError("missing or empty FRED DEXTHUS series")
+    return closes, mem_variants, rf_daily, dexthus, kf, confirm_payload, warnings
+
+
 # ---- CLI -------------------------------------------------------------------------------
+
+
+def _run_etf_cli(args: argparse.Namespace, full_cfg: dict) -> None:
+    cfg = full_cfg["beat_qqq_test"]
+    closes, mem_variants, rf_daily, dexthus, kf, confirm_payload, warnings = _load_etf_inputs(
+        cfg, full_cfg, as_of=args.as_of
+    )
+    res = run_etf(
+        cfg,
+        closes=closes,
+        mem_variants=mem_variants,
+        rf_daily=rf_daily,
+        dexthus=dexthus,
+        kf=kf,
+        confirm_payload=confirm_payload,
+        loader_warnings=warnings,
+        as_of=args.as_of,
+        rerun=bool(args.rerun),
+    )
+    default_name = "beat_qqq_test_etf" + (f"_asof_{args.as_of}" if args.as_of is not None else "")
+    stem = Path(args.stem or _ROOT / "data" / default_name)
+    write_etf_outputs(
+        res,
+        stem=stem,
+        etf_json_path=None if args.as_of is not None else ETF_JSON_PATH,
+        trials_path=TRIALS_PATH,
+        as_of=args.as_of,
+        rerun=bool(args.rerun),
+    )
+    print(res["report_md"])
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3126,10 +5748,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
+    full_cfg = load_run_config()
+    cfg = full_cfg["beat_qqq_test"]
     if args.stage == "etf":
-        raise NotImplementedError("stage 'etf' (Part B) is implemented in Task 11")
+        _run_etf_cli(args, full_cfg)
+        return
 
-    cfg = load_run_config()["beat_qqq_test"]
     if args.stage == "confirm":
         stem = Path(args.stem or _ROOT / "data" / "beat_qqq_test_confirm")
         res = execute_confirm(

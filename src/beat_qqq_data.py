@@ -16,6 +16,7 @@ month-end only. Locked values come from `beat_qqq_test:` in config/run.yaml.
 from __future__ import annotations
 
 import dataclasses
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -855,3 +856,348 @@ def build_confirm_bed(kf: KFData, cfg: dict) -> Bed:
         alias={"M": "B1"},
         outcome_start={},
     )
+
+
+# ---- part 3: ETF stage (Part B) bed, MEM proxies/drag & U2 tracking table -------------
+
+
+def _strip_tz_series(s: pd.Series) -> pd.Series:
+    out = s.dropna().astype(float).sort_index()
+    idx = pd.DatetimeIndex(out.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    res = pd.Series(out.to_numpy(dtype=float), index=idx, name=s.name)
+    return res[~res.index.duplicated(keep="last")]
+
+
+def apply_mem_drag(daily_ret: pd.Series, drag_annual: float, swap_spread: float = 0.0) -> pd.Series:
+    """Apply annual MEM drag (<= 0) and swap spread (>= 0) per day via `_accrual_rows`.
+
+    NaNs stay NaN. Raises ValueError if `drag_annual > 0` or `swap_spread < 0` or non-finite.
+    """
+    drag, swap = float(drag_annual), float(swap_spread)
+    if not math.isfinite(drag) or drag > 0.0:
+        raise ValueError(f"drag_annual must be finite and <= 0, got {drag_annual!r}")
+    if not math.isfinite(swap) or swap < 0.0:
+        raise ValueError(f"swap_spread must be finite and >= 0, got {swap_spread!r}")
+    r = daily_ret.astype(float)
+    idx = pd.DatetimeIndex(r.index)
+    n = _accrual_rows(idx, idx)
+    return pd.Series(r.to_numpy() + (drag - swap) / n, index=r.index, name=r.name)
+
+
+def _weighted_memory_basket(
+    closes: Mapping[str, pd.Series],
+    fx: pd.Series,
+    krw: tuple[str, ...],
+    start: str,
+    weights: Mapping[str, float],
+) -> pd.Series:
+    """Weighted daily-rebalanced USD memory basket (same calendar/validation as `memory_basket`)."""
+    clean = {t: _strip_tz_series(s) for t, s in closes.items()}
+    ends = [s.index.max() for s in clean.values() if not s.empty]
+    if not ends:
+        return pd.Series(dtype=float)
+    days = pd.bdate_range(pd.Timestamp(start), max(ends))
+
+    def on_days(s: pd.Series) -> pd.Series:
+        sub = s[s.index >= days[0]]
+        return sub.reindex(days.union(sub.index)).ffill().reindex(days)
+
+    fx_d = on_days(_strip_tz_series(fx))
+    local = {t: on_days(s) for t, s in clean.items()}
+    for name, s in [("fx", fx_d), *local.items()]:
+        bad = s[s <= 0]
+        if len(bad):
+            raise ValueError(
+                f"memory_basket: {name} has a non-positive value on "
+                f"{pd.Timestamp(bad.index[0]).date()} ({bad.iloc[0]})"
+            )
+    usd = pd.DataFrame({t: s / fx_d if t in krw else s for t, s in local.items()})
+    first = usd.dropna().index
+    if len(first) == 0:
+        return pd.Series(dtype=float)
+    usd = usd.loc[first[0] :]
+    w_vec = np.array([float(weights[c]) for c in usd.columns], dtype=float)
+    if (w_vec < 0).any() or not (w_vec.sum() > 0):
+        raise ValueError(f"memory_basket: invalid weights {dict(weights)!r}")
+    w_vec = w_vec / w_vec.sum()
+    r = usd.pct_change().mul(w_vec, axis=1).sum(axis=1)
+    r.iloc[0] = 0.0
+    return (1.0 + r).cumprod().rename("basket")
+
+
+def build_mem_variants(
+    closes: Mapping[str, pd.Series], leverage_cfg: Mapping, etf_cfg: Mapping
+) -> dict[str, pd.Series]:
+    """Build net-of-ER USD MEM proxies (`equal` via `growth_replay`, plus weighted variants)."""
+    import growth_replay as gr
+    import leverage_sim as ls
+
+    basket_cfg = leverage_cfg["basket"]
+    fee_core = float(leverage_cfg["pairs"]["BASKET"]["fee_core"])
+    members = [str(m) for m in basket_cfg["members"]]
+    fx_sym = str(basket_cfg["fx"])
+    krw = tuple(str(k) for k in basket_cfg["krw"])
+    start = str(basket_cfg["start"])
+    missing = [t for t in [*members, fx_sym] if t not in closes or closes[t].dropna().empty]
+    if missing:
+        raise ValueError(f"build_mem_variants: missing required series {', '.join(missing)}")
+
+    stress_cfg = etf_cfg.get("dram_stress", {})
+    proxies = [str(p) for p in stress_cfg.get("proxy", ("equal", "kr_45_45_10"))]
+    w_map = stress_cfg.get("proxy_weights", {})
+    clean_closes = {t: _strip_tz_series(closes[t]) for t in [*members, fx_sym]}
+    out: dict[str, pd.Series] = {}
+    for pname in proxies:
+        if pname == "equal":
+            s = gr.build_memory_proxy(clean_closes, basket_cfg, fee_core)
+        else:
+            if pname not in w_map:
+                raise ValueError(f"build_mem_variants: no weights configured for proxy {pname!r}")
+            raw = _weighted_memory_basket(
+                {m: clean_closes[m] for m in members},
+                clean_closes[fx_sym],
+                krw,
+                start,
+                w_map[pname],
+            )
+            if raw.empty:
+                s = raw
+            else:
+                r = raw.pct_change().fillna(0.0)
+                net_r = r - fee_core / ls.rows_per_year(pd.DatetimeIndex(raw.index))
+                net_r.iloc[0] = 0.0
+                s = (1.0 + net_r).cumprod().rename("MEM")
+        if s.empty:
+            raise ValueError(f"build_mem_variants: empty proxy series for {pname!r}")
+        out[pname] = s.rename("MEM")
+    return out
+
+
+def _apply_listing_gate(
+    panel: SignalPanel, etf_cols: list[int], min_listing_months: int
+) -> SignalPanel:
+    """Set `firms = 0` for ETF columns before `min_listing_months` complete months, else `inf`."""
+    if min_listing_months <= 0 or not etf_cols:
+        return panel
+    firms = panel.firms.copy()
+    ok = np.asarray(panel.month_ok, dtype=bool)
+    n_rows = ok.shape[0]
+    for j in etf_cols:
+        listed = np.zeros(n_rows, dtype=bool)
+        if n_rows > min_listing_months:
+            csum = np.concatenate(([0], np.cumsum(ok[:, j], dtype=int)))
+            # Row t needs ok[t - min_listing + 1 .. t] all True (requires t >= min_listing)
+            rows = np.arange(min_listing_months, n_rows)
+            listed[rows] = (csum[rows + 1] - csum[rows - min_listing_months + 1]) == (
+                min_listing_months
+            )
+        firms[:, j] = np.where(listed, np.inf, 0.0)
+    return dataclasses.replace(panel, firms=firms)
+
+
+def _etf_tickers_from_cfg(
+    closes: Mapping[str, pd.Series], cfg: dict
+) -> tuple[list[str], list[str], list[str]]:
+    """Resolve present U1, U2, and combined ETF ticker lists (strictly excluding MEM/reserved)."""
+    reserved = {"MEM", "B", "M", "RF"}
+    u1_cfg = [str(t) for t in cfg["etf_universe"]["u1"] if str(t) not in reserved]
+    u2_cfg = list(
+        dict.fromkeys(str(t) for t in cfg["etf_universe"]["u2"].values() if str(t) not in reserved)
+    )
+    extra: list[str] = []
+    for info in cfg.get("named", {}).values():
+        for tk in info.get("weights", {}):
+            if str(tk) not in reserved:
+                extra.append(str(tk))
+    close_to = cfg.get("dram_stress", {}).get("closure", {}).get("to")
+    if close_to and str(close_to) not in reserved:
+        extra.append(str(close_to))
+
+    def _has(tk: str) -> bool:
+        return tk in closes and not closes[tk].dropna().empty
+
+    u1_present = [t for t in u1_cfg if _has(t)]
+    u2_present = [t for t in u2_cfg if _has(t)]
+    all_etfs = list(dict.fromkeys([*u1_present, *u2_present, *[t for t in extra if _has(t)]]))
+    return u1_present, u2_present, all_etfs
+
+
+def _etf_bed_starts(
+    panel: SignalPanel,
+    col: Mapping[str, int],
+    univ_idx: np.ndarray,
+    last_outcome: int,
+    cfg: dict,
+    first_start: str | None,
+) -> np.ndarray:
+    """Cohort start rows with 12m complete B/M/RF history, >= 1 eligible ETF, and H returns."""
+    if panel.fills is None:
+        raise ValueError("panel has no fill dates")
+    hz = max(int(h) for h in cfg["horizons"])
+    min_firms = int(cfg["min_firms"])
+    first_p = pd.Period(first_start, "M") if first_start is not None else None
+    keep: list[int] = []
+    for s in range(len(panel.month_ends)):
+        if s + hz - 1 > last_outcome or pd.isna(panel.fills[s]):
+            continue
+        if first_p is not None and panel.fills[s].to_period("M") < first_p:
+            continue
+        elig_b = panel.eligible(s, 12, 0)
+        if not (elig_b[col["B"]] and elig_b[col["M"]] and elig_b[col["RF"]]):
+            continue
+        if len(univ_idx) and not panel.eligible(s, 0, min_firms)[univ_idx].any():
+            continue
+        keep.append(s)
+    return np.array(keep, dtype=int)
+
+
+def _etf_daily_frame(
+    closes: Mapping[str, pd.Series],
+    all_etfs: list[str],
+    qqq: pd.Series,
+    days: pd.DatetimeIndex,
+    mem: pd.Series | None,
+    rf_daily: pd.Series | None,
+) -> pd.DataFrame:
+    """Validate levels > 0, align all ETF / MEM / B / M / RF series onto `days`, return daily r."""
+    cols_r: dict[str, pd.Series] = {}
+    for tk in all_etfs:
+        lv = _strip_tz_series(closes[tk])
+        if bool((lv <= 0).any()):
+            raise DataGateError(f"{tk}: level <= 0 at {lv[lv <= 0].index[0]}")
+        aligned = _align_level(lv, days)
+        cols_r[tk] = aligned / aligned.shift(1) - 1.0
+
+    if mem is not None:
+        m_lv = _strip_tz_series(mem)
+        if bool((m_lv <= 0).any()):
+            raise DataGateError(f"MEM: level <= 0 at {m_lv[m_lv <= 0].index[0]}")
+        m_al = _align_level(m_lv, days)
+        cols_r["MEM"] = m_al / m_al.shift(1) - 1.0
+
+    qqq_d = qqq.reindex(days)
+    cols_r["B"] = qqq_d / qqq_d.shift(1) - 1.0
+    if "SPY" in closes and not closes["SPY"].dropna().empty:
+        spy = _strip_tz_series(closes["SPY"])
+        if bool((spy <= 0).any()):
+            raise DataGateError(f"SPY: level <= 0 at {spy[spy <= 0].index[0]}")
+        spy_al = _align_level(spy, days)
+        cols_r["M"] = spy_al / spy_al.shift(1) - 1.0
+    else:
+        cols_r["M"] = cols_r["B"].copy()
+
+    if rf_daily is not None and not rf_daily.dropna().empty:
+        rf_s = _strip_tz_series(rf_daily)
+        cols_r["RF"] = rf_s.reindex(days.union(rf_s.index)).ffill().reindex(days).fillna(0.0)
+    else:
+        cols_r["RF"] = pd.Series(0.0, index=days, name="RF")
+    return pd.DataFrame(cols_r, index=days)
+
+
+def build_etf_bed(
+    closes: Mapping[str, pd.Series],
+    cfg: dict,
+    *,
+    mem: pd.Series | None = None,
+    rf_daily: pd.Series | None = None,
+    universe_map: str = "u1",
+    first_start: str | None = None,
+) -> Bed:
+    """Build an ETF-stage `Bed` (spec section 9): B = QQQ TR, M = SPY TR, RF = daily T-bill.
+
+    - `universe_map == "u1"`: `kf49` and `kf10` both map to U1 (Select Sector SPDRs).
+    - `universe_map == "u2"`: `kf49` maps to U2 (appendix ข ETFs), `kf10` maps to U1.
+    - Every ETF becomes eligible only after `min_listing_months` (12) complete calendar months.
+    - `MEM` (when passed) is added as a standalone column for H1-H4 and NEVER enters any universe.
+    """
+    if universe_map not in ETF_UNIVERSES:
+        raise ValueError(f"universe_map must be one of {ETF_UNIVERSES}, got {universe_map!r}")
+    if "QQQ" not in closes or closes["QQQ"].dropna().empty:
+        raise DataGateError("build_etf_bed: missing or empty QQQ close series")
+
+    qqq = _strip_tz_series(closes["QQQ"])
+    if bool((qqq <= 0).any()):
+        raise DataGateError(f"QQQ: level <= 0 at {qqq[qqq <= 0].index[0]}")
+    days = pd.DatetimeIndex(qqq.index).sort_values().unique()
+
+    u1_present, u2_present, all_etfs = _etf_tickers_from_cfg(closes, cfg)
+    daily = _etf_daily_frame(closes, all_etfs, qqq, days, mem, rf_daily)
+    panel = build_signal_panel(daily, None, pd.DatetimeIndex(fill_dates(days).index), None)
+    names = list(panel.assets)
+    min_listing = int(cfg.get("etf_universe", {}).get("min_listing_months", 12))
+    panel = _apply_listing_gate(panel, [names.index(t) for t in all_etfs], min_listing)
+
+    u1_idx = np.array([names.index(t) for t in u1_present], dtype=int)
+    u2_idx = np.array([names.index(t) for t in u2_present], dtype=int)
+    universes = {
+        "u1": u1_idx,
+        "u2": u2_idx,
+        "kf49": u1_idx.copy() if universe_map == "u1" else u2_idx.copy(),
+        "kf10": u1_idx.copy(),
+    }
+    col = {"B": names.index("B"), "M": names.index("M"), "RF": names.index("RF")}
+    if panel.fills is None:
+        raise ValueError("panel has no fill dates")
+    ok_out = np.asarray(panel.fills[:-1].notna() & panel.fills[1:].notna())
+    ok_out &= np.isfinite(panel.month_ret[:-1, col["B"]])
+    valid_out = np.flatnonzero(ok_out)
+    if not len(valid_out):
+        raise ValueError("build_etf_bed: no complete outcome month")
+    last_out = int(valid_out[-1])
+    starts = _etf_bed_starts(panel, col, universes["kf49"], last_out, cfg, first_start)
+    return Bed(
+        panel=panel,
+        universes=universes,
+        col=col,
+        benchmarks=("B",),
+        costs=cost_per_side(panel.fills, cfg),
+        starts=starts,
+        last_outcome=last_out,
+    )
+
+
+def u2_tracking_table(kf: KFData, closes: Mapping[str, pd.Series], cfg: dict) -> pd.DataFrame:
+    """Overlap correlation, annualized tracking error & return gap for each U2 ETF vs KF49."""
+    u2_map: Mapping[str, str] = cfg["etf_universe"]["u2"]
+    kf_m = _by_period(kf.ind49_m)
+    rows: list[dict[str, object]] = []
+    for ind, etf in u2_map.items():
+        if ind not in kf_m.columns or etf not in closes or closes[etf].dropna().empty:
+            continue
+        etf_m = _monthly_returns(_strip_tz_series(closes[etf]))
+        if etf_m.empty:
+            continue
+        etf_p = pd.Series(
+            etf_m.to_numpy(dtype=float),
+            index=pd.DatetimeIndex(etf_m.index).to_period("M"),
+        )
+        kf_s = kf_m[ind].dropna().astype(float)
+        common = etf_p.index.intersection(kf_s.index).sort_values()
+        n = len(common)
+        if n < 2:
+            continue
+        re = etf_p.loc[common].to_numpy(dtype=float)
+        rk = kf_s.loc[common].to_numpy(dtype=float)
+        corr = (
+            float(np.corrcoef(re, rk)[0, 1])
+            if float(np.std(re)) > 0.0 and float(np.std(rk)) > 0.0
+            else float("nan")
+        )
+        te_ann = float(np.std(re - rk, ddof=1) * math.sqrt(12.0))
+        cagr_e = float(np.prod(1.0 + re) ** (12.0 / n) - 1.0)
+        cagr_k = float(np.prod(1.0 + rk) ** (12.0 / n) - 1.0)
+        rows.append(
+            {
+                "kf49_industry": str(ind),
+                "etf": str(etf),
+                "start": str(common[0]),
+                "end": str(common[-1]),
+                "n_months": int(n),
+                "monthly_corr": corr,
+                "tracking_error_ann": te_ann,
+                "ann_return_gap": cagr_e - cagr_k,
+            }
+        )
+    return pd.DataFrame(rows)

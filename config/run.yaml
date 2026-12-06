@@ -156,9 +156,8 @@ leverage_test:
   live: {core: DRAM, lev: RAM}
 
 # make beat-qqq-test: pre-registered test of 43 portfolio procedures against QQQ.
-# Spec: docs/superpowers/specs/2026-12-05-beat-qqq-procedure-test-design.md (blob 765d8af).
-# etf_universe, named and dram_stress join this block with the ETF stage.
-beat_qqq_test:  # locked by spec 765d8af — never tune
+# Spec: docs/superpowers/specs/2026-12-05-beat-qqq-procedure-test-design.md (v2 blob 4cd45c6).
+beat_qqq_test:  # locked by spec 4cd45c6 — never tune
   lump: 0.20
   months_contrib: 60
   horizons: [60, 84]
@@ -191,3 +190,51 @@ beat_qqq_test:  # locked by spec 765d8af — never tune
   concentration: {block: 60, max_share: 0.50}
   placebo_n: 1000
   whd_tax: 0.15
+  etf_universe:
+    min_listing_months: 12
+    u1: [XLB, XLE, XLF, XLI, XLK, XLP, XLU, XLV, XLY, XLRE, XLC]
+    u2:
+      Agric: MOO
+      Food: PBJ
+      Fun: PEJ
+      Hlth: IHF
+      MedEq: IHI
+      Drugs: IBB
+      BldMt: XHB
+      Cnstr: ITB
+      Steel: SLX
+      Autos: CARZ
+      Aero: ITA
+      Guns: ITA
+      Gold: GDX
+      Mines: XME
+      Oil: XLE
+      Util: XLU
+      Telcm: IYZ
+      Softw: IGV
+      Chips: SMH
+      Paper: WOOD
+      Trans: IYT
+      Rtail: XRT
+      Banks: KBE
+      Insur: KIE
+      Fin: IAI
+  named:
+    H1: {weights: {MEM: 1.0}, mode: drift}
+    H2: {weights: {SMH: 0.35, MEM: 0.30, VGT: 0.20, IGV: 0.15}, mode: deep_dip}
+    H3: {weights: {SMH: 0.40, MEM: 0.20, VGT: 0.25, IGV: 0.15}, mode: deep_dip}
+    H4: {weights: {SMH: 0.60, MEM: 0.40}, mode: band_5pp}
+  dram_stress:
+    proxy: [equal, kr_45_45_10]
+    proxy_weights:
+      kr_45_45_10: {"005930.KS": 0.45, "000660.KS": 0.45, MU: 0.10}
+    drag: [0.0, -0.03, -0.08, -0.15]
+    swap_spread: 0.007
+    closure: {to: SMH, cash_months: 1}
+  contrib_shock:
+    dd_trigger: -0.30
+    scenarios:
+      - {name: pause_6m, kind: pause, months: 6}
+      - {name: pause_12m, kind: pause, months: 12}
+      - {name: cut_50_12m, kind: cut, months: 12, cut_frac: 0.50}
+  abandonment: {rel_wealth_max: 0.75, twr_dd_max: -0.50}
