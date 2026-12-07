@@ -505,7 +505,27 @@ The columns that carry the most information, and why:
        - The fixed bed keeps each ETF's history from its own listing. On it these become
          45/237 (19.0%) and 9/237 (3.8%), with cohort sets unchanged (237 U1, 178 named).
        Counts come from a data-only script on the bed as built then; no simulation was run.
-    6. *Wording corrected in place above:* E1/E2 defined; "procedure families" →
+    6. *Vendor-swap check (owner-approved, ruling R29).* `make beat-qqq-test
+       ARGS="--stage design --exploratory --b-source fmp --stem data/beat_qqq_test_design_fmpB"`
+       (`2026-12-07T06:43:58Z`, `git_sha = eef7ea2`, `git_dirty = false`) re-ran the design
+       stage with B = FMP's dividend-adjusted QQQ from 1999-03-10 instead of Yahoo's. The KF
+       vintage, the `^NDX` pre-splice proxy, the config and the seed were the same. The gate
+       (Yahoo as the second source) aborted at the same `2000-07/2000-08` pair (`0.56pp`)
+       and, by R29, did not stop the run.
+       - **Verdicts unchanged:** `43 FAIL`, `CARRY = 0`, no endpoint above 0. Best:
+         `E1_60 -0.0239`, `E2_60 -0.0455`, `E1_84 -0.0381`, `E2_84 -0.0504`.
+       - Largest changes: `|ΔE1|` at most `0.0013` (`m=60`, `A06`) and `0.0015` (`m=84`,
+         `A13_v3`); `|ΔE2|` at most `0.0049` (`A15_v2` at `m=60`, `A06` at `m=84`).
+       - The top-3 by `min_t` are the same.
+       - Family stats, published → FMP-B:
+         - SPA consistent p `1.0000` → `1.0000`
+         - StepM rejections `0` → `0` at every block
+         - PBO(S=8) `0.4857` → `0.5000`; PBO(S=16) `0.6764` → `0.6775`
+       - `A00` median W60 `1.6094` → `1.6094`; W84 `2.2415` → `2.2394`.
+       - `M` was `248`, against the published `188`: growth_replay now counts 120 arms, and
+         the ETF stage's 47 configs are counted. `M` feeds DSR only, which is no design gate.
+       - Outputs: `data/beat_qqq_test_design_fmpB.*` (exploratory, not the locked result).
+    7. *Wording corrected in place above:* E1/E2 defined; "procedure families" →
        configurations; top-3 metric named; sealed-data wording limited to what
        `confirm_data_touched = False` guarantees; H3's closure claim limited to `m=60`; the
        leave-one-sleeve-out sentence no longer credits `H4`; both p ranges quoted; H1's
