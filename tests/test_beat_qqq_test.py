@@ -2146,3 +2146,223 @@ def test_load_etf_inputs_aborts_on_missing_u1_spdr_and_warns_on_u2(
     )
     assert any("WOOD" in w for w in warnings)
     assert any("SHA-256" in w for w in warnings)
+
+
+# ---- ETF lookback (ETF-1 / ETF-2), R6 not translatable (ETF-4), ETF-3 test gaps ---------
+
+
+def _pre_qqq_closes(seed: int = 9) -> dict[str, pd.Series]:
+    """SPDRs list 1998-12-22, QQQ 1999-03-10 and SPY 1998-01-02, as in the real data."""
+    rng = np.random.default_rng(seed)
+    end = "2012-12-31"
+
+    def walk(start: str, p0: float) -> pd.Series:
+        idx = pd.bdate_range(start, end)
+        return pd.Series(p0 * np.cumprod(1.0 + rng.normal(0.0003, 0.012, len(idx))), index=idx)
+
+    closes = {"QQQ": walk("1999-03-10", 50.0), "SPY": walk("1998-01-02", 90.0)}
+    for j, tk in enumerate(("XLB", "XLE", "XLK", "XLV")):
+        closes[tk] = walk("1998-12-22", 20.0 + j)
+    return closes
+
+
+def test_etf_bed_keeps_each_etfs_own_history_for_signals_only() -> None:
+    """ETF-2: the SPDRs' 1998-12..1999-03 history stays in the bed for signals and the
+    listing gate, while B (QQQ) has no outcome before 1999-03-10 and the first cohort still
+    starts once QQQ has 12 complete months (label 2000-04)."""
+    bed = bd.build_etf_bed(_pre_qqq_closes(), CFG, universe_map="u1")
+    p = bed.panel
+    assert p.month_ends[0] == pd.Timestamp("1998-12-31")
+    b, xlb = bed.col["B"], p.assets.index("XLB")
+    pre = p.month_ends < pd.Timestamp("1999-03-01")
+    assert np.isnan(p.month_ret[pre, b]).all() and np.isfinite(p.me_level[pre, xlb]).all()
+    assert p.fills is not None
+    assert str(p.fills[int(bed.starts[0])].to_period("M")) == "2000-04"
+    # Listing gate: 12 complete months from 1999-01 -> listed at the 1999-12 month-end.
+    listed = p.month_ends[np.isposinf(p.firms[:, xlb])][0]  # firms 0 = unlisted
+    assert listed == pd.Timestamp("1999-12-31")
+    # 60-month lookback is met at the 2003-12 month-end (it was 2004-03 on QQQ's calendar).
+    first60 = p.month_ends[[bool(p.eligible(t, 60, 0)[xlb]) for t in range(len(p.month_ends))]]
+    assert first60[0] == pd.Timestamp("2003-12-31")
+    # From QQQ's first day on, the calendar is QQQ's own.
+    days = p.days
+    assert days is not None
+    post = days[days >= pd.Timestamp("1999-03-10")]
+    q_days = pd.DatetimeIndex(_pre_qqq_closes()["QQQ"].index)
+    assert post.equals(q_days)
+
+
+def test_etf_lookback_coverage_and_not_translatable() -> None:
+    """ETF-1: eligibility at each rule's OWN lookback at every cohort's t0; A17 cohorts with
+    no 60-month SPDR hold T-bills; composites report their inner rules; A05/A06 are N/A; A09
+    reports its full-B tie with A00; A11_v1 (needs panel.size) is not translatable (ETF-4)."""
+    bed = bd.build_etf_bed(_pre_qqq_closes(), CFG, universe_map="u1")
+    keys = ("A02", "A06", "A09", "A11_v1", "A13", "A16", "A17_ii", "A18_on_A17_ii")
+    cov = bt.etf_lookback_coverage({k: br.CONFIGS[k] for k in keys}, bed, bed.starts, CFG)
+    by = {(r.config, r.part): r for r in cov.itertuples()}
+    me = bed.panel.month_ends[bed.starts]
+    want_a17 = int((me < pd.Timestamp("2003-12-31")).sum())
+    assert want_a17 > 0
+    assert by[("A17_ii", "-")].zero_t0 == want_a17
+    assert by[("A18_on_A17_ii", "-")].zero_t0 == want_a17
+    assert by[("A02", "-")].zero_t0 == 0 and by[("A02", "-")].elig_t0_max == 4
+    assert ("A13", "satellite") in by and ("A16", "momentum") in by and ("A16", "value") in by
+    assert by[("A16", "value")].lookback_m == 60 and by[("A16", "momentum")].lookback_m == 12
+    assert str(by[("A06", "timing (B / M / T-bills)")].note) == "picks no sector: N/A"
+    a09 = cov[cov["config"] == "A09"].iloc[0]
+    assert a09["a09_short_t0_share"] == pytest.approx(1.0)  # QQQ has < 120 months at every t0
+    assert 0.0 < a09["tie_A00_60"] <= 1.0 and a09["tie_A00_84"] <= a09["tie_A00_60"]
+    nt = bt.not_translatable(cov)
+    assert set(nt) == {"A11_v1"} and "panel.size" in nt["A11_v1"]
+    assert by[("A11_v1", "-")].zero_t0_share == pytest.approx(1.0)
+
+
+def test_r6_is_na_for_untranslatable_configs() -> None:
+    payload = {
+        "verdicts": {
+            "A11_v1": {"verdict": "PASS", "reason": "provisional PASS", "source_stage": "c"},
+            "A11_vF": {"verdict": "FAIL", "reason": "wrong sign", "source_stage": "design"},
+        }
+    }
+    cash_rows = {"E1_60": -0.7, "E2_60": -0.5, "E1_84": -0.8, "E2_84": -0.5}
+    df = bt.apply_r6_downgrade(
+        payload,
+        {"A11_v1": cash_rows, "A11_vF": cash_rows},
+        {"A11_v1": "needs panel.size", "A11_vF": "needs panel.size"},
+    ).set_index("config")
+    assert (df["r6_status"] == "N/A").all()
+    assert df.loc["A11_v1", "final_verdict"] == "UNPROVEN"
+    assert "not translatable" in df.loc["A11_v1", "reason"]
+    assert "failed" not in df.loc["A11_v1", "reason"]
+    assert df.loc["A11_vF", "final_verdict"] == "FAIL"
+    assert "R6 N/A: not translatable" in df.loc["A11_vF", "reason"]
+
+
+_NAMED_CACHE: dict[str, object] = {}
+
+
+def _named_setup() -> dict:
+    """Synthetic named bed (H1-H4 + mode variants), its shared starts and benchmark run."""
+    if "v" not in _NAMED_CACHE:
+        import beat_qqq_sim as sim
+
+        syn = _synthetic_etf_stage_inputs(seed=404)
+        mem = bt._apply_mem_level_drag(
+            syn["mem_variants"]["equal"],
+            drag_annual=0.0,
+            swap_spread=float(CFG["dram_stress"]["swap_spread"]),
+        )
+        bed = bd.build_etf_bed(syn["closes"], CFG, mem=mem, rf_daily=syn["rf_daily"])
+        rules = bt._named_rules_from_cfg(CFG)
+        w = {"SMH": 0.5, "MEM": 0.3, "VGT": 0.2}
+        variants = {
+            "V_drift": bt.NamedPortfolioRule("V_drift", weights=w, mode="drift"),
+            "V_band": bt.NamedPortfolioRule("V_band", weights=w, mode="band_5pp"),
+            "V_dip_cap": bt.NamedPortfolioRule("V_dip_cap", weights=w, cap=0.15),
+        }
+        starts = bt._shared_named_starts(bed, rules, CFG)
+        res_b = sim.simulate(br.NULL_RULE, bed, starts=starts)
+        _NAMED_CACHE["v"] = {
+            "syn": syn,
+            "bed": bed,
+            "rules": rules,
+            "variants": variants,
+            "starts": starts,
+            "res_b": res_b,
+        }
+    return _NAMED_CACHE["v"]  # type: ignore[return-value]
+
+
+def test_fast_named_simulator_matches_full_engine_on_a_bootstrap_draw() -> None:
+    """ETF-3: `_sim_named_fast` / `_sim_bench_fast`, behind the H1-H4 input-bootstrap CIs,
+    equal `sim.simulate` on the same resampled bed for every mode (drift, band_5pp,
+    deep_dip, deep_dip with cap)."""
+    import beat_qqq_sim as sim
+    import beat_qqq_stats as st
+
+    s = _named_setup()
+    rules = {**s["rules"], **s["variants"]}
+    cols = sorted({tk for r in rules.values() for tk in r.weights}) + ["B", "M", "RF"]
+    builder = bt.EtfBedBuilder(s["bed"], cols, s["starts"], CFG, universe_map="u1")
+    m0, m1 = sorted(int(h) for h in CFG["horizons"])
+    cash = sim.cash_schedule(CFG)
+    row_idx = builder._starts[:, None] + np.arange(len(cash))[None, :]
+    rng = np.random.default_rng(5)
+    checked = 0
+    for _ in range(6):
+        order = st.stationary_indices(builder.n_donor, 12.0, rng)
+        if builder.n_months > builder.n_donor:
+            order = np.concatenate(([order[0]], order))
+        mret, dd = builder.draw_arrays(order)
+        if not np.isfinite(mret[:-1]).all():
+            continue
+        bed_i = builder(order)
+        b0, b1 = bt._sim_bench_fast(mret, builder.col["B"], row_idx, cash, builder._cost, m0)
+        res_b = sim.simulate(br.NULL_RULE, bed_i)
+        np.testing.assert_allclose(b0, res_b.wealth[:, m0], rtol=1e-10)
+        np.testing.assert_allclose(b1, res_b.wealth[:, m1], rtol=1e-10)
+        for rule in rules.values():
+            k0, k1 = bt._sim_named_fast(
+                rule,
+                builder.assets,
+                mret,
+                dd,
+                row_idx,
+                cash,
+                builder._cost,
+                rule._inner.lump_share,
+                m0,
+            )
+            res_k = sim.simulate(rule, bed_i)
+            np.testing.assert_allclose(k0, res_k.wealth[:, m0], rtol=1e-10, err_msg=rule.name)
+            np.testing.assert_allclose(k1, res_k.wealth[:, m1], rtol=1e-10, err_msg=rule.name)
+        checked += 1
+    assert checked >= 2
+
+
+def test_thb_schedule_loso_and_decade_split() -> None:
+    """ETF-3: the THB arm pays a fixed THB schedule on BOTH arms (A00 vs A00 gives E1 = 0);
+    leave-one-sleeve-out of H4 without SMH is H1 (100% MEM); the decade split partitions
+    the cohorts and each decade's endpoints are the masked full-sample ones."""
+    import beat_qqq_sim as sim
+    import beat_qqq_stats as st
+
+    s = _named_setup()
+    bed, starts, res_b, rules = s["bed"], s["starts"], s["res_b"], s["rules"]
+    m0, m1 = sorted(int(h) for h in CFG["horizons"])
+    dex = s["syn"]["dexthus"]
+    thb = bt.thb_contrib_schedule(bed, starts, dex, CFG)
+    fx = bt._align_fx_month_ends(dex, bed.panel.month_ends)
+    hz = thb.shape[1]
+    paid_thb = thb * fx[starts[:, None] + np.arange(hz)[None, :]]
+    np.testing.assert_allclose(paid_thb, np.broadcast_to(sim.cash_schedule(CFG), paid_thb.shape))
+    base = {"E1_60": 0.0, "E2_60": -0.5, "E1_84": 0.0, "E2_84": -0.5}
+    thb_df, thb_dec = bt._run_thb_sensitivity(
+        [("A00", "named", br.NULL_RULE, bed, starts, base)],
+        {(id(bed), "A00"): res_b},
+        {id(bed): res_b},
+        dex,
+        CFG,
+    )
+    assert thb_df.loc[0, "E1_60_THB"] == pytest.approx(0.0, abs=1e-12)
+    assert thb_df.loc[0, "E2_84_THB"] == pytest.approx(-0.5)
+    assert int(thb_dec["n_cohorts"].sum()) == len(starts)
+
+    loo, loo_dec = bt._run_leave_one_sleeve_out(rules, bed, res_b, starts, CFG)
+    h4_no_smh = loo[(loo["config"] == "H4") & (loo["dropped_sleeve"] == "SMH")].iloc[0]
+    res_h1 = sim.simulate(rules["H1"], bed, starts=starts)
+    e60 = st.endpoints(res_h1.wealth[:, m0], res_b.wealth[:, m0])
+    e84 = st.endpoints(res_h1.wealth[:, m1], res_b.wealth[:, m1])
+    assert h4_no_smh["remaining"] == "MEM"
+    assert h4_no_smh["E1_60"] == pytest.approx(e60["E1"], abs=1e-12)
+    assert h4_no_smh["E2_84"] == pytest.approx(e84["E2"], abs=1e-12)
+    assert "H1" not in set(loo["config"])  # a one-sleeve mix has nothing to leave out
+
+    dec = bt._decade_breakdown({"H1": res_h1}, res_b, bed, CFG)
+    assert int(dec["n_cohorts"].sum()) == len(starts)
+    assert bed.panel.fills is not None
+    years = bed.panel.fills[res_b.starts].year
+    for _, r in dec.iterrows():
+        mask = np.array([f"{(y // 10) * 10}s" == r["decade"] for y in years])
+        want = st.endpoints(res_h1.wealth[mask, m0], res_b.wealth[mask, m0])
+        assert r["E1_60"] == pytest.approx(want["E1"]) and r["n_cohorts"] == int(mask.sum())

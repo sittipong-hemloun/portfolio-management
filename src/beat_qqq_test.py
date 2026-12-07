@@ -3422,13 +3422,19 @@ def _named_rules_from_cfg(cfg: dict) -> dict[str, NamedPortfolioRule]:
 
 
 def apply_r6_downgrade(
-    confirm_payload: Mapping[str, Any], u1_metrics: Mapping[str, Mapping[str, float]]
+    confirm_payload: Mapping[str, Any],
+    u1_metrics: Mapping[str, Mapping[str, float]],
+    not_translatable_cfgs: Mapping[str, str] | None = None,
 ) -> pd.DataFrame:
     """Apply spec §8 R6: U1 at 15 bp can ONLY downgrade provisional PASS -> UNPROVEN.
 
     Never upgrades FAIL or UNPROVEN to PASS. Requires finite E1 >= 0 and E2 >= 0 at both
-    m = 60 and m = 84 on U1 for a provisional PASS to stand.
+    m = 60 and m = 84 on U1 for a provisional PASS to stand. A config in
+    `not_translatable_cfgs` (finding ETF-4) never ran on ETFs: its R6 status is N/A with
+    that reason, and a provisional PASS becomes UNPROVEN because R6 cannot be met, never
+    "failed on U1".
     """
+    untranslatable = dict(not_translatable_cfgs or {})
     rows: list[dict[str, Any]] = []
     for key, info in confirm_payload.get("verdicts", {}).items():
         prior = str(info.get("verdict", "UNPROVEN"))
@@ -3442,6 +3448,15 @@ def apply_r6_downgrade(
         r6_ok = m is not None and all(math.isfinite(v) and v >= 0.0 for v in vals.values())
         if prior == "REF":
             r6_status, final_v, reason = "N/A", "REF", prior_reason
+        elif str(key) in untranslatable:
+            why = untranslatable[str(key)]
+            r6_status = "N/A"
+            if prior == "PASS":
+                final_v = "UNPROVEN"
+                reason = f"R6 N/A: not translatable to ETFs ({why}); PASS cannot be confirmed on U1"
+            else:
+                final_v = prior
+                reason = f"{prior_reason}; R6 N/A: not translatable to ETFs ({why})"
         elif prior == "PASS":
             if r6_ok:
                 r6_status, final_v = "PASS", "PASS"
@@ -4207,7 +4222,6 @@ def _etf_input_bootstrap_multi(
     longest = float(max(block_list))
     all_named = all(isinstance(r, NamedPortfolioRule) for r in rules.values())
     cash = sim.cash_schedule(cfg)
-    lump_share = float(cfg["lump"]) / float(cash[0])
     row_idx = builder._starts[:, None] + np.arange(len(cash))[None, :]
     b_col = builder.col["B"]
 
@@ -4238,7 +4252,7 @@ def _etf_input_bootstrap_multi(
                             row_idx,
                             cash,
                             builder._cost,
-                            lump_share,
+                            rule._inner.lump_share,  # the full engine's own split (ETF-3)
                             m0,
                         )
                         ep0, ep1 = st.endpoints(wk0, wb0), st.endpoints(wk1, wb1)
@@ -4273,6 +4287,131 @@ def _etf_input_bootstrap_multi(
 
 
 # ---- ETF-stage evaluation blocks -------------------------------------------------------
+
+
+_MONTHLY_NOTE = "re-selected monthly: none selectable = T-bills that month"
+_CASH_NOTE = "cash buys each month's picks: none selectable = that month's cash to T-bills"
+
+
+def _part_note(part: br.RuleBase) -> str:
+    if isinstance(part, br.RepoSleeves):
+        return "sleeves fixed at t0: none selectable = 100% T-bills for the whole window"
+    if isinstance(part, br.Reversal):
+        return _CASH_NOTE
+    if isinstance(part, br.VolScaledMomentum):
+        return "re-selected monthly: none selectable = 100% B that month"
+    if isinstance(part, br.LowVol) and part.cap_weight:
+        return "needs industry market caps (panel.size), which ETF beds lack"
+    return _MONTHLY_NOTE
+
+
+def _selection_parts(rule: sim.Rule) -> list[tuple[str, br.RuleBase, str]]:
+    """The sector-selecting pieces of a rule (inner rules of A13 / A16 / A18), each with its
+    own `selectable` and what "none selectable" means there; [] for the benchmark-timing
+    rules (A05, A06, A09), which pick no sector."""
+    if isinstance(rule, br.CoreSatellite):
+        return [("satellite", r, n) for _, r, n in _selection_parts(rule.satellite)]
+    if isinstance(rule, br.ValueMomentum):
+        value_note = _CASH_NOTE if rule.split_books else _MONTHLY_NOTE
+        return [("momentum", rule.momentum, _MONTHLY_NOTE), ("value", rule.value, value_note)]
+    if isinstance(rule, br.RunupExit):
+        return _selection_parts(rule.inner)
+    if isinstance(rule, br.DualMomentum | br.TrendOnBenchmark | br.VolManaged):
+        return []
+    if isinstance(rule, br.RuleBase):
+        return [("-", rule, _part_note(rule))]
+    return []
+
+
+def _a09_coverage_row(
+    key: str, rule: br.VolManaged, bed: bd.Bed, starts: np.ndarray, horizons: tuple[int, int]
+) -> dict[str, Any]:
+    """A09: share of cohorts whose t0 has fewer than `min_months` of history, and the share
+    holding 100% B for the whole window, which ties A00 exactly (a tie never beats)."""
+    s = np.asarray(starts, dtype=int)
+    hi = int(s.max()) + max(horizons) - 1 if len(s) else -1
+    w = {t: rule.weight(t, bed) for t in range(int(s.min()), hi + 1)} if len(s) else {}
+    ties = {
+        m: float(np.mean([all(w[t] == 1.0 for t in range(s0, s0 + m)) for s0 in s]))
+        if len(s)
+        else float("nan")
+        for m in horizons
+    }
+    short = [rule.history_months(int(s0), bed) < rule.min_months for s0 in s]
+    return {
+        "config": key,
+        "part": f"timing (min_months={rule.min_months})",
+        "lookback_m": int(rule.min_months),
+        "n_cohorts": len(s),
+        "zero_t0": np.nan,
+        "zero_t0_share": np.nan,
+        "elig_t0_min": np.nan,
+        "elig_t0_med": np.nan,
+        "elig_t0_max": np.nan,
+        "a09_short_t0_share": float(np.mean(short)) if len(s) else float("nan"),
+        f"tie_A00_{horizons[0]}": ties[horizons[0]],
+        f"tie_A00_{horizons[1]}": ties[horizons[1]],
+        "note": "below min_months of history A09 holds 100% B (= A00)",
+    }
+
+
+def etf_lookback_coverage(
+    rules: Mapping[str, sim.Rule], bed: bd.Bed, starts: np.ndarray, cfg: dict
+) -> pd.DataFrame:
+    """Per config (and per selecting inner rule) of an ETF bed: how many cohorts have NO
+    selectable asset at t0 at the rule's OWN lookback, and the eligible count at t0 (min /
+    median / max) at that lookback (findings ETF-1 / ETF-2; spec section 9 asks for the
+    eligible count). Timing rules A05 / A06 are N/A; A09 gets its full-B tie share."""
+    m0, m1 = sorted(int(h) for h in cfg["horizons"])
+    s = np.asarray(starts, dtype=int)
+    rows: list[dict[str, Any]] = []
+    for key, rule in rules.items():
+        if isinstance(rule, br.VolManaged):
+            rows.append(_a09_coverage_row(key, rule, bed, s, (m0, m1)))
+            continue
+        parts = _selection_parts(rule)
+        if not parts:
+            rows.append(
+                {
+                    "config": key,
+                    "part": "timing (B / M / T-bills)",
+                    "lookback_m": int(getattr(rule, "lookback", 0)),
+                    "n_cohorts": len(s),
+                    "note": "picks no sector: N/A",
+                }
+            )
+            continue
+        for label, part, note in parts:
+            counts = np.array([int(part.selectable(int(t0), bed).sum()) for t0 in s], dtype=int)
+            rows.append(
+                {
+                    "config": key,
+                    "part": label,
+                    "lookback_m": int(part.lookback),
+                    "n_cohorts": len(s),
+                    "zero_t0": int((counts == 0).sum()),
+                    "zero_t0_share": float(np.mean(counts == 0)) if len(s) else float("nan"),
+                    "elig_t0_min": int(counts.min()) if len(s) else np.nan,
+                    "elig_t0_med": float(np.median(counts)) if len(s) else np.nan,
+                    "elig_t0_max": int(counts.max()) if len(s) else np.nan,
+                    "note": note,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def not_translatable(coverage: pd.DataFrame) -> dict[str, str]:
+    """Configs that select sectors but have no selectable asset at t0 in EVERY cohort for
+    every selecting part (finding ETF-4: e.g. A11_v1 without industry market caps): they never
+    ran on ETFs, so R6 is N/A for them, never a 'fail on U1'."""
+    if coverage.empty or "zero_t0_share" not in coverage.columns:
+        return {}
+    out: dict[str, str] = {}
+    sel = coverage[coverage["zero_t0_share"].notna()]
+    for key, grp in sel.groupby("config", sort=False):
+        if bool((grp["zero_t0_share"] >= 1.0).all()):
+            out[str(key)] = "; ".join(sorted(set(grp["note"].astype(str))))
+    return out
 
 
 def _eligible_counts(bed: bd.Bed, univ_key: str, min_firms: int) -> dict[str, int]:
@@ -4948,8 +5087,71 @@ def _run_abandonment_table(
 # ---- ETF-stage report formatting (spec §10) --------------------------------------------
 
 
+def _coverage_bullet(cov: Mapping[str, pd.DataFrame], cfg: dict) -> list[str]:
+    """One read-first line on eligibility at each rule's own lookback (findings ETF-1/2)."""
+    u1 = cov.get("u1", pd.DataFrame())
+    if u1.empty or "zero_t0_share" not in u1.columns:
+        return []
+    m0, m1 = sorted(int(h) for h in cfg["horizons"])
+    sel = u1[u1["zero_t0_share"].notna()]
+    hit = sel[sel["zero_t0_share"] > 0].sort_values(
+        ["zero_t0_share", "config"], ascending=[False, True]
+    )
+    top = ", ".join(
+        f"`{r.config}`{'' if r.part == '-' else f' ({r.part})'} {r.zero_t0_share:.1%}"
+        for r in hit.head(6).itertuples()
+    )
+    a09 = u1[u1["part"].astype(str).str.startswith("timing (min_months")]
+    a09_txt = ""
+    if not a09.empty:
+        r = a09.iloc[0]
+        a09_txt = (
+            f" `{r['config']}` holds 100% B for the whole window — an exact tie with A00, which "
+            f"never counts as beating — in {r[f'tie_A00_{m0}']:.1%} (m={m0}) / "
+            f"{r[f'tie_A00_{m1}']:.1%} (m={m1}) of U1 cohorts."
+        )
+    return [
+        f"- **Lookback coverage (read before quoting U1/U2 rows):** at each rule's OWN lookback, "
+        f"{hit['config'].nunique()} U1 configs have cohorts with **no selectable asset at t0** "
+        f"(largest shares: {top or 'none'}); a rule then holds T-bills (A17 / A18-on-A17: for "
+        f"the whole window, its sleeves are fixed at t0), so those cohorts measure cash, not the "
+        f"procedure.{a09_txt} Per-config table in the next section; the eligible counts above "
+        "are at lookback 0 (listing only)."
+    ]
+
+
+def _sec_etf_coverage(cov: Mapping[str, pd.DataFrame]) -> list[str]:
+    lines: list[str] = []
+    for key, title in (("u1", "U1 (R6 universe)"), ("u2", "U2 (descriptive)")):
+        df = cov.get(key, pd.DataFrame())
+        if df.empty:
+            continue
+        lines += [
+            f"## Lookback Coverage at t0 — {title}",
+            "",
+            "(Eligible = listed >= 12 complete months AND the rule's own lookback complete, at "
+            "each cohort's first month-end. `zero_t0_share` = share of cohorts with no selectable "
+            "asset; `tie_A00_*` = A09 cohorts holding 100% B all window, identical to A00.)",
+            "",
+            frame_md(_coverage_display(df).set_index("config"), digits=3),
+            "",
+        ]
+    return lines
+
+
+def _coverage_display(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    for c in ("lookback_m", "n_cohorts", "zero_t0", "elig_t0_min", "elig_t0_max"):
+        if c in out.columns:
+            out[c] = pd.to_numeric(out[c], errors="coerce").astype("Int64")
+    return out
+
+
 def _sec_etf_read_first(
-    meta: Mapping[str, Any], confirm_payload: Mapping[str, Any], cfg: dict
+    meta: Mapping[str, Any],
+    confirm_payload: Mapping[str, Any],
+    cfg: dict,
+    coverage: Mapping[str, pd.DataFrame] | None = None,
 ) -> list[str]:
     boot = meta["boot"]
     u1_c, u2_c = meta["u1_eligible"], meta["u2_eligible"]
@@ -4977,11 +5179,16 @@ def _sec_etf_read_first(
         f"`provisional_pass = {confirm_payload.get('provisional_pass', []) or 'NONE'}`, "
         f"`seed = {boot['seed']}`, `M = {confirm_payload.get('M')}`.",
         f"- **Universes & survivorship:** `U1` (11 Select Sector SPDRs, eligible >= {cfg['etf_universe']['min_listing_months']}m, "
-        f"{meta['n_cohorts_u1']} cohorts `{meta['u1_span']}`, eligible count min/med/max = "
+        f"{meta['n_cohorts_u1']} cohorts `{meta['u1_span']}`, listing-only eligible count at t0 "
+        f"(lookback 0) min/med/max = "
         f"{u1_c['min']}/{u1_c['med']}/{u1_c['max']}); `U2` (25 KF49 -> ETF proxies, descriptive only, "
-        f"{meta['n_cohorts_u2']} cohorts `{meta['u2_span']}`, eligible count min/med/max = "
+        f"{meta['n_cohorts_u2']} cohorts `{meta['u2_span']}`, listing-only eligible count "
+        f"min/med/max = "
         f"{u2_c['min']}/{u2_c['med']}/{u2_c['max']}). Yahoo ETF history has **survivorship bias** "
-        "(delisted/merged ETFs disappear). **`MEM` NEVER enters `U1` or `U2`**.",
+        "(delisted/merged ETFs disappear). **`MEM` NEVER enters `U1` or `U2`**. Each ETF keeps "
+        "its price history from its own listing for signals (SPDRs 1998-12); outcomes and cohort "
+        "starts begin once QQQ (B) has 12 complete months.",
+        *_coverage_bullet(coverage or {}, cfg),
         f"- **Named hypotheses (`H1`–`H4`) & `MEM` proxy:** {meta['n_cohorts_named']} common cohorts "
         f"`{meta['named_span']}`. Base `MEM` = equal-weight USD basket of 3 surviving memory makers "
         f"(MU, SK hynix, Samsung; survivorship caveat) net of 0.65%/yr fee + "
@@ -4994,7 +5201,9 @@ def _sec_etf_read_first(
         "all other U1/U2 rows use approximate (`โดยประมาณ`) circular cohort-block CIs.",
         BOOT_SIZE_CAVEAT,
         "- **ETF-bed rule note:** `A11_v1` (cap-weighted low-volatility) requires historical industry market-cap "
-        "sizes (`panel.size`), which ETF beds lack, so it falls back to 100% `RF` (T-bills) on U1/U2.",
+        "sizes (`panel.size`), which ETF beds lack, so it falls back to 100% `RF` (T-bills) on U1/U2: its "
+        "U1/U2 rows are cash, not the procedure. It is reported **not translatable**, with R6 status `N/A` "
+        "(a provisional PASS would become UNPROVEN for that reason, never 'failed on U1').",
         "",
     ]
 
@@ -5405,11 +5614,14 @@ def format_etf_report(
     confirm_payload: Mapping[str, Any],
     meta: Mapping[str, Any],
     cfg: dict,
+    coverage: Mapping[str, pd.DataFrame] | None = None,
 ) -> str:
     """Assemble full spec §10 Part B (`etf`) Markdown report."""
     blocks = meta["boot"]["blocks"]
+    cov = dict(coverage or {})
     lines = [
-        *_sec_etf_read_first(meta, confirm_payload, cfg),
+        *_sec_etf_read_first(meta, confirm_payload, cfg, cov),
+        *_sec_etf_coverage(cov),
         *_sec_provenance(
             {
                 "kf_vintage": confirm_payload.get("kf_vintage", "unknown"),
@@ -5462,6 +5674,7 @@ def _build_etf_payload(
     u2_tracking: pd.DataFrame,
     confirm_payload: Mapping[str, Any],
     meta: Mapping[str, Any],
+    coverage: Mapping[str, pd.DataFrame] | None = None,
 ) -> dict[str, Any]:
     fv_cols = (
         "prior_verdict",
@@ -5516,6 +5729,9 @@ def _build_etf_payload(
             "thb": thb.to_dict(orient="records") if not thb.empty else [],
             "abandonment": abandonment.to_dict(orient="records") if not abandonment.empty else [],
             "u2_tracking": u2_tracking.to_dict(orient="records") if not u2_tracking.empty else [],
+            "lookback_coverage": {
+                k: v.to_dict(orient="records") for k, v in (coverage or {}).items() if not v.empty
+            },
         }
     )
 
@@ -5622,6 +5838,46 @@ def _etf_run_panels(
     }
 
 
+def _etf_meta(
+    cfg: dict,
+    p: Mapping[str, Any],
+    boot_cfg: dict,
+    confirm_payload: Mapping[str, Any],
+    *,
+    carried: list[str],
+    n_configs_eval: int,
+    loader_warnings: Sequence[str],
+    as_of: str | None,
+    rerun: bool,
+    exploratory: bool,
+    lock_problems: Sequence[str],
+) -> dict[str, Any]:
+    min_firms = int(cfg["min_firms"])
+    return {
+        "stage": "etf",
+        "generated_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+        "git_sha": _git_sha(),
+        "git_dirty": _git_dirty(),
+        "exploratory": bool(exploratory),
+        "lock_problems": list(lock_problems),
+        "as_of": as_of,
+        "rerun": bool(rerun),
+        "carried": carried,
+        "boot": boot_cfg,
+        "M": confirm_payload.get("M"),
+        "n_cohorts_u1": len(p["u1_bed"].starts),
+        "n_cohorts_u2": len(p["u2_bed"].starts),
+        "n_cohorts_named": len(p["named_starts"]),
+        "u1_span": _cohort_span(p["u1_bed"], p["u1_bed"].starts),
+        "u2_span": _cohort_span(p["u2_bed"], p["u2_bed"].starts),
+        "named_span": _cohort_span(p["named_bed"], p["named_starts"]),
+        "u1_eligible": _eligible_counts(p["u1_bed"], "u1", min_firms),
+        "u2_eligible": _eligible_counts(p["u2_bed"], "u2", min_firms),
+        "n_configs_eval": int(n_configs_eval),
+        "loader_warnings": list(loader_warnings),
+    }
+
+
 def run_etf(
     cfg: dict,
     *,
@@ -5666,7 +5922,13 @@ def run_etf(
         for k in u1_rules
         if k in u1_by.index
     }
-    final_verdicts = apply_r6_downgrade(confirm_payload, u1_metrics)
+    coverage = {
+        "u1": etf_lookback_coverage(u1_rules, p["u1_bed"], p["u1_bed"].starts, cfg),
+        "u2": etf_lookback_coverage(u2_rules, p["u2_bed"], p["u2_bed"].starts, cfg),
+    }
+    final_verdicts = apply_r6_downgrade(
+        confirm_payload, u1_metrics, not_translatable(coverage["u1"])
+    )
     targets = _etf_stress_targets(
         carried,
         u1_rules,
@@ -5695,30 +5957,19 @@ def run_etf(
         "thb": dec_thb,
         "abandonment": dec_ab,
     }
-    min_firms = int(cfg["min_firms"])
-    meta: dict[str, Any] = {
-        "stage": "etf",
-        "generated_utc": datetime.now(UTC).isoformat(timespec="seconds"),
-        "git_sha": _git_sha(),
-        "git_dirty": _git_dirty(),
-        "exploratory": bool(exploratory),
-        "lock_problems": list(lock_problems),
-        "as_of": as_of,
-        "rerun": bool(rerun),
-        "carried": carried,
-        "boot": boot_cfg,
-        "M": confirm_payload.get("M"),
-        "n_cohorts_u1": len(p["u1_bed"].starts),
-        "n_cohorts_u2": len(p["u2_bed"].starts),
-        "n_cohorts_named": len(p["named_starts"]),
-        "u1_span": _cohort_span(p["u1_bed"], p["u1_bed"].starts),
-        "u2_span": _cohort_span(p["u2_bed"], p["u2_bed"].starts),
-        "named_span": _cohort_span(p["named_bed"], p["named_starts"]),
-        "u1_eligible": _eligible_counts(p["u1_bed"], "u1", min_firms),
-        "u2_eligible": _eligible_counts(p["u2_bed"], "u2", min_firms),
-        "n_configs_eval": len(u1_rules) + len(named_rules),
-        "loader_warnings": list(loader_warnings),
-    }
+    meta = _etf_meta(
+        cfg,
+        p,
+        boot_cfg,
+        confirm_payload,
+        carried=carried,
+        n_configs_eval=len(u1_rules) + len(named_rules),
+        loader_warnings=loader_warnings,
+        as_of=as_of,
+        rerun=rerun,
+        exploratory=exploratory,
+        lock_problems=lock_problems,
+    )
     report_md = format_etf_report(
         final_verdicts=final_verdicts,
         u1_table=p["u1_table"],
@@ -5731,6 +5982,7 @@ def run_etf(
         thb=thb,
         abandonment=abandonment,
         decades=decades,
+        coverage=coverage,
         confirm_payload=confirm_payload,
         meta=meta,
         cfg=cfg,
@@ -5744,6 +5996,7 @@ def run_etf(
         thb=thb,
         abandonment=abandonment,
         u2_tracking=u2_tracking,
+        coverage=coverage,
         confirm_payload=confirm_payload,
         meta=meta,
     )
@@ -5759,6 +6012,7 @@ def run_etf(
         "thb": thb,
         "abandonment": abandonment,
         "decades": decades,
+        "coverage": coverage,
         "report_md": report_md,
         "etf_payload": etf_payload,
         "meta": meta,

@@ -1129,7 +1129,7 @@ def _etf_daily_frame(
         m_al = _align_level(m_lv, days)
         cols_r["MEM"] = m_al / m_al.shift(1) - 1.0
 
-    qqq_d = qqq.reindex(days)
+    qqq_d = _align_level(qqq, days)  # NaN before QQQ's first day (signal-only rows)
     cols_r["B"] = qqq_d / qqq_d.shift(1) - 1.0
     if "SPY" in closes and not closes["SPY"].dropna().empty:
         spy = _strip_tz_series(closes["SPY"])
@@ -1148,6 +1148,24 @@ def _etf_daily_frame(
     return pd.DataFrame(cols_r, index=days)
 
 
+def _etf_calendar(
+    closes: Mapping[str, pd.Series], all_etfs: list[str], qqq: pd.Series
+) -> pd.DatetimeIndex:
+    """QQQ's trading days, extended BACK with the ETFs' own trading days before QQQ's first
+    day (findings ETF-1 / ETF-2): the Select Sector SPDRs list on 1998-12-22, so their
+    signal lookback and listing gate start there, while B (QQQ) has no return before
+    1999-03-10, so no cohort starts or outcome row moves. From QQQ's first day on the
+    calendar is QQQ's own, exactly as before."""
+    q_days = pd.DatetimeIndex(qqq.index).sort_values().unique()
+    first = q_days[0]
+    early: list[pd.DatetimeIndex] = []
+    for tk in all_etfs:
+        d = pd.DatetimeIndex(_strip_tz_series(closes[tk]).dropna().index)
+        early.append(d[d < first])
+    pre = early[0].append(early[1:]) if early else pd.DatetimeIndex([])
+    return pd.DatetimeIndex(pre.append(q_days)).sort_values().unique()
+
+
 def build_etf_bed(
     closes: Mapping[str, pd.Series],
     cfg: dict,
@@ -1162,6 +1180,8 @@ def build_etf_bed(
     - `universe_map == "u1"`: `kf49` and `kf10` both map to U1 (Select Sector SPDRs).
     - `universe_map == "u2"`: `kf49` maps to U2 (appendix ข ETFs), `kf10` maps to U1.
     - Every ETF becomes eligible only after `min_listing_months` (12) complete calendar months.
+    - Each ETF keeps its full history from its own listing for signals (`_etf_calendar`); B's
+      outcomes and every cohort start still begin once QQQ has 12 complete months.
     - `MEM` (when passed) is added as a standalone column for H1-H4 and NEVER enters any universe.
     """
     if universe_map not in ETF_UNIVERSES:
@@ -1172,9 +1192,8 @@ def build_etf_bed(
     qqq = _strip_tz_series(closes["QQQ"])
     if bool((qqq <= 0).any()):
         raise DataGateError(f"QQQ: level <= 0 at {qqq[qqq <= 0].index[0]}")
-    days = pd.DatetimeIndex(qqq.index).sort_values().unique()
-
     u1_present, u2_present, all_etfs = _etf_tickers_from_cfg(closes, cfg)
+    days = _etf_calendar(closes, all_etfs, qqq)
     daily = _etf_daily_frame(closes, all_etfs, qqq, days, mem, rf_daily)
     panel = build_signal_panel(daily, None, pd.DatetimeIndex(fill_dates(days).index), None)
     names = list(panel.assets)

@@ -390,13 +390,23 @@ class VolManaged(RuleBase):
     name: str = "A09"
     min_months: int = 120
 
-    def weight(self, t: int, bed: Bed) -> float:
+    def _pairs(self, t: int, bed: Bed) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         p, b = bed.panel, _col(bed, "B")
         lv = p.me_level[: t + 1, b]
-        f = lv[1:] / lv[:-1] - 1.0
+        with np.errstate(invalid="ignore", divide="ignore"):
+            f = lv[1:] / lv[:-1] - 1.0
         lag = p.rv_month[:t, b]
         ok = np.asarray(p.month_ok, dtype=bool)[1 : t + 1, b] & np.isfinite(f)
         ok &= np.isfinite(lag) & (lag > 0)
+        return f, lag, ok
+
+    def history_months(self, t: int, bed: Bed) -> int:
+        """The (f_s, RV_{s-1}) pairs available at t; below `min_months` B is held fully."""
+        return int(self._pairs(t, bed)[2].sum())
+
+    def weight(self, t: int, bed: Bed) -> float:
+        p, b = bed.panel, _col(bed, "B")
+        f, lag, ok = self._pairs(t, bed)
         if int(ok.sum()) < self.min_months:
             return 1.0
         f, lag = f[ok], lag[ok]
