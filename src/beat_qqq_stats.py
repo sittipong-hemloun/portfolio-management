@@ -22,7 +22,8 @@
 - `cohort_block_ci`: approximate 90% CIs of E1 and E2 from circular blocks of cohorts, and
   `n_eff` = p(1 - p) / Var_boot(p) for p = P(beat).
 - `hac_se`: Newey-West / Hansen-Hodrick standard error of a mean, a cross-check only.
-- `make_placebo_rule` / `placebo`: matched-mechanics random procedures for spec §7 / §8 R4.
+- `make_placebo_rule` / `placebo`: matched-mechanics random procedures for spec §7 / §8 R4
+  (ruling R27: same turnover for selection rules, circularly shifted timing / flags).
 - `ConfirmBedBuilder` / `make_confirm_bed_builder` / `input_bootstrap`: stationary whole-month
   block resampling preserving intra-month daily returns & firm counts for 90% CIs and `n_eff`.
 
@@ -826,6 +827,9 @@ class _HoldBenchCol(br.RuleBase):
         return w
 
 
+PLACEBO_MIN_SHIFT = 12  # months: a circular shift this close to 0 nearly replays the signal
+
+
 @dataclass(frozen=True, eq=False)
 class _RandScoreMixin:
     """Replaces `score(t, bed)` with pre-drawn point-in-time uniform random scores."""
@@ -837,22 +841,33 @@ class _RandScoreMixin:
 
 
 @dataclass(frozen=True, eq=False)
-class _RandMomentum(_RandScoreMixin, br.Momentum):
+class _MatchedSelectMixin:
+    """Replaces `selected(t, bed)` with a pre-drawn random selection (`matched_selection`):
+    the same number of names as the real rule each month, replacing as many as it did."""
+
+    sel_mask: np.ndarray = field(kw_only=True)
+
+    def selected(self, t: int, bed: bd.Bed) -> np.ndarray:
+        return self.sel_mask[t].copy()
+
+
+@dataclass(frozen=True, eq=False)
+class _MatchMomentum(_MatchedSelectMixin, br.Momentum):
     pass
 
 
 @dataclass(frozen=True, eq=False)
-class _RandVolScaled(_RandScoreMixin, br.VolScaledMomentum):
+class _MatchVolScaled(_MatchedSelectMixin, br.VolScaledMomentum):
     pass
 
 
 @dataclass(frozen=True, eq=False)
-class _RandFaber(_RandScoreMixin, br.Faber):
+class _MatchFaber(_MatchedSelectMixin, br.Faber):
     pass
 
 
 @dataclass(frozen=True, eq=False)
-class _RandFaberHedge(_RandScoreMixin, br.FaberHedge):
+class _MatchFaberHedge(_MatchedSelectMixin, br.FaberHedge):
     below_mask: np.ndarray = field(kw_only=True)
 
     def _below(self, t: int, bed: bd.Bed, cols: np.ndarray) -> np.ndarray:
@@ -860,28 +875,41 @@ class _RandFaberHedge(_RandScoreMixin, br.FaberHedge):
 
 
 @dataclass(frozen=True, eq=False)
-class _RandLowVol(_RandScoreMixin, br.LowVol):
+class _MatchLowVol(_MatchedSelectMixin, br.LowVol):
     pass
 
 
 @dataclass(frozen=True, eq=False)
-class _RandShortMom(_RandScoreMixin, br.ShortMomentum):
+class _MatchShortMom(_MatchedSelectMixin, br.ShortMomentum):
     pass
 
 
 @dataclass(frozen=True, eq=False)
-class _RandHighProx(_RandScoreMixin, br.HighProximity):
+class _MatchHighProx(_MatchedSelectMixin, br.HighProximity):
     pass
 
 
 @dataclass(frozen=True, eq=False)
-class _RandReversal(_RandScoreMixin, br.Reversal):
+class _MatchReversal(_MatchedSelectMixin, br.Reversal):
     pass
+
+
+# Most specific first: FaberHedge is a Faber, VolScaledMomentum a Momentum.
+_MATCHED: tuple[tuple[type, type], ...] = (
+    (br.VolScaledMomentum, _MatchVolScaled),
+    (br.Momentum, _MatchMomentum),
+    (br.Faber, _MatchFaber),
+    (br.LowVol, _MatchLowVol),
+    (br.ShortMomentum, _MatchShortMom),
+    (br.HighProximity, _MatchHighProx),
+    (br.Reversal, _MatchReversal),
+)
 
 
 @dataclass(frozen=True, eq=False)
 class _RandRepoSleeves(_RandScoreMixin, br.RepoSleeves):
-    """Random initial 4 sleeves at t0 + random `dip_pick` among active dip candidates."""
+    """Random initial sleeves at t0 (same count, random rank order) + random `dip_pick`
+    among the active dip candidates. The sleeves are never re-selected, as in the rule."""
 
     dip_scores: np.ndarray = field(kw_only=True)
 
@@ -895,7 +923,7 @@ class _RandRepoSleeves(_RandScoreMixin, br.RepoSleeves):
 
 @dataclass(frozen=True, eq=False)
 class _RandRunupExit(br.RunupExit):
-    """Random run-up exit flags preserving the empirical trigger rate on the active span."""
+    """Run-up flags from the real ones, industries permuted and time circularly shifted."""
 
     runup_mask: np.ndarray = field(kw_only=True)
 
@@ -905,7 +933,7 @@ class _RandRunupExit(br.RunupExit):
 
 @dataclass(frozen=True, eq=False)
 class _PermutedTargets(br.RuleBase):
-    """Path-independent placebo holding pre-permuted monthly target weights."""
+    """Path-independent placebo holding pre-drawn monthly target weights."""
 
     targets: np.ndarray = field(kw_only=True)
     lb: int = field(default=0, kw_only=True)
@@ -927,66 +955,145 @@ def _active_span(bed: bd.Bed) -> tuple[int, int]:
     return int(bed.starts.min()), int(bed.starts.max()) + hz - 1
 
 
+# ---- ruling R27: placebos that keep turnover and trigger frequency ----------------------
+
+
+def matched_selection(
+    real: np.ndarray, selectable: np.ndarray, rng: np.random.Generator
+) -> np.ndarray:
+    """A random selection with the real rule's turnover (ruling R27), T x N bool.
+
+    Each month t the placebo holds as many names as the real rule (|S_t|) and replaces as
+    many as the real rule did (|S_t minus S_t-1|, the names entering): it keeps a random
+    subset of its own still-selectable holdings and adds names at random among selectable
+    ones it does not hold. A holding that is no longer selectable leaves first (a forced
+    replacement); when too few unheld names are selectable it keeps more of its own. A month
+    where the real rule holds nothing resets the placebo; its next pick is a fresh random set
+    of the same size (likewise the first). Uses rows <= t only, like the rule.
+    """
+    T, N = real.shape
+    out = np.zeros((T, N), dtype=bool)
+    prev = np.zeros(N, dtype=bool)
+    real_prev = np.zeros(N, dtype=bool)
+    for t in range(T):
+        n_t = int(real[t].sum())
+        if n_t == 0:
+            prev = np.zeros(N, dtype=bool)
+            real_prev = real[t]
+            continue
+        r_t = int((real[t] & ~real_prev).sum())
+        avail = np.asarray(selectable[t], dtype=bool)
+        keepable = np.flatnonzero(prev & avail)
+        n_keep = min(n_t - r_t, len(keepable))
+        cur = np.zeros(N, dtype=bool)
+        if n_keep:
+            cur[rng.choice(keepable, n_keep, replace=False)] = True
+        pool = np.flatnonzero(avail & ~prev)
+        n_new = min(n_t - n_keep, len(pool))
+        if n_new:
+            cur[rng.choice(pool, n_new, replace=False)] = True
+        short = n_t - int(cur.sum())
+        rest = np.flatnonzero(prev & avail & ~cur)
+        if short > 0 and len(rest):
+            cur[rng.choice(rest, min(short, len(rest)), replace=False)] = True
+        out[t] = cur
+        prev, real_prev = cur, real[t]
+    return out
+
+
+def _real_selection(rule: Any, bed: bd.Bed, cache: dict[Any, Any]) -> tuple[np.ndarray, np.ndarray]:
+    """The real rule's monthly picks and selectable masks over every row (T x N each)."""
+    key = ("sel", id(rule), id(bed))
+    if key not in cache:
+        T = len(bed.panel.month_ends)
+        real = np.vstack([np.asarray(rule.selected(t, bed), dtype=bool) for t in range(T)])
+        sel = np.vstack([np.asarray(rule.selectable(t, bed), dtype=bool) for t in range(T)])
+        cache[key] = (real, sel)
+    return cache[key]
+
+
+def circular_offset(
+    states: np.ndarray, rng: np.random.Generator, min_shift: int = PLACEBO_MIN_SHIFT
+) -> int:
+    """A random rotation k for `np.roll(states, k, axis=0)` (rows = monthly states) that
+    keeps the LINEAR switch count: the new seam (rows n-k-1 / n-k) must be a switch exactly
+    when the original seam (last / first row) is. A rotation always keeps the circular
+    switch count and the circular spell lengths. |k| >= `min_shift` months either way, so a
+    placebo never replays the signal with a short lag or lead; 0 only if nothing else fits."""
+    x = np.asarray(states)
+    n = len(x)
+    if n < 2:
+        return 0
+    flat = x.reshape(n, -1)
+    seam = bool((flat[-1] != flat[0]).any())
+    sw = (flat[1:] != flat[:-1]).any(axis=1)  # sw[i]: switch between rows i and i+1
+    ks = np.arange(1, n)
+    ok = sw[n - ks - 1] == seam
+    far = np.minimum(ks, n - ks) >= int(min_shift)
+    cand = ks[ok & far] if (ok & far).any() else ks[ok]
+    return int(rng.choice(cand)) if len(cand) else 0
+
+
 def _placebo_faber_hedge(
-    rule: br.FaberHedge,
-    bed: bd.Bed,
-    rng: np.random.Generator,
-    cache: dict[Any, Any],
-    scores: np.ndarray,
+    rule: br.FaberHedge, bed: bd.Bed, rng: np.random.Generator, cache: dict[Any, Any]
 ) -> sim.Rule:
+    """A04: matched random picks; the hedge flags (market, or each sector's) are the real
+    ones circularly shifted within the active span (switch count and spells kept, R27)."""
     T, N = bed.panel.me_level.shape
     lo, hi = _active_span(bed)
-    key = ("faber_hedge", rule.name, id(bed))
-    mask = np.zeros((T, N), dtype=bool)
+    key = ("faber_hedge", id(rule), id(bed))
     if rule.hedge == "market":
-        m_col = bed.col[rule.market]
+        cols = np.array([bed.col[rule.market]])
         if key not in cache:
             cache[key] = np.array(
-                [bool(rule._below(t, bed, np.array([m_col]))[0]) for t in range(lo, hi + 1)],
-                dtype=bool,
+                [[bool(rule._below(t, bed, cols)[0])] for t in range(lo, hi + 1)], dtype=bool
             )
-        mask[lo : hi + 1, m_col] = rng.permutation(cache[key])
     else:
-        univ = bed.universes[rule.universe]
+        cols = bed.universes[rule.universe]
         if key not in cache:
-            real = np.zeros((hi - lo + 1, len(univ)), dtype=bool)
+            real = np.zeros((hi - lo + 1, len(cols)), dtype=bool)
             for i, t in enumerate(range(lo, hi + 1)):
-                lv = bed.panel.me_level[t, univ]
-                sma = bed.panel.sma(t, rule.sma_months)[univ]
+                lv = bed.panel.me_level[t, cols]
+                sma = bed.panel.sma(t, rule.sma_months)[cols]
                 ok = np.isfinite(lv) & np.isfinite(sma)
                 real[i, ok] = lv[ok] < sma[ok]
             cache[key] = real
-        flat = rng.permutation(cache[key].ravel()).reshape(cache[key].shape)
-        mask[lo : hi + 1, univ] = flat
-    return _RandFaberHedge(**_init_fields(rule), rand_scores=scores, below_mask=mask)
+    real_m = cache[key]
+    mask = np.zeros((T, N), dtype=bool)
+    mask[lo : hi + 1][:, cols] = np.roll(real_m, circular_offset(real_m, rng), axis=0)
+    real_sel, selectable = _real_selection(rule, bed, cache)
+    return _MatchFaberHedge(
+        **_init_fields(rule),
+        sel_mask=matched_selection(real_sel, selectable, rng),
+        below_mask=mask,
+    )
 
 
 def _placebo_tsmom(
     rule: br.IndustryTSMOM, bed: bd.Bed, rng: np.random.Generator, cache: dict[Any, Any]
 ) -> sim.Rule:
+    """A07: each industry's real signal (share of positive excess returns) circularly shifted
+    within the active span by one common offset (its on/off spells kept, R27). An industry
+    selectable at t without a shifted value takes one drawn from that row's values."""
     T, N = bed.panel.me_level.shape
     lo, hi = _active_span(bed)
-    key = ("tsmom", rule.name, id(bed))
+    key = ("tsmom", id(rule), id(bed))
     if key not in cache:
-        sigs: list[np.ndarray] = []
-        sels: list[np.ndarray] = []
-        for t in range(lo, hi + 1):
-            s = rule.signal(t, bed)
-            sel = np.flatnonzero(np.isfinite(s))
-            sigs.append(s[sel].copy())
-            sels.append(sel)
-        cache[key] = (sigs, sels)
-    sigs, sels = cache[key]
-    order = rng.permutation(len(sigs))
+        cache[key] = np.vstack([rule.signal(t, bed) for t in range(lo, hi + 1)])
+    real = cache[key]
+    shifted = np.roll(real, circular_offset(np.nan_to_num(real, nan=-1.0), rng), axis=0)
     rf = bed.col["RF"]
     targets = np.zeros((T, N))
     targets[:, rf] = 1.0
-    for i, src_i in enumerate(order):
-        sel = sels[i]
+    for i in range(hi - lo + 1):
+        sel = np.flatnonzero(np.isfinite(real[i]))
         w = np.zeros(N)
-        if len(sel) and len(sigs[src_i]):
-            vals = rng.permutation(sigs[src_i])
-            vals = np.resize(vals, len(sel)) if len(vals) < len(sel) else vals[: len(sel)]
+        if len(sel):
+            vals = shifted[i, sel]
+            pool = shifted[i][np.isfinite(shifted[i])]
+            miss = ~np.isfinite(vals)
+            if miss.any():
+                vals[miss] = rng.choice(pool, int(miss.sum())) if len(pool) else 0.0
             w[sel] = vals / float(len(sel))
         w[rf] += max(0.0, 1.0 - float(w.sum()))
         targets[lo + i] = w
@@ -999,18 +1106,20 @@ def _placebo_tsmom(
     )
 
 
-def _placebo_permuted_timing(
+def _placebo_shifted_timing(
     rule: br.RuleBase, bed: bd.Bed, rng: np.random.Generator, cache: dict[Any, Any]
 ) -> sim.Rule:
+    """A05 / A06 / A09: the real monthly target sequence over the active span, circularly
+    shifted by a random offset (switch count and spell lengths kept, ruling R27)."""
     T, N = bed.panel.me_level.shape
     lo, hi = _active_span(bed)
-    key = ("timing", rule.name, id(bed))
+    key = ("timing", id(rule), id(bed))
     if key not in cache:
         cache[key] = np.vstack([rule.target(t, bed) for t in range(lo, hi + 1)])
     real_w = cache[key]
     targets = np.zeros((T, N))
     targets[:, bed.col["RF"]] = 1.0
-    targets[lo : hi + 1] = real_w[rng.permutation(len(real_w))]
+    targets[lo : hi + 1] = np.roll(real_w, circular_offset(real_w, rng), axis=0)
     return _PermutedTargets(
         name=rule.name,
         universe=rule.universe,
@@ -1020,10 +1129,34 @@ def _placebo_permuted_timing(
     )
 
 
+def _placebo_runup(
+    rule: br.RunupExit, bed: bd.Bed, rng: np.random.Generator, cache: dict[Any, Any]
+) -> sim.Rule:
+    """A18: the real run-up mask over the active span with its industries permuted at random
+    and time circularly shifted: as many industries flagged, with the same spell lengths, as
+    the real rule (ruling R27); the inner rule gets its own placebo."""
+    T, N = bed.panel.me_level.shape
+    lo, hi = _active_span(bed)
+    key = ("runup", id(rule), id(bed))
+    univ = bed.universes[rule.universe]
+    if key not in cache:
+        cache[key] = rule.runup(lo, hi, bed)[:, univ].copy()
+    real = cache[key]
+    perm = real[:, rng.permutation(real.shape[1])]
+    mask = np.zeros((T, N), dtype=bool)
+    mask[lo : hi + 1][:, univ] = np.roll(perm, circular_offset(perm, rng), axis=0)
+    fields = _init_fields(rule)
+    fields["inner"] = make_placebo_rule(rule.inner, bed, rng, cache)
+    return _RandRunupExit(**fields, runup_mask=mask)
+
+
 def make_placebo_rule(
     rule: sim.Rule, bed: bd.Bed, rng: np.random.Generator, cache: dict[Any, Any]
 ) -> sim.Rule:
-    """Wrap `rule` with seeded point-in-time random selection/timing keeping exact mechanics."""
+    """Wrap `rule` in a seeded random procedure with the same mechanics (spec §7, ruling R27):
+    selection rules get `matched_selection` (same count, same replacements a month); timing
+    rules and the A04 / A07 / A18 flags get the real sequence circularly shifted (switch
+    count and spells kept); A17 draws its fixed sleeves at random at t0."""
     T, N = bed.panel.me_level.shape
     if isinstance(rule, br.CoreSatellite):
         return dataclasses.replace(
@@ -1036,43 +1169,23 @@ def make_placebo_rule(
             value=make_placebo_rule(rule.value, bed, rng, cache),  # type: ignore[arg-type]
         )
     if isinstance(rule, br.RunupExit):
-        lo, hi = _active_span(bed)
-        key = ("runup", rule.name, id(bed))
-        univ = bed.universes[rule.universe]
-        if key not in cache:
-            cache[key] = rule.runup(lo, hi, bed)[:, univ].copy()
-        mask = np.zeros((T, N), dtype=bool)
-        mask[lo : hi + 1, univ] = rng.permutation(cache[key].ravel()).reshape(cache[key].shape)
-        inner_p = make_placebo_rule(rule.inner, bed, rng, cache)
-        fields = _init_fields(rule)
-        fields["inner"] = inner_p
-        return _RandRunupExit(**fields, runup_mask=mask)
+        return _placebo_runup(rule, bed, rng, cache)
     if isinstance(rule, br.FaberHedge):
-        return _placebo_faber_hedge(rule, bed, rng, cache, rng.random((T, N)))
-    if isinstance(rule, br.VolScaledMomentum):
-        return _RandVolScaled(**_init_fields(rule), rand_scores=rng.random((T, N)))
-    if isinstance(rule, br.Momentum):
-        return _RandMomentum(**_init_fields(rule), rand_scores=rng.random((T, N)))
-    if isinstance(rule, br.Faber):
-        return _RandFaber(**_init_fields(rule), rand_scores=rng.random((T, N)))
-    if isinstance(rule, br.LowVol):
-        return _RandLowVol(**_init_fields(rule), rand_scores=rng.random((T, N)))
-    if isinstance(rule, br.ShortMomentum):
-        return _RandShortMom(**_init_fields(rule), rand_scores=rng.random((T, N)))
-    if isinstance(rule, br.HighProximity):
-        return _RandHighProx(**_init_fields(rule), rand_scores=rng.random((T, N)))
-    if isinstance(rule, br.Reversal):
-        return _RandReversal(**_init_fields(rule), rand_scores=rng.random((T, N)))
+        return _placebo_faber_hedge(rule, bed, rng, cache)
     if isinstance(rule, br.RepoSleeves):
         return _RandRepoSleeves(
             **_init_fields(rule),
             rand_scores=rng.random((T, N)),
             dip_scores=rng.random((T, N)),
         )
+    for base, matched in _MATCHED:
+        if isinstance(rule, base):
+            real, selectable = _real_selection(rule, bed, cache)
+            return matched(**_init_fields(rule), sel_mask=matched_selection(real, selectable, rng))
     if isinstance(rule, br.IndustryTSMOM):
         return _placebo_tsmom(rule, bed, rng, cache)
     if isinstance(rule, br.DualMomentum | br.TrendOnBenchmark | br.VolManaged):
-        return _placebo_permuted_timing(rule, bed, rng, cache)
+        return _placebo_shifted_timing(rule, bed, rng, cache)
     if isinstance(rule, br.EqualWeight | br.HoldBenchmark):
         return rule
     raise TypeError(f"placebo: unsupported rule type {type(rule).__name__}")
@@ -1106,7 +1219,9 @@ def placebo(
 
     Returns E1 and E2 arrays (length `n`) and medians at m = 60 and 84 against every
     benchmark in `bed.benchmarks` (`B1` and `B` in confirm; `B` in design), with `"B"`
-    surfaced at top level as `E1_60`, `E2_60`, `E1_84`, `E2_84`, `medians`.
+    surfaced at top level as `E1_60`, `E2_60`, `E1_84`, `E2_84`, `medians`; plus each
+    draw's mean annual one-sided turnover (`turnover`, its median `turnover_median`) to set
+    beside the real rule's (ruling R27).
     """
     n_draws = int(n)
     if n_draws < 1:
@@ -1122,9 +1237,11 @@ def placebo(
     }
     cache: dict[Any, Any] = {}
     rng = np.random.default_rng(int(seed))
+    turnover = np.empty(n_draws)
     for i in range(n_draws):
         p_rule = make_placebo_rule(base_rule, bed, rng, cache)
         res_i = sim.simulate(p_rule, bed)
+        turnover[i] = float(np.mean(res_i.turnover))
         for bname, res_b in b_sims.items():
             e0 = endpoints(res_i.wealth[:, m0], res_b.wealth[:, m0])
             e1 = endpoints(res_i.wealth[:, m1], res_b.wealth[:, m1])
@@ -1151,6 +1268,8 @@ def placebo(
         "E2_84": by_bench[primary]["E2_84"],
         "medians": by_bench[primary]["medians"],
         "by_benchmark": by_bench,
+        "turnover": turnover,
+        "turnover_median": float(np.median(turnover)),
     }
 
 

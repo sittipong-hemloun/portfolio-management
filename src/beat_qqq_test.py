@@ -2341,6 +2341,7 @@ def _attach_placebo_row(row: dict[str, Any], plac: Mapping[str, Any], m0: int, m
                 if not (math.isfinite(actual) and math.isfinite(m_val) and actual > m_val):
                     r4_ok = False
     row["R4_pass"] = r4_ok
+    row["placebo_turnover_med"] = float(plac.get("turnover_median", float("nan")))
 
 
 def _null_confirm_extras(row: dict[str, Any], m0: int, m1: int) -> None:
@@ -2357,6 +2358,7 @@ def _null_confirm_extras(row: dict[str, Any], m0: int, m1: int) -> None:
             "R2_dsr": np.nan,
             "R3_pass": False,
             "R4_pass": False,
+            "placebo_turnover_med": np.nan,
         }
     )
     for tag in ("B1", "B2"):
@@ -2774,12 +2776,23 @@ def _sec_confirm_r1_r4_r5(confirm_table: pd.DataFrame, r5: Mapping[str, Any] | N
                 "medE2_60_B2": cand["placebo_med_E2_60_B2"].map(lambda v: _fmt_num(v, 3)),
                 "medE1_84_B2": cand["placebo_med_E1_84_B2"].map(lambda v: _fmt_num(v, 3)),
                 "medE2_84_B2": cand["placebo_med_E2_84_B2"].map(lambda v: _fmt_num(v, 3)),
+                "turn_real(84m)": cand["turnover_mean_84_B2"].map(
+                    lambda v: _fmt_num(v, 1, pct=True, signed=False)
+                ),
+                "turn_plac_med": cand["placebo_turnover_med"].map(
+                    lambda v: _fmt_num(v, 1, pct=True, signed=False)
+                ),
                 "R4_pass": cand["R4_pass"],
             },
             index=cand.index,
         )
         lines += [
             "## R4 — Placebo Medians (Matched Mechanics)",
+            "",
+            "(Ruling R27: a selection placebo holds as many names as the real rule and replaces "
+            "as many each month; timing rules and the A04 / A07 / A18 flags use the real "
+            "sequence circularly shifted (switch count and spell lengths kept). `turn_real` / "
+            "`turn_plac_med`: the real rule's and the placebos' median annual one-sided turnover.)",
             "",
             frame_md(r4_disp, digits=4),
             "",

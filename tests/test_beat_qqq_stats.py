@@ -927,3 +927,156 @@ def test_input_bootstrap_keeps_months_whole():
         )
     assert np.isnan(out_zero["by_benchmark"]["B"][60]["n_eff"])
     assert np.isnan(out_zero["by_benchmark"]["B"][84]["n_eff"])
+
+
+# ---- ruling R27: placebos keep turnover and trigger frequency (findings F1, F3, F4) ------
+
+
+def _circular_runs(x: np.ndarray) -> list[int]:
+    """Sorted spell lengths of a sequence read as a circle (rows = states)."""
+    flat = np.asarray(x).reshape(len(x), -1)
+    n = len(flat)
+    change = [i for i in range(n) if (flat[i] != flat[i - 1]).any()]  # i - 1 wraps at 0
+    if not change:
+        return [n]
+    return sorted((change[(j + 1) % len(change)] - c) % n or n for j, c in enumerate(change))
+
+
+def _linear_switches(x: np.ndarray) -> int:
+    flat = np.asarray(x).reshape(len(x), -1)
+    return int((flat[1:] != flat[:-1]).any(axis=1).sum())
+
+
+def test_matched_selection_keeps_size_and_replacement_count() -> None:
+    """R27: each month the placebo holds as many names as the real rule and replaces as many
+    as it did; a held name that stops being selectable is a forced replacement."""
+    real = np.zeros((6, 6), dtype=bool)
+    real[0, [0, 1]] = True
+    real[1, [0, 1]] = True  # no change
+    real[2, [0, 2]] = True  # one replaced
+    real[3, [3, 4]] = True  # both replaced
+    real[5, [0, 1, 2]] = True  # empty month 4 resets; then a fresh set of 3
+    selectable = np.ones((6, 6), dtype=bool)
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        p = st.matched_selection(real, selectable, rng)
+        assert list(p.sum(axis=1)) == [2, 2, 2, 2, 0, 3]
+        assert (p[1] == p[0]).all()
+        assert int((p[2] & ~p[1]).sum()) == 1 and int((p[3] & ~p[2]).sum()) == 2
+    # A held name no longer selectable leaves even when the real rule replaced nothing.
+    sel2 = np.ones((2, 6), dtype=bool)
+    real2 = np.zeros((2, 6), dtype=bool)
+    real2[:, [0, 1]] = True
+    for seed in range(20):
+        p2 = st.matched_selection(real2, sel2, np.random.default_rng(seed))
+        sel2b = sel2.copy()
+        sel2b[1, np.flatnonzero(p2[0])[0]] = False
+        p3 = st.matched_selection(real2, sel2b, np.random.default_rng(seed))
+        assert int(p3[1].sum()) == 2 and not (p3[1] & ~sel2b[1]).any()
+
+
+def test_selection_placebo_matches_real_replacements_per_rebalance() -> None:
+    """R27 / F1: the A02 placebo replaces at each rebalance exactly as many holdings as the
+    real rule replaced that month, holds as many, picks only selectable names, and still
+    differs from the real picks; its turnover is close to the real rule's (F4)."""
+    import beat_qqq_data as bd
+    import beat_qqq_rules as br
+    import beat_qqq_sim as sim
+
+    kf, cfg = _synthetic_confirm_kf(seed=101)
+    bed = bd.build_confirm_bed(kf, cfg)
+    rule = br.CONFIGS["A02"]
+    cache: dict = {}
+    p_rule = st.make_placebo_rule(rule, bed, np.random.default_rng(11), cache)
+    real, selectable = st._real_selection(rule, bed, cache)
+    plac = p_rule.sel_mask
+    lo, hi = int(bed.starts.min()), int(bed.starts.max()) + H - 1
+    for t in range(lo, hi + 1):
+        assert int(plac[t].sum()) == int(real[t].sum())
+        assert int((plac[t] & ~plac[t - 1]).sum()) == int((real[t] & ~real[t - 1]).sum())
+        assert not (plac[t] & ~selectable[t]).any()
+    assert (plac[lo : hi + 1] != real[lo : hi + 1]).any()
+    real_turn = float(np.mean(sim.simulate(rule, bed).turnover))
+    res = st.placebo("A02", bed, n=6, seed=SEED, cfg=cfg)
+    assert res["turnover"].shape == (6,)
+    assert res["turnover_median"] == pytest.approx(real_turn, rel=0.15)
+
+
+def test_timing_placebo_keeps_switch_count_and_spell_lengths() -> None:
+    """R27 / F1: the A06 placebo is the real on/off sequence circularly shifted within the
+    active span: the same risk-on count, the same linear switch count, the same circular
+    spell lengths, and never a near-zero shift that would replay the signal."""
+    import beat_qqq_data as bd
+    import beat_qqq_rules as br
+
+    kf, cfg = _synthetic_confirm_kf(seed=101)
+    bed = bd.build_confirm_bed(kf, cfg)
+    rule = br.CONFIGS["A06"]
+    lo, hi = int(bed.starts.min()), int(bed.starts.max()) + H - 1
+    real = np.array([rule.target(t, bed) for t in range(lo, hi + 1)])
+    assert _linear_switches(real) > 4
+    rng = np.random.default_rng(7)
+    for _ in range(5):
+        p_rule = st.make_placebo_rule(rule, bed, rng, {})
+        plac = np.array([p_rule.target(t, bed) for t in range(lo, hi + 1)])
+        assert _linear_switches(plac) == _linear_switches(real)
+        assert _circular_runs(plac) == _circular_runs(real)
+        b = bed.col["B"]
+        assert int((plac[:, b] > 0.5).sum()) == int((real[:, b] > 0.5).sum())
+        shift = next(k for k in range(len(real)) if np.array_equal(np.roll(real, k, axis=0), plac))
+        assert min(shift, len(real) - shift) >= st.PLACEBO_MIN_SHIFT
+
+
+def test_runup_placebo_flags_as_many_industries_with_same_spells() -> None:
+    """R27 / F3: the A18 placebo flags exactly as many distinct industries over the active
+    span as the real rule, each with the real spell lengths (industries permuted, time
+    shifted), where the old cell permutation spread hits over more industries."""
+    import dataclasses
+
+    import beat_qqq_data as bd
+    import beat_qqq_rules as br
+
+    kf, cfg = _synthetic_confirm_kf(seed=101)
+    bed = bd.build_confirm_bed(kf, cfg)
+    lo, hi = int(bed.starts.min()), int(bed.starts.max()) + H - 1
+    univ = bed.universes["kf49"]
+    crafted = np.zeros((len(bed.panel.month_ends), len(bed.panel.assets)), dtype=bool)
+    crafted[lo + 10 : lo + 22, univ[0]] = True  # one 12-month run-up spell
+    crafted[lo + 40 : lo + 45, univ[1]] = True  # one 5-month spell
+    crafted[lo + 90 : lo + 93, univ[1]] = True  # and a second, 3 months
+
+    @dataclasses.dataclass(frozen=True, eq=False)
+    class _Crafted(br.RunupExit):
+        def runup(self, lo_: int, t: int, bed_: bd.Bed) -> np.ndarray:
+            return crafted[lo_ : t + 1]
+
+    rule = _Crafted("A18_on_A01", inner=br.ShortMomentum("A01"))
+    real = crafted[lo : hi + 1][:, univ]
+    rng = np.random.default_rng(3)
+    for _ in range(5):
+        p_rule = st.make_placebo_rule(rule, bed, rng, {})
+        plac = p_rule.runup_mask[lo : hi + 1][:, univ]
+        assert int(plac.any(axis=0).sum()) == int(real.any(axis=0).sum()) == 2
+        assert int(plac.sum()) == int(real.sum())
+        runs_p = sorted(r for j in range(plac.shape[1]) for r in _true_runs(plac[:, j]))
+        assert runs_p == [3, 5, 12]  # circular spells: a rotation never changes them
+        assert isinstance(p_rule.inner, st._MatchShortMom)
+
+
+def _true_runs(col: np.ndarray) -> list[int]:
+    """Spell lengths of True in a column read as a circle."""
+    n = len(col)
+    if col.all():
+        return [n]
+    start = int(np.flatnonzero(~col)[0])
+    c = np.roll(col, -start)
+    out, run = [], 0
+    for v in c:
+        if v:
+            run += 1
+        elif run:
+            out.append(run)
+            run = 0
+    if run:
+        out.append(run)
+    return out
