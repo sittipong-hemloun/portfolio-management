@@ -464,9 +464,11 @@ The columns that carry the most information, and why:
        (`09:57:30Z` in its sidecar; `09:57:29Z` in the report header) started from dirty
        trees (`git_dirty = true` in both sidecars). Their cited commits (`bf3465f`,
        `0fbff16`) do not contain that stage's code: the design stage was first committed in
-       `6f946b6` (`2026-12-06T12:11:03+07:00`, 13 s after the run started), the ETF stage in
-       `854a7d7` (`16:59:14+07:00`, about 1 min 44 s after). The working tree at run time
-       was not recorded, so it is not proven identical to those commits. The confirm run
+       `6f946b6` (`2026-12-06T12:11:03+07:00`) and the ETF stage in `854a7d7`
+       (`16:59:14+07:00`). Each run's results were stamped (`generated_utc`, written when it
+       finished computing) 13 s / about 1 min 44 s before that commit; the start times were
+       not recorded, so both runs began from the working tree earlier still. That tree was
+       not recorded, so it is not proven identical to those commits. The confirm run
        (`c1c4a10`) was clean. `analysis/beat_qqq_trials.csv` now has a `git_dirty` column
        (design true, confirm false, etf true); design and ETF now refuse a dirty
        `src/beat_qqq*.py` / `src/kfrench.py` / `config/run.yaml` unless `--exploratory`.
@@ -520,7 +522,9 @@ The columns that carry the most information, and why:
        - Family stats, published → FMP-B:
          - SPA consistent p `1.0000` → `1.0000`
          - StepM rejections `0` → `0` at every block
-         - PBO(S=8) `0.4857` → `0.5000`; PBO(S=16) `0.6764` → `0.6775`
+         - PBO(S=8) `0.4857` → `0.5000`, so under FMP-B the family gate (`PBO >= 0.50`)
+           would trip on PBO as well as SPA; no config was right-signed, so no verdict
+           depends on it. PBO(S=16) `0.6764` → `0.6775`
        - `A00` median W60 `1.6094` → `1.6094`; W84 `2.2415` → `2.2394`.
        - `M` was `248`, against the published `188`: growth_replay now counts 120 arms, and
          the ETF stage's 47 configs are counted. `M` feeds DSR only, which is no design gate.
