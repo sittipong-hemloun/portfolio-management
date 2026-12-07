@@ -46,7 +46,7 @@ Then fill the gaps in §4 from the web and MCP tools, and only then form a view.
 | Whether the change in analysts' ratings ranked fund returns (FMP history) | `make rating-test` → `data/rating_test.md` |
 | 3–7Y 1x ETF replay (`deep_dip_cap`, TWR DD, THB, broken-pillar & DRAM stresses) | `make growth-replay ARGS="--preset multi-pillar --horizons 36 60 84 --stress"` → `data/growth_replay*.md` |
 | 6-month Multi-Pillar health & two-tier Kill-Switch diagnostic (`OK`/`YELLOW`/`RED`) | `make pillar-check` → `data/pillar_check.md` (`PILLARS="SMH=40,DRAM=20,VGT=25,CIBR=15"`) |
-| Whether any point-in-time 1x portfolio procedure beat QQQ (Part A design, 1985–2026 KF49/KF10) | `make beat-qqq-test ARGS="--stage design"` → `data/beat_qqq_test_design.md` |
+| Whether any point-in-time 1x portfolio procedure beat QQQ (Part A design, 1985–2026 KF49/KF10) | `make beat-qqq-test ARGS="--stage design"` → `data/beat_qqq_test_design.md` (refuses on a dirty lock tree unless `--exploratory`; results and the 2026-12-07 erratum in §3b) |
 | Sealed confirmation of carried procedures on 1932–1984 KF data (run once per spec lock) | `make beat-qqq-test ARGS="--stage confirm"` → `data/beat_qqq_test_confirm.md` |
 | Part B ETF translation (U1 SPDRs R6 gate, U2 ETFs, descriptive H1–H4 & DRAM/THB/abandonment stresses) | `make beat-qqq-test ARGS="--stage etf"` → `data/beat_qqq_test_etf.md` |
 | Beat-QQQ Research Lab: Leaderboard & Graveyard of all tested ideas (`M` trials) | `make idea-board` (reads `experiments/ledger.csv`) |
@@ -383,30 +383,40 @@ The columns that carry the most information, and why:
   test (`docs/superpowers/specs/2026-12-05-beat-qqq-procedure-test-design.md`,
   `SPEC_BLOB_SHA = 4cd45c6649d8c004a0f83e3ed1e5ac910044b935`, `seed = 20261205`,
   `M = 188`, Ken French vintage `2026-12-05`) asking whether any of 43 pre-registered
-  point-in-time 1x portfolio procedures (`A01`–`A18` + variants) raises both median
-  wealth (`E1 > 0`) and beat-rate (`E2 > 0`) against `QQQ` (`20:80` lump+monthly DCA,
-  `m=60` and `m=84`, plus flexible Yr 5–7 exit). Never ranks today's funds or outputs
-  target weights. First run (**2026-12-06**):
+  point-in-time 1x portfolio configurations (18 families `A01`–`A18` + variants) raises
+  both median wealth and the chance of beating `QQQ` (`20:80` lump+monthly DCA, `m=60` and
+  `m=84`, plus flexible Yr 5–7 exit). **`E1`** = ln(median W_k) − ln(median W_QQQ);
+  **`E2`** = P(W_k > W_QQQ) − 0.5, so `E2 = +0.129` is a ~62.9% beat rate and
+  `E2 = -0.500` a 0% one (a tie never counts as a beat). Never ranks today's funds or
+  outputs target weights. First run (**2026-12-06**) — **read the 2026-12-07 erratum at
+  the end of this entry before quoting it**:
   - **`--stage design`** (`2026-12-06T05:10:50Z`, `git_sha = bf3465f`, `407` common
     84m-complete cohorts `1985-11..2019-09`, outcomes through `2026-09`): verdict
     **`CARRY=0, UNPROVEN=0, FAIL=43, REF=1`** (`A00`). Not one of the 43 procedures had
     `E1 > 0` or `E2 > 0` at either `m=60` or `m=84`. Family stats: `SPA consistent p =
     1.0000`, `StepM rejected = 0`, `PBO(S=8) = 0.4857` (`S=16`: `0.6764`). Approximate
     `n_eff`: `9.7–17.9` (median `11.6`) at `m=60`, `9.2–16.1` (median `10.2`) at `m=84`.
-    Closest procedures (all `FAIL`): `A13_v1` (`E1_60 = -0.024`, `E2_60 = -0.257`,
-    `E1_84 = -0.039`, `E2_84 = -0.281`, `n_eff = 11.8 / 9.9`), `A03_v2` (`E1_60 = -0.050`,
-    `E2_60 = -0.048`, `E1_84 = -0.144`, `E2_84 = -0.050`, `n_eff = 17.9 / 16.1`), `A06_v1`
-    (`E1_60 = -0.084`, `E2_60 = -0.338`, `n_eff = 14.0 / 10.9`). Point-in-time repo
+    Top-3 by `min(t_C60, t_C84)` (the report's order; all `FAIL`): `A06_v1`
+    (`E1_60 = -0.084`, `E2_60 = -0.338`, `n_eff = 14.0 / 10.9`), `A03_v2` (`E1_60 = -0.050`,
+    `E2_60 = -0.048`, `E1_84 = -0.144`, `E2_84 = -0.050`, `n_eff = 17.9 / 16.1`), `A13_v1`
+    (`E1_60 = -0.024`, `E2_60 = -0.257`, `E1_84 = -0.039`, `E2_84 = -0.281`,
+    `n_eff = 11.8 / 9.9`). By `E2`, `A06_v1` was among the farthest from `QQQ`. Point-in-time repo
     analog `A17_i..iii` failed sharply (`E1_60 = -0.159..-0.157`, `E2_60 = -0.249..-0.254`,
     `E1_84 = -0.357..-0.383`, `n_eff = 13.7–14.2 / 13.5–13.8`, `min_t = -2.29..-2.31`).
   - **`--stage confirm`** (`2026-12-06T05:43:59Z`, `git_sha = c1c4a10`, `rerun = False`):
-    `carried = NONE` → **`confirm_data_touched = False`** (sealed `1932–1984` data
-    completely preserved). Final Part A verdicts: **`43 FAIL, 0 PASS, 0 UNPROVEN`**.
+    `carried = NONE` → **`confirm_data_touched = False`**: no portfolio or benchmark
+    outcome for a `1932–1984` start was computed. The design stage's data gate and signal
+    lookbacks did read that period's raw returns, as the spec allows (its report prints a
+    few raw-data facts from it). Final Part A verdicts: **`43 FAIL, 0 PASS, 0 UNPROVEN`**.
   - **`--stage etf`** (`2026-12-06T09:57:29Z`, `git_sha = 0fbff16`, `15 bp/side`,
     `B = QQQ`):
     - `U1` (11 Select Sector SPDRs, `237` cohorts `2000-04..2019-12`) and `U2` (25
-      Industry ETFs, descriptive only, `237` cohorts): all 43 point-in-time procedures
-      again posted negative `E1` and `E2` at both `m=60` and `m=84` (best `U1` `E1_60`:
+      Industry ETFs, descriptive only, `237` cohorts): all 43 configurations again posted
+      negative `E1` and `E2` at both `m=60` and `m=84`. Caveats: `A11_v1` holds 100% T-bills
+      on U1/U2 (no industry market caps), so its rows are cash, not the procedure; nine
+      60-month-lookback configs and `A09` measured cash or `QQQ` itself in many early
+      cohorts (erratum item 5); U1/U2 are survivor-built from Yahoo (U1 median 9 eligible
+      funds, U2 as few as 2) (best `U1` `E1_60`:
       `A13 -0.024 / E2_60 -0.323`, `n_eff 11.3`; best `U2` `E1_60`: `A13_v1 -0.016 /
       E2_60 -0.297`, `n_eff 9.0`). R6 had `0` provisional PASS configs (`final_pass =
       NONE`).
@@ -419,7 +429,8 @@ The columns that carry the most information, and why:
         +0.500]`, `n_eff 6.7`; `twrDD_min -76.9%`. Turns negative at `equal drag_-3pct`
         (`E1_60 -0.057`), `kr_45_45_10 base_with_swap` (`E1_60 -0.010`), THB cash flows
         (`E1_60_THB -0.030`), `closure_to_SMH_1m_cash` (`E1_60 -0.156`), and behavioral
-        abandonment (`87.1%` trigger rate, `ab_E1_60 -0.183`, `ab_E2_60 -0.337`).
+        abandonment (trigger rate `78.7%` by `m=60` (140/178) / `87.1%` by `m=84` (155/178);
+        `ab_E1_60 -0.183`, `ab_E2_60 -0.337`).
       - `H2` (`35 SMH / 30 MEM / 20 VGT / 15 IGV`, `deep_dip`): `m=60` `E1 +0.109 [-0.100,
         +0.499]`, `E2 +0.343 [-0.185, +0.472]`, `n_eff 7.6`; `m=84` `E1 +0.158 [-0.151,
         +0.822]`, `E2 +0.354 [-0.236, +0.500]`, `n_eff 4.2`; `twrDD_min -63.4%`;
@@ -427,17 +438,78 @@ The columns that carry the most information, and why:
       - `H3` (`40 SMH / 20 MEM / 25 VGT / 15 IGV`, `deep_dip`): `m=60` `E1 +0.105 [-0.092,
         +0.444]`, `E2 +0.331 [-0.186, +0.478]`, `n_eff 7.2`; `m=84` `E1 +0.162 [-0.140,
         +0.743]`, `E2 +0.354 [-0.247, +0.500]`, `n_eff 4.1`; `twrDD_min -62.4%`;
-        abandonment `22.5%` (`0/120` in 2010s); only named hypothesis staying positive on
-        both `E1` and `E2` at `equal drag_-8pct` (`+0.024 / +0.011`) and under
-        `closure_to_SMH_1m_cash` on both proxies.
+        abandonment `22.5%` (`0/120` in 2010s); the only named hypothesis positive on both
+        `E1` and `E2` at `equal drag_-8pct` (`+0.024 / +0.011` at `m=60`; `+0.033 / +0.112`
+        at `m=84`) and, **at `m=60` only**, under `closure_to_SMH_1m_cash` on both proxies
+        (`+0.009 / +0.045` equal, `+0.015 / +0.034` kr_45_45_10). At `m=84` `H2` and `H4`
+        are positive on both proxies under closure too (`H2 +0.066 / +0.129`,
+        `+0.024 / +0.096`; `H4 +0.091 / +0.140`, `+0.052 / +0.090`), so the 7-year data do
+        not single `H3` out (descriptive; hindsight-chosen mixes).
       - `H4` (`60 SMH / 40 MEM`, `band_5pp`): `m=60` `E1 +0.103 [-0.155, +0.541]`, `E2
         +0.236 [-0.202, +0.472]`, `n_eff 6.6`; `m=84` `E1 +0.171 [-0.207, +0.815]`, `E2
         +0.281 [-0.259, +0.500]`, `n_eff 4.1`; `twrDD_min -66.1%`; negative in `2000s`
         (`E1_60 -0.044`).
-      - Every `H1`–`H4` 90% CI crosses zero (`p_C60_worst = 0.29–0.56`), and
-        leave-one-sleeve-out by decade shows `2000s` outperformance of `H2`/`H3`/`H4`
-        depended entirely on the surviving 3-maker `MEM` basket (dropping `MEM` turns
-        2000s `E1_60` to `-0.119 / -0.121 / -0.190` and `E2_60` to `-0.500`).
+      - Every `H1`–`H4` 90% CI crosses zero (`p_C60_worst = 0.29–0.56`,
+        `p_C84_worst = 0.11–0.18`; the smallest single-block p is `0.046`, `H3` at `m=84`
+        with 60-month blocks — basic bootstrap, liberal at single-block level, see erratum
+        item 4). Leave-one-sleeve-out by decade: the `2000s` outperformance of `H2` and
+        `H3` depended entirely on the surviving 3-maker `MEM` basket (dropping it:
+        `E1_60 -0.119 / -0.121`, `E2_60 -0.500`); `H4` already trailed `QQQ` in the
+        `2000s` (`E1_60 -0.044`) and fell further without `MEM` (`-0.190`).
+      - All 41 / 40 / 41 `H2` / `H3` / `H4` abandonments fell in the 58 cohorts that started
+        in the `2000s` (about 70% of that decade), where abandonment turned `E1_60` negative
+        (`-0.099 / -0.093 / -0.092`); `0/120` in the 2010s.
+  - **Erratum (2026-12-07, final-review fix wave, branch `fix/beat-qqq-final-review`).**
+    1. *Provenance.* The design run (`2026-12-06T05:10:50Z`) and the ETF run
+       (`09:57:30Z` in its sidecar; `09:57:29Z` in the report header) started from dirty
+       trees (`git_dirty = true` in both sidecars). Their cited commits (`bf3465f`,
+       `0fbff16`) do not contain that stage's code: the design stage was first committed in
+       `6f946b6` (`2026-12-06T12:11:03+07:00`, 13 s after the run started), the ETF stage in
+       `854a7d7` (`16:59:14+07:00`, about 1 min 44 s after). The working tree at run time
+       was not recorded, so it is not proven identical to those commits. The confirm run
+       (`c1c4a10`) was clean. `analysis/beat_qqq_trials.csv` now has a `git_dirty` column
+       (design true, confirm false, etf true); design and ETF now refuse a dirty
+       `src/beat_qqq*.py` / `src/kfrench.py` / `config/run.yaml` unless `--exploratory`.
+    2. *Data gate under ruling R26 (GATE-1).* The corrected QQQ-vs-FMP rule checks every
+       pair of consecutive common months. Re-run on the published inputs (KF sha256
+       identical; the pre-fix check reproduces the design meta line exactly), the gate
+       **ABORTS** at the `2000-07/2000-08` pair: 2-month gap `56.2bp`, each month alone
+       under 50bp (`-31.9bp`, `-20.8bp`). Max over all pairs `82.0bp` (`1999-10/1999-11`,
+       a breach month that nets with `1999-12` to `1.2bp`). **Owner decision pending.**
+    3. *Spec v2's "measured" figures vs the committed gate (GATE-3).* Spec §1 quotes
+       `0.55% > 0.25pp`, `19/57,265 = 0.033% > 2.0pp`, max `9.50pp` (`1990-01 Toys`), and
+       QQQ `333` months, median `0.36bp`, `1999-11/12` net 2-month `0.07pp`. The committed
+       gate printed, on the run: `54859` industry-months, share > 25bp `0.57%`, share >
+       200bp `0.035%` (19 industry-months), max `950.5bp`; QQQ `332` common months, median
+       `0.36bp`, max 1m `83.2bp`, max 2m `1.2bp` (compounded). Both are stated here; the
+       spec is not edited.
+    4. *Bootstrap size (D1).* Every p-value above comes from a basic, recentred stationary
+       bootstrap. Its measured null size at nominal 5% (T ≈ 490) is ~6.5–9% per single
+       block and ~5.5% under the every-block rule used for decisions.
+    5. *ETF lookback (ETF-1/2).* Every series in that run's ETF bed started at QQQ's first
+       day (1999-03-10). At each rule's own lookback, at the cohort's t0, on U1 (237
+       cohorts):
+       - `A15`, `A15_v1`, `A15_v2`, `A16` and `A16_v1` (value sleeve), `A17_i/ii/iii` and
+         `A18_on_A17_ii` had no selectable SPDR in 48/237 cohorts (20.3%; 60-month
+         lookback). `A17` and `A18_on_A17_ii` hold 100% T-bills for the whole window in
+         those cohorts.
+       - `A11` had none in 12/237 (5.1%).
+       - `A11_v1` had none in 237/237: it needs `panel.size`, so it is not translatable;
+         R6 is now `N/A` for it.
+       - `A09` had under 120 months of QQQ history at 45.6% of t0s. It held 100% B for the
+         whole window in 20.7% (`m=60`) / 10.5% (`m=84`) of cohorts. That is an exact tie
+         with `A00`, and a tie never counts as a beat.
+       - Every other selecting config had 9–11 eligible SPDRs at t0 (U2: 2–24). The
+         report's "9/9/11" counts are at lookback 0.
+       - U2 shares were the same (20.3%, 5.1%).
+       - The fixed bed keeps each ETF's history from its own listing. On it these become
+         45/237 (19.0%) and 9/237 (3.8%), with cohort sets unchanged (237 U1, 178 named).
+       Counts come from a data-only script on the bed as built then; no simulation was run.
+    6. *Wording corrected in place above:* E1/E2 defined; "procedure families" →
+       configurations; top-3 metric named; sealed-data wording limited to what
+       `confirm_data_touched = False` guarantees; H3's closure claim limited to `m=60`; the
+       leave-one-sleeve-out sentence no longer credits `H4`; both p ranges quoted; H1's
+       trigger rate given per horizon; abandonment caveat added.
 - **`make rule-replay`** → `data/rule_replay.md`. The trend gate alone (close above
   SMA200, no fresh death cross), decided weekly, traded one bar later, 5 bp a switch,
   cash at 0%. On 2026-11-13, 60 funds with 5+ years:

@@ -235,9 +235,13 @@ parts that are not obvious from the code:
   `docs/superpowers/specs/2026-12-05-beat-qqq-procedure-test-design.md` (`SPEC_BLOB_SHA =
   4cd45c6649d8c004a0f83e3ed1e5ac910044b935`); trial log in `analysis/beat_qqq_trials.csv`.
   Reports facts and PASS/FAIL/UNPROVEN verdicts only — **never ranks today's funds or
-  produces target weights**, and never tunes parameters to results. First run (2026-12-06):
-  **43 FAIL, 0 PASS, 0 UNPROVEN** (`SPA consistent p = 1.0000`, `CARRY = 0`, sealed
-  `1932–1984` confirm untouched); numbers in `docs/AI_PLAYBOOK.md` §1 and §3c.
+  produces target weights**, and never tunes parameters to results. Design and ETF refuse a
+  dirty `src/beat_qqq*.py` / `src/kfrench.py` / `config/run.yaml` unless `--exploratory`
+  (labelled in report and ledger, never written over the published outputs). First run
+  (2026-12-06): **43 FAIL, 0 PASS, 0 UNPROVEN** (`SPA consistent p = 1.0000`, `CARRY = 0`;
+  no `1932–1984` outcome computed). Under ruling R26 the corrected data gate aborts on that
+  run's inputs (owner decision pending); numbers and the 2026-12-07 erratum (provenance,
+  gate, bootstrap size, ETF lookback) in `docs/AI_PLAYBOOK.md` §3b.
 - `src/fmp.py` is the one FMP REST client (owner, 2026-12-03): key in an `apikey` header,
   answers cached in `data/.cache/fmp/`, a 402 kept 30 days and never retried, foreign
   listings skipped (never looked up by root: AIR.PA is Airbus, AIR is AAR). It feeds two

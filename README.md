@@ -70,7 +70,7 @@ the analyst's / Claude's job, done from the tables the code produces.
 | `src/kfrench.py` | point-in-time Ken French Data Library zip downloader + CSV parser (10/49 industries, 6 Size×B/M, F-F factors, daily/monthly/ex-div/firms/size, SHA-256 vintage pinning) |
 | `src/beat_qqq_data.py` | data gate, QQQ/NDX/IXIC benchmark splice, and daily/monthly return panels for `make beat-qqq-test` (Part A Ken French design/confirm beds, Part B U1/U2/named ETF beds + MEM/DRAM proxies + FRED DEXTHUS) |
 | `src/beat_qqq_sim.py` | daily mark-to-market lump+monthly DCA simulator (`20:80` / `50:50`, fixed `m=60`/`84` and flexible Yr 5–7 exit), path pain metrics, closure, contribution shock, THB, and abandonment engines |
-| `src/beat_qqq_rules.py` | 43 pre-registered point-in-time portfolio procedure families (`A01`–`A18` + variants) plus `A00` QQQ reference and descriptive Part B named hypotheses `H1`–`H4` |
+| `src/beat_qqq_rules.py` | 43 pre-registered point-in-time portfolio procedure configs (18 families `A01`–`A18` plus variants) plus `A00` QQQ reference and descriptive Part B named hypotheses `H1`–`H4` |
 | `src/beat_qqq_stats.py` | block-bootstrap inference (`pw`/`12`/`24`/`60m`), White/Hansen SPA, Romano-Wolf StepM, CSCV PBO, Deflated Sharpe Ratio, HAC cross-checks, circular cohort-block & whole-month input bootstrap, placebo, and effective sample size (`n_eff`) |
 | `src/beat_qqq_test.py` | `make beat-qqq-test`: locked 3-stage procedure test (`--stage design\|confirm\|etf`) against QQQ → `data/beat_qqq_test_<stage>.{md,csv}` + `analysis/beat_qqq_trials.csv`. Never ranks today's funds or emits target weights |
 | `src/openfigi.py` | CUSIP → US ticker through OpenFIGI's free mapping API, cached; what turns a filing's holdings into symbols |
