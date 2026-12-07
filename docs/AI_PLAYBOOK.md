@@ -388,8 +388,12 @@ The columns that carry the most information, and why:
   `m=84`, plus flexible Yr 5–7 exit). **`E1`** = ln(median W_k) − ln(median W_QQQ);
   **`E2`** = P(W_k > W_QQQ) − 0.5, so `E2 = +0.129` is a ~62.9% beat rate and
   `E2 = -0.500` a 0% one (a tie never counts as a beat). Never ranks today's funds or
-  outputs target weights. First run (**2026-12-06**) — **read the 2026-12-07 erratum at
-  the end of this entry before quoting it**:
+  outputs target weights. Benchmark caveat: Part A's `QQQ` is the adjusted `QQQ` close only
+  from `1999-03-10`; before that it is a proxy, `^NDX` price return + an assumed `1.0%/yr`
+  yield − `0.20%/yr` ER (sensitivity rows at `0%` and `2%`), and design-stage signals before
+  `1985-10` use `^IXIC`. In the sealed confirm stage the benchmarks are Ken French's VW
+  market (`B1`) and large-growth `BIG LoBM` (`B2`), not QQQ. First run (**2026-12-06**) —
+  **read the 2026-12-07 erratum at the end of this entry before quoting it**:
   - **`--stage design`** (`2026-12-06T05:10:50Z`, `git_sha = bf3465f`, `407` common
     84m-complete cohorts `1985-11..2019-09`, outcomes through `2026-09`): verdict
     **`CARRY=0, UNPROVEN=0, FAIL=43, REF=1`** (`A00`). Not one of the 43 procedures had
@@ -477,7 +481,13 @@ The columns that carry the most information, and why:
        identical; the pre-fix check reproduces the design meta line exactly), the gate
        **ABORTS** at the `2000-07/2000-08` pair: 2-month gap `56.2bp`, each month alone
        under 50bp (`-31.9bp`, `-20.8bp`). Max over all pairs `82.0bp` (`1999-10/1999-11`,
-       a breach month that nets with `1999-12` to `1.2bp`). **Owner decision pending.**
+       a breach month that nets with `1999-12` to `1.2bp`). **Resolved (ruling R30,
+       2026-12-07):** the gap is a vendor disagreement in the fractional-price era (raw
+       closes differ, e.g. 2000-06-30 Yahoo `93.4375` vs FMP `93.19`; against `^NDX` both
+       vendors' QQQ deviate ~60–70bp/month in 1999–2000, mean |gap| 62.9bp Yahoo vs 71.3bp
+       FMP, neither clearly closer), not a parser
+       bug. The owner chose the vendor-swap check in item 6, which changes no verdict, so
+       the published **43 FAIL** stands with this abort on record.
     3. *Spec v2's "measured" figures vs the committed gate (GATE-3).* Spec §1 quotes
        `0.55% > 0.25pp`, `19/57,265 = 0.033% > 2.0pp`, max `9.50pp` (`1990-01 Toys`), and
        QQQ `333` months, median `0.36bp`, `1999-11/12` net 2-month `0.07pp`. The committed

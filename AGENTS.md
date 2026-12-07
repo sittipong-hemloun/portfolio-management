@@ -240,7 +240,8 @@ parts that are not obvious from the code:
   (labelled in report and ledger, never written over the published outputs). First run
   (2026-12-06): **43 FAIL, 0 PASS, 0 UNPROVEN** (`SPA consistent p = 1.0000`, `CARRY = 0`;
   no `1932–1984` outcome computed). Under ruling R26 the corrected data gate aborts on that
-  run's inputs (owner decision pending); numbers and the 2026-12-07 erratum (provenance,
+  run's inputs (a 0.56pp Yahoo-vs-FMP QQQ gap in 2000; an FMP-as-benchmark exploratory rerun
+  changed no verdict, so 43 FAIL stands, ruling R30); numbers and the 2026-12-07 erratum (provenance,
   gate, bootstrap size, ETF lookback) in `docs/AI_PLAYBOOK.md` §3b.
 - `src/fmp.py` is the one FMP REST client (owner, 2026-12-03): key in an `apikey` header,
   answers cached in `data/.cache/fmp/`, a 402 kept 30 days and never retried, foreign
