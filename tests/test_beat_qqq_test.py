@@ -251,9 +251,11 @@ def test_append_trial_writes_row(tmp_path: Path) -> None:
         spec_sha=bt.SPEC_BLOB_SHA,
         git_sha="def5678",
         rerun=True,
+        git_dirty=True,
     )
     with ledger.open(newline="") as f:
         rows = list(csv.DictReader(f))
+    assert rows[0]["git_dirty"] == "" and rows[1]["git_dirty"] == "true"
     assert len(rows) == 2
     assert list(rows[0].keys()) == list(bt.TRIALS_COLUMNS)
     assert rows[0]["stage"] == "design"
@@ -266,6 +268,29 @@ def test_append_trial_writes_row(tmp_path: Path) -> None:
     assert rows[1]["stage"] == "confirm"
     assert rows[1]["rerun"] == "true"
     assert rows[1]["notes"] == ""
+
+    # A ledger in the old 7-column layout is refused, never appended out of line.
+    old = tmp_path / "old.csv"
+    old.write_text("run_utc,stage,configs,spec_sha,git_sha,rerun,notes\n")
+    with pytest.raises(RuntimeError, match="migrate"):
+        bt.append_trial(
+            old, stage="etf", configs=1, spec_sha="s", git_sha="g", rerun=False, git_dirty=False
+        )
+
+
+def test_real_trial_ledger_has_current_header_and_backfilled_dirty_flags() -> None:
+    """The tracked ledger was migrated to TRIALS_COLUMNS; the three 2026-12-06 rows carry
+    their sidecars' git_dirty (design true, confirm false, etf true)."""
+    with bt.TRIALS_PATH.open(newline="") as f:
+        reader = csv.DictReader(f)
+        assert tuple(reader.fieldnames or ()) == bt.TRIALS_COLUMNS
+        rows = list(reader)
+    first = {(r["stage"], r["run_utc"]): r["git_dirty"] for r in rows[:3]}
+    assert first == {
+        ("design", "2026-12-06T05:10:50+00:00"): "true",
+        ("confirm", "2026-12-06T05:43:59+00:00"): "false",
+        ("etf", "2026-12-06T09:57:30+00:00"): "true",
+    }
 
 
 # ---- end-to-end synthetic design stage, report, flex, sensitivities & JSON -------------
@@ -320,6 +345,38 @@ def test_report_md_has_read_first_and_sha_sections(tmp_path: Path) -> None:
     assert stem.with_suffix(".csv.meta.json").exists()
     assert carried_path.exists()
     assert trials_path.exists()
+
+    assert "git_dirty = " in md and "[EXPLORATORY RUN]" not in md
+
+    # An exploratory run is labelled in the report, the sidecar and the ledger row, and
+    # writes no carried JSON (it can never feed the sealed confirmation).
+    ex_meta = {**res["meta"], "exploratory": True, "lock_problems": ["uncommitted changes: x"]}
+    ex_md = bt.format_design_report(
+        res["table"],
+        res["family"],
+        res["carried"],
+        res["supp_60"],
+        res["flex"],
+        res["sensitivities"],
+        res["r3"],
+        ex_meta,
+        CFG,
+    )
+    assert "[EXPLORATORY RUN]" in ex_md and "uncommitted changes: x" in ex_md
+    ex_carried = tmp_path / "ex_carried.json"
+    ex_trials = tmp_path / "ex_trials.csv"
+    bt.write_design_outputs(
+        {**res, "meta": ex_meta, "report_md": ex_md},
+        stem=tmp_path / "ex_design",
+        carried_path=ex_carried,
+        trials_path=ex_trials,
+    )
+    assert not ex_carried.exists()
+    with ex_trials.open(newline="") as f:
+        ex_row = next(csv.DictReader(f))
+    assert ex_row["notes"].startswith("EXPLORATORY; ")
+    want_dirty = res["meta"]["git_dirty"]
+    assert ex_row["git_dirty"] == ("" if want_dirty is None else bt._dirty_txt(want_dirty))
 
     payload = json.loads(carried_path.read_text())
     assert payload["spec_sha"] == bt.SPEC_BLOB_SHA
@@ -500,15 +557,40 @@ def test_cli_etf_end_to_end_with_mocked_inputs(
     monkeypatch.setattr(bt, "run_etf", _fast_etf)
     monkeypatch.setattr(bt, "TRIALS_PATH", tmp_path / "trials.csv")
     monkeypatch.setattr(bt, "ETF_JSON_PATH", tmp_path / "beat_qqq_etf.json")
+    guard_calls: list[tuple[str, bool]] = []
+
+    def _guard(stage: str, *, exploratory: bool, **kw: object) -> list[str]:
+        guard_calls.append((stage, exploratory))
+        return ["uncommitted changes: config/run.yaml"] if exploratory else []
+
+    monkeypatch.setattr(bt, "stage_guard", _guard)
     stem = tmp_path / "beat_qqq_test_etf"
     bt.main(["--stage", "etf", "--stem", str(stem)])
+    assert guard_calls == [("etf", False)]
     assert stem.with_suffix(".md").exists()
     assert stem.with_suffix(".csv").exists()
     assert stem.with_suffix(".csv.meta.json").exists()
     assert (tmp_path / "beat_qqq_etf.json").exists()
+    md = stem.with_suffix(".md").read_text()
+    assert "git_dirty = " in md and "EXPLORATORY RUN" not in md
     with (tmp_path / "trials.csv").open(newline="") as f:
         t_rows = list(csv.DictReader(f))
     assert len(t_rows) == 1 and t_rows[0]["stage"] == "etf"
+    assert t_rows[0]["git_dirty"] in ("true", "false")
+
+    # --exploratory: labelled report, sidecar and ledger row; no hand-off JSON written.
+    (tmp_path / "beat_qqq_etf.json").unlink()
+    ex_stem = tmp_path / "beat_qqq_test_etf_exploratory"
+    bt.main(["--stage", "etf", "--stem", str(ex_stem), "--exploratory"])
+    assert guard_calls[-1] == ("etf", True)
+    ex_md = ex_stem.with_suffix(".md").read_text()
+    assert "[EXPLORATORY RUN]" in ex_md and "config/run.yaml" in ex_md
+    assert "exploratory = true" in ex_md
+    assert not (tmp_path / "beat_qqq_etf.json").exists()
+    assert json.loads(ex_stem.with_suffix(".csv.meta.json").read_text())["exploratory"] is True
+    with (tmp_path / "trials.csv").open(newline="") as f:
+        t_rows = list(csv.DictReader(f))
+    assert len(t_rows) == 2 and t_rows[1]["notes"].startswith("EXPLORATORY; ")
 
 
 def test_supplementary_m60_matches_full_horizon_60_sim() -> None:
@@ -703,6 +785,9 @@ def _init_tmp_git_repo(tmp_path: Path, *, spec_text: str = "locked spec v2\n") -
     spec = repo / "spec.md"
     spec.write_text(spec_text)
     (repo / "src" / "beat_qqq_rules.py").write_text("# clean\n")
+    (repo / "src" / "kfrench.py").write_text("# parser\n")
+    (repo / "config").mkdir()
+    (repo / "config" / "run.yaml").write_text("beat_qqq_test: {}\n")
     (repo / "README.md").write_text("# readme\n")
     env = {
         "GIT_AUTHOR_NAME": "Test",
@@ -827,6 +912,91 @@ def test_confirm_refuses_on_dirty_src(tmp_path: Path) -> None:
         bt.check_spec_lock(spec, repo_root=repo, expected_sha=sha)
 
 
+def test_confirm_lock_covers_run_yaml_and_kfrench(tmp_path: Path) -> None:
+    """LOCK-1: the locked confirm criteria live in config/run.yaml and the parser in
+    src/kfrench.py, so uncommitted edits to either refuse the confirm lock too."""
+    repo, sha = _init_tmp_git_repo(tmp_path)
+    spec = repo / "spec.md"
+    for rel in ("config/run.yaml", "src/kfrench.py"):
+        f = repo / rel
+        clean = f.read_text()
+        f.write_text(clean + "# edit\n")
+        with pytest.raises(RuntimeError, match="uncommitted"):
+            bt.check_spec_lock(spec, repo_root=repo, expected_sha=sha)
+        f.write_text(clean)
+    bt.check_spec_lock(spec, repo_root=repo, expected_sha=sha)
+
+
+def test_stage_guard_refuses_dirty_or_unlocked_tree_unless_exploratory(tmp_path: Path) -> None:
+    """SEAL-1: design and ETF refuse on uncommitted stage code / parser / run.yaml or a spec
+    that does not hash to the lock, unless --exploratory, which returns the problems so the
+    run is labelled."""
+    repo, sha = _init_tmp_git_repo(tmp_path)
+    spec = repo / "spec.md"
+    kw = {"spec_path": spec, "repo_root": repo, "expected_sha": sha}
+    assert bt.stage_guard("design", exploratory=False, **kw) == []
+    (repo / "README.md").write_text("# unrelated edit\n")
+    assert bt.stage_guard("etf", exploratory=False, **kw) == []
+    (repo / "config" / "run.yaml").write_text("beat_qqq_test: {alpha: 0.10}\n")
+    with pytest.raises(RuntimeError, match="--stage design refuses.*config/run.yaml"):
+        bt.stage_guard("design", exploratory=False, **kw)
+    probs = bt.stage_guard("etf", exploratory=True, **kw)
+    assert probs == ["uncommitted changes: config/run.yaml"]
+    spec.write_text("edited spec\n")
+    with pytest.raises(RuntimeError, match="spec lock mismatch"):
+        bt.stage_guard("etf", exploratory=False, **kw)
+    assert len(bt.stage_guard("design", exploratory=True, **kw)) == 2
+
+
+def test_confirm_refuses_download_and_exploratory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEAL-3: --download with confirm refuses before anything is downloaded; --exploratory
+    never applies to the sealed stage."""
+
+    def _no_download(*a: object, **k: object) -> Path:
+        raise AssertionError("confirm must never download a vintage")
+
+    monkeypatch.setattr(kfrench, "download", _no_download)
+    with pytest.raises(RuntimeError, match="--download is not allowed"):
+        bt.execute_confirm(CFG, download=True, carried_path=tmp_path / "none.json")
+    for flag in ("--download", "--exploratory"):
+        with pytest.raises(SystemExit):
+            bt.main(["--stage", "confirm", flag])
+
+
+def test_confirm_hashes_loaded_vintage_even_with_sha_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEAL-3: with `kf_shas_override` and carried configs but no `kf_override`, the vintage
+    actually loaded is hashed against the design's kf_shas and refused on a mismatch."""
+    repo, sha = _init_tmp_git_repo(tmp_path)
+    fake_shas = {"49_Industry_Portfolios_CSV.zip": "a" * 64}
+    carried_path = tmp_path / "beat_qqq_carried.json"
+    _make_carried_json(carried_path, carried=["A02"], kf_shas=fake_shas, spec_sha=sha)
+    vdir = tmp_path / "kf" / "2026-12-07"
+    vdir.mkdir(parents=True)
+    monkeypatch.setattr(kfrench, "latest_vintage", lambda *a, **k: vdir)
+    monkeypatch.setattr(kfrench, "sha256s", lambda d: {"49_Industry_Portfolios_CSV.zip": "f" * 64})
+
+    def _no_load(*a: object, **k: object) -> None:
+        raise AssertionError("a vintage with other hashes must not be loaded")
+
+    monkeypatch.setattr(kfrench, "load", _no_load)
+    with pytest.raises(RuntimeError, match="sha256 differs"):
+        bt.execute_confirm(
+            CFG,
+            spec_path=repo / "spec.md",
+            repo_root=repo,
+            expected_spec_sha=sha,
+            carried_path=carried_path,
+            trials_path=tmp_path / "trials.csv",
+            confirm_json_path=None,
+            stem=tmp_path / "beat_qqq_test_confirm",
+            kf_shas_override=fake_shas,
+        )
+
+
 def test_confirm_refuses_missing_or_mismatched_carried_json(tmp_path: Path) -> None:
     fake_shas = {"49_Industry_Portfolios_CSV.zip": "a" * 64}
     missing = tmp_path / "does_not_exist.json"
@@ -852,6 +1022,12 @@ def test_confirm_refuses_missing_or_mismatched_carried_json(tmp_path: Path) -> N
     _make_carried_json(good, carried=[], kf_shas=fake_shas)
     loaded = bt.validate_carried_json(good, expected_kf_shas=fake_shas)
     assert loaded["kf_shas"] == fake_shas
+
+    exploratory = tmp_path / "exploratory.json"
+    payload = _make_carried_json(exploratory, carried=[], kf_shas=fake_shas)
+    exploratory.write_text(json.dumps({**payload, "exploratory": True}))
+    with pytest.raises(RuntimeError, match="EXPLORATORY"):
+        bt.validate_carried_json(exploratory, expected_kf_shas=fake_shas)
 
 
 def test_confirm_refuses_second_run_without_rerun_flag(tmp_path: Path) -> None:

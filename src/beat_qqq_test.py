@@ -70,9 +70,13 @@ TRIALS_COLUMNS: tuple[str, ...] = (
     "configs",
     "spec_sha",
     "git_sha",
+    "git_dirty",
     "rerun",
     "notes",
 )
+# Files whose uncommitted edits change what a stage computes (finding SEAL-1 / LOCK-1): the
+# stage code, the Ken French parser, and the locked values in config/run.yaml.
+LOCK_GLOBS: tuple[str, ...] = ("src/beat_qqq*.py", "src/kfrench.py", "config/run.yaml")
 HAC_FLAG_RATIO = 0.80  # flag HAC SE when more than 20% below bootstrap SE
 TOP_SENS_FALLBACK = 3  # populate R3/sensitivities for top-3 by min_t when none carried
 _FMP_QQQ_ENDPOINT = "historical-price-eod/dividend-adjusted"
@@ -124,6 +128,16 @@ def _complete_rows(C: np.ndarray) -> np.ndarray:
     if x.ndim == 1:
         x = x[:, None]
     return x[~np.isnan(x).any(axis=1)]
+
+
+def _git_dirty() -> bool | None:
+    """The sidecar's own `git_dirty` (runmeta: uncommitted code under src/ or config/), so a
+    report header and its `.meta.json` always agree."""
+    return runmeta._git_dirty()
+
+
+def _dirty_txt(val: Any) -> str:
+    return "unknown" if val is None else str(bool(val)).lower()
 
 
 def _git_sha(repo: Path = _ROOT) -> str:
@@ -247,18 +261,32 @@ def append_trial(
     spec_sha: str,
     git_sha: str,
     rerun: bool,
+    git_dirty: bool | None = None,
     notes: str = "",
 ) -> None:
-    """Append one run record to the tracked trial ledger CSV (creates header if missing)."""
+    """Append one run record to the tracked trial ledger CSV (creates header if missing).
+
+    `git_dirty` is the run's sidecar flag (True: `git_sha` does not describe the code that
+    ran; None: unknown). Refuses a ledger whose header is not `TRIALS_COLUMNS` rather than
+    append a misaligned row (migrate the file first)."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     write_header = (not p.exists()) or p.stat().st_size == 0
+    if not write_header:
+        with p.open(newline="") as f:
+            header = next(csv.reader(f), [])
+        if tuple(header) != TRIALS_COLUMNS:
+            raise RuntimeError(
+                f"trial ledger {p} has header {header}, expected {list(TRIALS_COLUMNS)}: "
+                "migrate it before appending"
+            )
     row = [
         datetime.now(UTC).isoformat(timespec="seconds"),
         str(stage),
         str(int(configs)),
         str(spec_sha),
         str(git_sha),
+        "" if git_dirty is None else _dirty_txt(git_dirty),
         "true" if rerun else "false",
         str(notes),
     ]
@@ -1014,11 +1042,15 @@ def _sec_read_first(meta: dict[str, Any], family: dict[str, Any], cfg: dict) -> 
         "",
         "## อ่านก่อนอ้าง (Read Before Quoting)",
         "",
+        *_exploratory_banner(meta),
         "- **Stage:** `design` (in-sample selection period — **cannot produce `PASS`**, "
         "only `CARRY` to sealed 1932–1984 confirmation, `UNPROVEN`, or `FAIL`).",
         f"- **Spec lock:** `SPEC_BLOB_SHA = {SPEC_BLOB_SHA}` (`docs/superpowers/specs/2026-12-05-beat-qqq-procedure-test-design.md`).",
-        f"- **Run UTC / git:** `{meta['generated_utc']}` | `git_sha = {meta['git_sha']}`"
-        + (f" | `as_of = {meta['as_of']}`" if meta.get("as_of") else ""),
+        f"- **Run UTC / git:** `{meta['generated_utc']}` | `git_sha = {meta['git_sha']}` | "
+        f"`git_dirty = {_dirty_txt(meta.get('git_dirty'))}` | "
+        f"`exploratory = {str(bool(meta.get('exploratory'))).lower()}`"
+        + (f" | `as_of = {meta['as_of']}`" if meta.get("as_of") else "")
+        + " (`git_dirty = true`: `git_sha` does not fully describe the code that ran).",
         f"- **Sample & cohorts:** starts `{cfg['design']['first_start']}`..`{meta['last_start_84']}`, "
         f"outcomes through `{cfg['design']['outcome_end']}` — **{meta['n_cohorts_84']}** common 84m-complete cohorts; "
         f"**{meta['n_excluded_84']}** later design starts excluded because 84m runs past `outcome_end` "
@@ -1372,6 +1404,8 @@ def _build_carried_payload(
         {
             "spec_sha": SPEC_BLOB_SHA,
             "git_sha": meta["git_sha"],
+            "git_dirty": meta.get("git_dirty"),
+            "exploratory": bool(meta.get("exploratory")),
             "generated_utc": meta["generated_utc"],
             "kf_vintage": meta["kf_vintage"],
             "kf_shas": meta["kf_shas"],
@@ -1397,6 +1431,8 @@ def _design_meta(
     kf_shas: dict[str, str] | None,
     gate_warnings: Sequence[str],
     as_of: str | None,
+    exploratory: bool = False,
+    lock_problems: Sequence[str] = (),
 ) -> dict[str, Any]:
     shas = dict(kf_shas) if kf_shas is not None else (kfrench.sha256s(vdir) if vdir else {})
     fills = bed.panel.fills
@@ -1405,6 +1441,9 @@ def _design_meta(
         "stage": "design",
         "generated_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "git_sha": _git_sha(),
+        "git_dirty": _git_dirty(),
+        "exploratory": bool(exploratory),
+        "lock_problems": list(lock_problems),
         "as_of": as_of,
         "kf_vintage": vdir.name if vdir is not None else "synthetic",
         "kf_shas": shas,
@@ -1450,8 +1489,13 @@ def run_design(
     kf_shas: dict[str, str] | None = None,
     prior_trials: int | None = None,
     as_of: str | None = None,
+    exploratory: bool = False,
+    lock_problems: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Run the design stage (1985-11..2026-09) on `kf` and `closes`. Pure (no disk writes)."""
+    """Run the design stage (1985-11..2026-09) on `kf` and `closes`. Pure (no disk writes).
+
+    `exploratory` / `lock_problems` come from `stage_guard` on the CLI path and only label
+    the run (report banner, carried JSON flag, ledger note)."""
     raw_cfgs = br.CONFIGS if configs is None else configs
     cand_map = {k: v for k, v in raw_cfgs.items() if k != br.NULL_RULE.name}
     cand_keys = list(cand_map.keys())
@@ -1489,6 +1533,8 @@ def run_design(
         kf_shas=kf_shas,
         gate_warnings=gate_warnings,
         as_of=as_of,
+        exploratory=exploratory,
+        lock_problems=lock_problems,
     )
     flex_df, supp_df = pd.DataFrame(flex_rows), pd.DataFrame(supp_rows)
     return {
@@ -1537,10 +1583,12 @@ def write_design_outputs(
         n_cohorts_60=int(meta["n_cohorts_60"]),
         n_excluded_84=int(meta["n_excluded_84"]),
         gate_warnings=list(meta["gate_warnings"]),
+        exploratory=bool(meta.get("exploratory")),
     )
     runmeta.write_sidecar(csv_path, sidecar)
 
-    if carried_path is not None:
+    exploratory = bool(meta.get("exploratory"))
+    if carried_path is not None and not exploratory:
         cp = Path(carried_path)
         cp.parent.mkdir(parents=True, exist_ok=True)
         cp.write_text(json.dumps(res["carried_payload"], indent=2, allow_nan=False) + "\n")
@@ -1549,12 +1597,15 @@ def write_design_outputs(
         note = "carried=" + (",".join(res["carried"]) if res["carried"] else "NONE")
         if as_of is not None:
             note += f"; as_of={as_of}"
+        if exploratory:
+            note = "EXPLORATORY; " + note
         append_trial(
             Path(trials_path),
             stage="design",
             configs=int(meta["n_configs"]),
             spec_sha=SPEC_BLOB_SHA,
             git_sha=str(meta["git_sha"]),
+            git_dirty=meta.get("git_dirty"),
             rerun=rerun,
             notes=note,
         )
@@ -1692,30 +1743,26 @@ def _parse_porcelain_paths(stdout: str) -> list[str]:
     return paths
 
 
-def check_spec_lock(
-    spec_path: Path = SPEC_PATH,
-    src_glob: str = "src/beat_qqq*.py",
-    *,
-    repo_root: Path | None = None,
-    expected_sha: str = SPEC_BLOB_SHA,
-) -> None:
-    """Verify spec blob SHA matches `expected_sha` and `src_glob` has no uncommitted edits."""
-    root = Path(repo_root) if repo_root is not None else _ROOT
-    sp = Path(spec_path)
-    if not sp.is_absolute():
-        sp = root / sp
+def _spec_blob_problem(sp: Path, root: Path, expected_sha: str) -> str | None:
+    """None when `sp` hashes to `expected_sha`, else the reason."""
     if not sp.exists():
-        raise RuntimeError(f"spec lock: spec file not found at {sp}")
-
+        return f"spec lock: spec file not found at {sp}"
     ho = subprocess.run(
         ["git", "hash-object", str(sp)], capture_output=True, text=True, timeout=5, cwd=root
     )
     if ho.returncode != 0:
-        raise RuntimeError(f"spec lock: git hash-object failed for {sp}: {ho.stderr.strip()}")
+        return f"spec lock: git hash-object failed for {sp}: {ho.stderr.strip()}"
     got_sha = ho.stdout.strip()
     if got_sha != expected_sha:
-        raise RuntimeError(f"spec lock mismatch: {sp} has blob {got_sha}, expected {expected_sha}")
+        return f"spec lock mismatch: {sp} has blob {got_sha}, expected {expected_sha}"
+    return None
 
+
+def dirty_lock_paths(
+    lock_globs: Sequence[str] = LOCK_GLOBS, *, repo_root: Path | None = None
+) -> list[str]:
+    """Repo-relative paths matching `lock_globs` with uncommitted edits (untracked included)."""
+    root = Path(repo_root) if repo_root is not None else _ROOT
     st_proc = subprocess.run(
         ["git", "status", "--porcelain", "-uall"],
         capture_output=True,
@@ -1725,13 +1772,83 @@ def check_spec_lock(
     )
     if st_proc.returncode != 0:
         raise RuntimeError(f"spec lock: git status failed in {root}: {st_proc.stderr.strip()}")
-    dirty = sorted(
-        {p for p in _parse_porcelain_paths(st_proc.stdout) if fnmatch.fnmatch(p, src_glob)}
+    return sorted(
+        {
+            p
+            for p in _parse_porcelain_paths(st_proc.stdout)
+            if any(fnmatch.fnmatch(p, g) for g in lock_globs)
+        }
     )
+
+
+def _resolve_spec(spec_path: Path, root: Path) -> Path:
+    sp = Path(spec_path)
+    return sp if sp.is_absolute() else root / sp
+
+
+def check_spec_lock(
+    spec_path: Path = SPEC_PATH,
+    lock_globs: Sequence[str] = LOCK_GLOBS,
+    *,
+    repo_root: Path | None = None,
+    expected_sha: str = SPEC_BLOB_SHA,
+) -> None:
+    """Verify the spec blob SHA matches `expected_sha` and no file matching `lock_globs`
+    (stage code, `src/kfrench.py`, `config/run.yaml`: finding LOCK-1) has uncommitted edits."""
+    root = Path(repo_root) if repo_root is not None else _ROOT
+    problem = _spec_blob_problem(_resolve_spec(spec_path, root), root, expected_sha)
+    if problem is not None:
+        raise RuntimeError(problem)
+    dirty = dirty_lock_paths(lock_globs, repo_root=root)
     if dirty:
         raise RuntimeError(
-            f"spec lock: uncommitted changes matching {src_glob}: {', '.join(dirty)}"
+            f"spec lock: uncommitted changes matching {', '.join(lock_globs)}: {', '.join(dirty)}"
         )
+
+
+def stage_guard(
+    stage: str,
+    *,
+    exploratory: bool,
+    spec_path: Path = SPEC_PATH,
+    lock_globs: Sequence[str] = LOCK_GLOBS,
+    repo_root: Path | None = None,
+    expected_sha: str = SPEC_BLOB_SHA,
+) -> list[str]:
+    """Run-start provenance check for `--stage design` / `--stage etf` (finding SEAL-1).
+
+    Problems: the spec file does not hash to `expected_sha`, or a `lock_globs` file has
+    uncommitted edits (then `git_sha` would not describe the code that ran). Refuses on any
+    problem unless `exploratory`, in which case the problems are returned so the report
+    header and the ledger row label the run EXPLORATORY. Returns [] on a clean tree.
+    """
+    root = Path(repo_root) if repo_root is not None else _ROOT
+    problems: list[str] = []
+    blob = _spec_blob_problem(_resolve_spec(spec_path, root), root, expected_sha)
+    if blob is not None:
+        problems.append(blob)
+    dirty = dirty_lock_paths(lock_globs, repo_root=root)
+    if dirty:
+        problems.append(f"uncommitted changes: {', '.join(dirty)}")
+    if problems and not exploratory:
+        raise RuntimeError(
+            f"--stage {stage} refuses to run: {'; '.join(problems)}. Commit first, or pass "
+            "--exploratory (report and ledger row are then labelled EXPLORATORY and no "
+            "stage hand-off JSON is written)."
+        )
+    return problems
+
+
+def _exploratory_banner(meta: Mapping[str, Any]) -> list[str]:
+    if not meta.get("exploratory"):
+        return []
+    probs = "; ".join(str(x) for x in meta.get("lock_problems", [])) or "none recorded"
+    return [
+        "> **[EXPLORATORY RUN]** Started with `--exploratory`: the spec lock or a clean tree "
+        f"did not hold at run start ({probs}). `git_sha` does not describe the code that ran; "
+        "do not quote this run as the locked result.",
+        "",
+    ]
 
 
 def validate_carried_json(
@@ -1752,6 +1869,11 @@ def validate_carried_json(
         raise RuntimeError(f"unreadable carried JSON {p}: {exc}") from exc
     if not isinstance(payload, dict) or "carried" not in payload:
         raise RuntimeError(f"invalid carried JSON schema in {p}")
+    if payload.get("exploratory"):
+        raise RuntimeError(
+            f"carried JSON {p} comes from an EXPLORATORY design run: it cannot feed the "
+            "sealed confirmation"
+        )
     got_spec = payload.get("spec_sha")
     if got_spec != expected_spec_sha:
         raise RuntimeError(
@@ -2413,7 +2535,8 @@ def _format_zero_carried_report(
         f"- **Outcome:** **ZERO CARRIED CONFIGS** — confirmation data (1932–1984) untouched; "
         f"design verdicts are final (**{n_fail} FAIL, {n_pass} PASS, {n_unp} UNPROVEN**).",
         f"- **Spec lock:** `SPEC_BLOB_SHA = {meta['spec_sha']}`.",
-        f"- **Run UTC / git:** `{meta['generated_utc']}` | `git_sha = {meta['git_sha']}` | `rerun = {meta['rerun']}`.",
+        f"- **Run UTC / git:** `{meta['generated_utc']}` | `git_sha = {meta['git_sha']}` | "
+        f"`git_dirty = {_dirty_txt(meta.get('git_dirty'))}` | `rerun = {meta['rerun']}`.",
         f"- **Design provenance:** `seed = {carried_payload.get('seed')}`, `M = {carried_payload.get('M')}`, "
         f"`PBO = {_fmt_num(fam.get('pbo'), 4)}`, `SPA consistent p = {_fmt_num(fam.get('spa_consistent'), 4)}`.",
         "- **Confirmation data integrity:** `confirm_data_touched = False` (no 1932–1984 bed built, "
@@ -2697,7 +2820,8 @@ def format_confirm_report(
         f"**{meta['n_cohorts_84']}** 84m-complete cohorts; `K_c = {meta['k_carried']}`, "
         f"`alpha_k = {meta['alpha_k']:.4f}` one-sided).",
         f"- **Spec lock:** `SPEC_BLOB_SHA = {meta['spec_sha']}`.",
-        f"- **Run UTC / git:** `{meta['generated_utc']}` | `git_sha = {meta['git_sha']}` | `rerun = {meta['rerun']}`.",
+        f"- **Run UTC / git:** `{meta['generated_utc']}` | `git_sha = {meta['git_sha']}` | "
+        f"`git_dirty = {_dirty_txt(meta.get('git_dirty'))}` | `rerun = {meta['rerun']}`.",
         f"- **Universe & survivorship:** Ken French value-weighted industry portfolios (`KF49`, `KF10`; "
         f"CRSP survivorship-free; pre-1962 NYSE only, pre-1973 no NASDAQ; sleeve fee "
         f"`{float(cfg['er_sleeve']):.2%}/yr`, bench fee `{float(cfg['er_bench']):.2%}/yr`, "
@@ -2819,6 +2943,7 @@ def _run_confirm_zero_carried(
         "stage": "confirm",
         "generated_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "git_sha": _git_sha(),
+        "git_dirty": _git_dirty(),
         "spec_sha": spec_sha,
         "rerun": bool(rerun),
         "confirm_data_touched": False,
@@ -2923,6 +3048,7 @@ def run_confirm(
         "stage": "confirm",
         "generated_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "git_sha": _git_sha(),
+        "git_dirty": _git_dirty(),
         "spec_sha": spec_sha,
         "rerun": bool(rerun),
         "confirm_data_touched": True,
@@ -3003,6 +3129,7 @@ def write_confirm_outputs(
             configs=int(meta["k_carried"]),
             spec_sha=str(meta["spec_sha"]),
             git_sha=str(meta["git_sha"]),
+            git_dirty=meta.get("git_dirty"),
             rerun=bool(rerun or meta["rerun"]),
             notes=note,
         )
@@ -3019,11 +3146,22 @@ def _load_design_closes(as_of: str | None = None) -> dict[str, pd.Series]:
     return closes
 
 
+def _load_hashed_vintage(vdir: Path | None, carried_payload: Mapping[str, Any]) -> kfrench.KFData:
+    """Load `vdir` (default `latest_vintage()`) after checking its sha256s equal the design's."""
+    path = vdir if vdir is not None else kfrench.latest_vintage()
+    if dict(kfrench.sha256s(path)) != dict(carried_payload.get("kf_shas") or {}):
+        raise RuntimeError(
+            f"Ken French vintage {path} sha256 differs from the design stage's kf_shas: "
+            "refusing to load it for the confirmation"
+        )
+    return kfrench.load(path)
+
+
 def execute_confirm(
     cfg: dict,
     *,
     spec_path: Path = SPEC_PATH,
-    src_glob: str = "src/beat_qqq*.py",
+    lock_globs: Sequence[str] = LOCK_GLOBS,
     repo_root: Path | None = None,
     expected_spec_sha: str = SPEC_BLOB_SHA,
     carried_path: Path = CARRIED_PATH,
@@ -3039,19 +3177,25 @@ def execute_confirm(
     boot_override: dict[str, Any] | None = None,
     placebo_override: int | None = None,
 ) -> dict[str, Any]:
-    """Locked 7-step `--stage confirm` pipeline (spec lock -> carried/SHA -> rerun -> run -> write)."""
+    """Locked 7-step `--stage confirm` pipeline (spec lock -> carried/SHA -> rerun -> run -> write).
+
+    `download` is refused (finding SEAL-3): the spec downloads the vintage once, at design, and
+    a fresh directory would become `latest_vintage()` for every later run. The vintage that is
+    loaded is always hashed against the carried JSON's `kf_shas`, even with `kf_shas_override`.
+    """
+    if download:
+        raise RuntimeError(
+            "--download is not allowed with --stage confirm: confirm must read the design "
+            "stage's Ken French vintage, never download a new one"
+        )
     check_spec_lock(
-        spec_path, src_glob=src_glob, repo_root=repo_root, expected_sha=expected_spec_sha
+        spec_path, lock_globs=lock_globs, repo_root=repo_root, expected_sha=expected_spec_sha
     )
     vdir: Path | None = None
     if kf_shas_override is not None:
         current_shas = dict(kf_shas_override)
     else:
-        vdir = (
-            kfrench.download(datetime.now(UTC).strftime("%Y-%m-%d"))
-            if download
-            else kfrench.latest_vintage()
-        )
+        vdir = kfrench.latest_vintage()
         current_shas = kfrench.sha256s(vdir)
 
     carried_payload = validate_carried_json(
@@ -3063,11 +3207,7 @@ def execute_confirm(
     kf: kfrench.KFData | None = None
     closes: Mapping[str, pd.Series] | None = None
     if carried:
-        kf = (
-            kf_override
-            if kf_override is not None
-            else kfrench.load(vdir or kfrench.latest_vintage())
-        )
+        kf = kf_override if kf_override is not None else _load_hashed_vintage(vdir, carried_payload)
         closes = closes_override if closes_override is not None else _load_design_closes(as_of)
 
     res = run_confirm(
@@ -4709,13 +4849,17 @@ def _sec_etf_read_first(
         "",
         "## อ่านก่อนอ้าง (Read Before Quoting)",
         "",
+        *_exploratory_banner(meta),
         "- **Stage:** `etf` (Part B — ETF translation, R6 gate, and descriptive named hypotheses H1–H4).",
         "- **Gating rules (locked):** **R6 on U1 can ONLY downgrade a provisional `PASS -> UNPROVEN`** "
         "(never upgrades `FAIL` or `UNPROVEN`). **Named hypotheses H1–H4 are descriptive only (`verdict = HYPOTHESIS`) "
         "and are NEVER eligible for `PASS`** (selected with 2026 hindsight).",
         f"- **Spec lock:** `SPEC_BLOB_SHA = {SPEC_BLOB_SHA}` (`docs/superpowers/specs/2026-12-05-beat-qqq-procedure-test-design.md`).",
-        f"- **Run UTC / git:** `{meta['generated_utc']}` | `git_sha = {meta['git_sha']}` | `rerun = {meta['rerun']}`"
-        + (f" | `as_of = {meta['as_of']}`" if meta.get("as_of") else ""),
+        f"- **Run UTC / git:** `{meta['generated_utc']}` | `git_sha = {meta['git_sha']}` | "
+        f"`git_dirty = {_dirty_txt(meta.get('git_dirty'))}` | "
+        f"`exploratory = {str(bool(meta.get('exploratory'))).lower()}` | `rerun = {meta['rerun']}`"
+        + (f" | `as_of = {meta['as_of']}`" if meta.get("as_of") else "")
+        + " (`git_dirty = true`: `git_sha` does not fully describe the code that ran).",
         f"- **Prior confirmation context:** `carried = {meta['carried'] or 'NONE'}`, "
         f"`provisional_pass = {confirm_payload.get('provisional_pass', []) or 'NONE'}`, "
         f"`seed = {boot['seed']}`, `M = {confirm_payload.get('M')}`.",
@@ -5233,6 +5377,8 @@ def _build_etf_payload(
         {
             "spec_sha": SPEC_BLOB_SHA,
             "git_sha": meta["git_sha"],
+            "git_dirty": meta.get("git_dirty"),
+            "exploratory": bool(meta.get("exploratory")),
             "generated_utc": meta["generated_utc"],
             "as_of": meta["as_of"],
             "rerun": bool(meta["rerun"]),
@@ -5376,8 +5522,12 @@ def run_etf(
     loader_warnings: Sequence[str] = (),
     as_of: str | None = None,
     rerun: bool = False,
+    exploratory: bool = False,
+    lock_problems: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Run Part B ETF stage (pure, no disk writes): U1/R6, U2 tracking + panel, H1-H4 & stresses."""
+    """Run Part B ETF stage (pure, no disk writes): U1/R6, U2 tracking + panel, H1-H4 & stresses.
+
+    `exploratory` / `lock_problems` come from `stage_guard` on the CLI path (labels only)."""
     got_spec = confirm_payload.get("spec_sha")
     if got_spec != SPEC_BLOB_SHA:
         raise RuntimeError(
@@ -5435,6 +5585,9 @@ def run_etf(
         "stage": "etf",
         "generated_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "git_sha": _git_sha(),
+        "git_dirty": _git_dirty(),
+        "exploratory": bool(exploratory),
+        "lock_problems": list(lock_problems),
         "as_of": as_of,
         "rerun": bool(rerun),
         "carried": carried,
@@ -5537,9 +5690,11 @@ def write_etf_outputs(
             n_cohorts_u2=int(meta["n_cohorts_u2"]),
             n_cohorts_named=int(meta["n_cohorts_named"]),
             loader_warnings=list(meta["loader_warnings"]),
+            exploratory=bool(meta.get("exploratory")),
         ),
     )
-    if etf_json_path is not None:
+    exploratory = bool(meta.get("exploratory"))
+    if etf_json_path is not None and not exploratory:
         ep = Path(etf_json_path)
         ep.parent.mkdir(parents=True, exist_ok=True)
         ep.write_text(json.dumps(res["etf_payload"], indent=2, allow_nan=False) + "\n")
@@ -5549,12 +5704,15 @@ def write_etf_outputs(
             f"final_pass={','.join(final_pass) if final_pass else 'NONE'}"
             + (f"; as_of={as_of}" if as_of is not None else "")
         )
+        if exploratory:
+            note = "EXPLORATORY; " + note
         append_trial(
             Path(trials_path),
             stage="etf",
             configs=int(meta["n_configs_eval"]),
             spec_sha=SPEC_BLOB_SHA,
             git_sha=str(meta["git_sha"]),
+            git_dirty=meta.get("git_dirty"),
             rerun=bool(rerun or meta["rerun"]),
             notes=note,
         )
@@ -5682,8 +5840,18 @@ def _load_etf_inputs(
 # ---- CLI -------------------------------------------------------------------------------
 
 
+def _default_stem(stage: str, args: argparse.Namespace) -> Path:
+    name = f"beat_qqq_test_{stage}"
+    if args.as_of is not None:
+        name += f"_asof_{args.as_of}"
+    if args.exploratory:
+        name += "_exploratory"
+    return Path(args.stem or _ROOT / "data" / name)
+
+
 def _run_etf_cli(args: argparse.Namespace, full_cfg: dict) -> None:
     cfg = full_cfg["beat_qqq_test"]
+    problems = stage_guard("etf", exploratory=bool(args.exploratory))
     closes, mem_variants, rf_daily, dexthus, kf, confirm_payload, warnings = _load_etf_inputs(
         cfg, full_cfg, as_of=args.as_of
     )
@@ -5698,12 +5866,12 @@ def _run_etf_cli(args: argparse.Namespace, full_cfg: dict) -> None:
         loader_warnings=warnings,
         as_of=args.as_of,
         rerun=bool(args.rerun),
+        exploratory=bool(args.exploratory),
+        lock_problems=problems,
     )
-    default_name = "beat_qqq_test_etf" + (f"_asof_{args.as_of}" if args.as_of is not None else "")
-    stem = Path(args.stem or _ROOT / "data" / default_name)
     write_etf_outputs(
         res,
-        stem=stem,
+        stem=_default_stem("etf", args),
         etf_json_path=None if args.as_of is not None else ETF_JSON_PATH,
         trials_path=TRIALS_PATH,
         as_of=args.as_of,
@@ -5743,11 +5911,25 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="YYYY-MM-DD: ignore Yahoo/FRED/FMP bars after this date.",
     )
+    p.add_argument(
+        "--exploratory",
+        action="store_true",
+        help=(
+            "design/etf only: run despite a spec-lock mismatch or uncommitted edits to "
+            "src/beat_qqq*.py, src/kfrench.py or config/run.yaml; labels the report and ledger "
+            "row EXPLORATORY, writes data/beat_qqq_test_<stage>_exploratory.* and no hand-off JSON."
+        ),
+    )
     return p
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.stage == "confirm" and args.exploratory:
+        parser.error("--exploratory is not allowed with --stage confirm (the sealed stage)")
+    if args.stage == "confirm" and args.download:
+        parser.error("--download is not allowed with --stage confirm (finding SEAL-3)")
     full_cfg = load_run_config()
     cfg = full_cfg["beat_qqq_test"]
     if args.stage == "etf":
@@ -5766,6 +5948,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         print(res["report_md"])
         return
 
+    problems = stage_guard("design", exploratory=bool(args.exploratory))
     kf, vdir, closes, warnings, qqq_divs = _load_design_inputs(
         cfg, download=bool(args.download), as_of=args.as_of
     )
@@ -5777,14 +5960,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         gate_warnings=warnings,
         qqq_divs=qqq_divs,
         as_of=args.as_of,
+        exploratory=bool(args.exploratory),
+        lock_problems=problems,
     )
-    default_name = f"beat_qqq_test_{args.stage}"
-    if args.as_of is not None:
-        default_name += f"_asof_{args.as_of}"
-    stem = Path(args.stem or _ROOT / "data" / default_name)
     write_design_outputs(
         res,
-        stem=stem,
+        stem=_default_stem("design", args),
         carried_path=None if args.as_of is not None else CARRIED_PATH,
         trials_path=TRIALS_PATH,
         as_of=args.as_of,
