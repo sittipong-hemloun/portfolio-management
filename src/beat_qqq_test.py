@@ -78,6 +78,21 @@ TRIALS_COLUMNS: tuple[str, ...] = (
 # stage code, the Ken French parser, and the locked values in config/run.yaml.
 LOCK_GLOBS: tuple[str, ...] = ("src/beat_qqq*.py", "src/kfrench.py", "config/run.yaml")
 HAC_FLAG_RATIO = 0.80  # flag HAC SE when more than 20% below bootstrap SE
+# Findings D1 / reports F2 (progress ledger, Task 7 and "Note for Task 9"): the size of the
+# output bootstrap, measured on null data at T = 490 with the locked block grid.
+TURNOVER_NOTE = (
+    "*(`turn/yr(84m)` and the CSV's `turnover_mean_60` cover all **84** months of the window "
+    "on the m = 60 rows too: the simulator keeps no monthly sales, so turnover does not "
+    "follow m (finding D6).)*"
+)
+BOOT_SIZE_CAVEAT = (
+    "- **Bootstrap p-values are liberal (read before quoting any p):** they come from a "
+    "**basic, recentred** stationary bootstrap of mean(C) (dividing by the same bootstrap SD "
+    "gives the same ordering), not a pivotal studentized bootstrap. Measured null size at "
+    "nominal 5% (T ≈ 490): **~6.5–9% per single block length** (pw / 12 / 24 / 60m: "
+    "6.5 / 7 / 7 / 9%) and **~5.5% under the every-block (worst p) rule** used for "
+    "decisions. A single-block p near 0.05 is weaker evidence than it reads."
+)
 TOP_SENS_FALLBACK = 3  # populate R3/sensitivities for top-3 by min_t when none carried
 _FMP_QQQ_ENDPOINT = "historical-price-eod/dividend-adjusted"
 _FMP_CHUNK_YEARS = 12  # ~3,000 trading days per call, safely below FMP's 5,000-row cap
@@ -154,19 +169,32 @@ def _git_sha(repo: Path = _ROOT) -> str:
         return "unknown"
 
 
-def _count_ledger_trials(trials_path: Path | None) -> int:
+def _count_ledger_trials(
+    trials_path: Path | None, *, stage: str | None = None, spec_sha: str | None = None
+) -> tuple[int, dict[str, int]]:
+    """Distinct configs in the ledger (finding D2): per (stage, spec_sha) the largest
+    `configs` of its rows, since a re-run tests the same configs again; rows of the current
+    (`stage`, `spec_sha`) are left out because K already counts them. Returns the total and
+    the per-stage parts."""
     if trials_path is None or not trials_path.exists():
-        return 0
-    total = 0
+        return 0, {}
+    best: dict[tuple[str, str], int] = {}
     try:
         with trials_path.open(newline="") as f:
             for row in csv.DictReader(f):
                 val = row.get("configs", "").strip()
-                if val.isdigit():
-                    total += int(val)
+                if not val.isdigit():
+                    continue
+                key = (row.get("stage", "").strip(), row.get("spec_sha", "").strip())
+                if stage is not None and key == (stage, spec_sha or ""):
+                    continue
+                best[key] = max(best.get(key, 0), int(val))
     except OSError:
-        return 0
-    return total
+        return 0, {}
+    parts: dict[str, int] = {}
+    for (stg, _), n in sorted(best.items()):
+        parts[stg] = parts.get(stg, 0) + n
+    return sum(best.values()), parts
 
 
 def _count_git_test_commits(repo: Path) -> int:
@@ -195,12 +223,18 @@ def _count_git_test_commits(repo: Path) -> int:
 
 
 def count_prior_trials(
-    repo_root: Path = _ROOT, trials_path: Path | None = TRIALS_PATH
+    repo_root: Path = _ROOT,
+    trials_path: Path | None = TRIALS_PATH,
+    *,
+    stage: str = "design",
+    spec_sha: str = SPEC_BLOB_SHA,
 ) -> tuple[int, str]:
     """Count earlier portfolio/signal trials in this repo for DSR's M (spec section 7).
 
     Returns (count, method_description). Counts fixed arms from earlier repo test scripts
-    plus prior ledger rows; falls back cleanly to 0 on an empty directory.
+    plus the ledger's distinct configs per stage and spec (`_count_ledger_trials`: re-runs
+    are not counted again, and this `stage`'s own rows for `spec_sha` are K's, not prior
+    trials); falls back cleanly to 0 on an empty directory.
     """
     parts: list[str] = []
     total = 0
@@ -241,10 +275,14 @@ def count_prior_trials(
     if other:
         total += len(other)
         parts.append(f"other_tests={len(other)} ({','.join(p.removesuffix('.py') for p in other)})")
-    ledger_n = _count_ledger_trials(trials_path)
+    ledger_n, ledger_parts = _count_ledger_trials(trials_path, stage=stage, spec_sha=spec_sha)
     if ledger_n:
         total += ledger_n
-        parts.append(f"prior_ledger={ledger_n}")
+        detail = ", ".join(f"{k} {v}" for k, v in ledger_parts.items())
+        parts.append(
+            f"prior_ledger={ledger_n} (distinct configs per stage and spec: {detail}; "
+            f"{stage} rows of this spec are counted in K)"
+        )
     n_commits = _count_git_test_commits(Path(repo_root))
     n_docs = len(list((Path(repo_root) / "docs").glob("RESEARCH_*.md")))
     method = (
@@ -741,8 +779,9 @@ def _run_dsr(
         rho_bar = 0.0
 
     m_floor = int(cfg["dsr"]["m_floor"])
-    M = max(m_floor, k + int(prior_trials))
+    M = max(m_floor, k + int(prior_trials))  # the spec's floor applies to M (finding D7)
     sr0 = st.expected_max_sharpe(ir_var, M, rho_bar)
+    n_hat = rho_bar + (1.0 - rho_bar) * M  # effective trials inside expected_max_sharpe
     per_cfg: dict[str, dict[str, float | bool]] = {}
     for j, key in enumerate(keys):
         dsr = (
@@ -769,6 +808,7 @@ def _run_dsr(
         "T": T,
         "ir_var": ir_var,
         "rho_bar": rho_bar,
+        "n_hat": float(n_hat),
         "sr0": sr0,
         "by_config": per_cfg,
     }
@@ -786,19 +826,27 @@ def _compute_family_stats(
 ) -> dict[str, Any]:
     blocks = list(boot_cfg["blocks"])
     B = int(boot_cfg["output_B"])
-    s_stepm, s_spa60, s_spa84 = seq.spawn(3)
+    # spawn(4) keeps the first three children of the earlier spawn(3): per-horizon SPA and
+    # StepM draws are unchanged; the stacked SPA gets the fourth.
+    s_stepm, s_spa60, s_spa84, s_spa_stk = seq.spawn(4)
     stepm_res = _run_stepm(keys, C60, C84, float(cfg["stepm_alpha"]), blocks, B, s_stepm)
     spa_60 = _run_spa_grid(C60, blocks, B, s_spa60)
     spa_84 = _run_spa_grid(C84, blocks, B, s_spa84)
+    # Ruling R23 (finding D4): the gating SPA runs once on [C60 | C84] stacked on their
+    # common rows, at every grid block, and gates on the worst consistent p.
+    spa_stk = _run_spa_grid(np.hstack([C60, C84]), blocks, B, s_spa_stk)
     pbo_res = _run_pbo(C60, cfg)
     dsr_res = _run_dsr(keys, C60, cfg, prior_trials, prior_method)
-    spa_consistent = max(spa_60["worst"]["consistent"], spa_84["worst"]["consistent"])
     return {
         "stepm": stepm_res,
         "spa_C60": spa_60,
         "spa_C84": spa_84,
-        "spa_consistent": float(spa_consistent),
-        "spa_gate_rule": "max consistent p across C(60) & C(84) and all blocks",
+        "spa_stacked": spa_stk,
+        "spa_consistent": float(spa_stk["worst"]["consistent"]),
+        "spa_gate_rule": (
+            "worst consistent p over all blocks of SPA on stacked [C(60) | C(84)], common rows "
+            "(R23); per-horizon SPA is supplementary, not gating"
+        ),
         "pbo": float(pbo_res["pbo"]),
         "pbo_detail": pbo_res,
         "dsr": dsr_res,
@@ -1067,6 +1115,7 @@ def _sec_read_first(meta: dict[str, Any], family: dict[str, Any], cfg: dict) -> 
         f"`cohort_B = {boot['cohort_B']}`, `cohort_block = {boot['cohort_block']}`, "
         f"block grid = `{boot['blocks']}`. Decisions use the **worst p-value and widest SE** across blocks "
         "(`t_C60` / `t_C84` = `mean(C) / max_block(se_boot)`).",
+        BOOT_SIZE_CAVEAT,
         f"- **Confidence intervals & `n_eff`:** All design-stage 90% CIs and `n_eff` come from "
         f"circular cohort-block bootstrap (`block={boot['cohort_block']}`) and are **โดยประมาณ (approximate)** "
         "(input bootstrap runs only on carried configs in confirm stage).",
@@ -1074,7 +1123,10 @@ def _sec_read_first(meta: dict[str, Any], family: dict[str, Any], cfg: dict) -> 
         "differences (`lag = m - 1`) are cross-checks only; rows are flagged when either is `> 20%` below "
         "the matching cohort-block bootstrap SE.",
         f"- **DSR trial count `M`:** `M = {dsr['M']}` = `max(m_floor={dsr['m_floor']}, "
-        f"K={dsr['k_configs']} + prior_trials={dsr['prior_trials']})`. "
+        f"K={dsr['k_configs']} + prior_trials={dsr['prior_trials']})`; the floor applies to `M`. "
+        f"SR0 deflates by the **effective** count `N̂ = ρ̄ + (1 − ρ̄)·M = "
+        f"{_fmt_num(dsr.get('n_hat'), 1)}` (ρ̄ = {_fmt_num(dsr.get('rho_bar'), 3)}), so the hurdle "
+        "is that of N̂ independent trials, not of M. "
         f"Counting method: {dsr['prior_trials_method']}.",
         "",
     ]
@@ -1103,14 +1155,24 @@ def _sec_family_grid_and_dsr(
     table: pd.DataFrame, family: dict[str, Any], carried: list[str]
 ) -> list[str]:
     lines = [
-        "| Block | StepM rej (h=60 / h=84 / both) | SPA C(60) [L / C / U] | SPA C(84) [L / C / U] |",
-        "|---|---|---|---|",
+        "| Block | StepM rej (h=60 / h=84 / both) | SPA stacked C(60)+C(84) [L / C / U] (gating) "
+        "| SPA C(60) [L / C / U] (per-horizon, not gating) "
+        "| SPA C(84) [L / C / U] (per-horizon, not gating) |",
+        "|---|---|---|---|---|",
     ]
+    stk = family.get("spa_stacked", {}).get("by_block", {})
     for lbl, sb in family["stepm"]["by_block"].items():
         s60 = family["spa_C60"]["by_block"][lbl]
         s84 = family["spa_C84"]["by_block"][lbl]
+        sk = stk.get(lbl)
+        stk_txt = (
+            f"{sk['lower']:.4f} / {sk['consistent']:.4f} / {sk['upper']:.4f}"
+            if sk is not None
+            else "n/a"
+        )
         lines.append(
             f"| `{lbl}` | {len(sb['rejected_60'])} / {len(sb['rejected_84'])} / {len(sb['rejected_both'])} | "
+            f"{stk_txt} | "
             f"{s60['lower']:.4f} / {s60['consistent']:.4f} / {s60['upper']:.4f} | "
             f"{s84['lower']:.4f} / {s84['consistent']:.4f} / {s84['upper']:.4f} |"
         )
@@ -1153,10 +1215,23 @@ def _sec_family(
         + (", ".join(f"`{k}`" for k in carried) if carried else "**NONE**"),
     ]
     block_reason = _family_block_reason(family, cfg)
-    if block_reason is not None:
-        lines.append(f"  - Carry blocked by family gate: `{block_reason}`.")
-    elif not carried:
-        lines.append("  - No candidate config was right-signed at both m=60 and m=84.")
+    n_right = int(vc.get("CARRY", 0)) + int(vc.get("UNPROVEN", 0))
+    if n_right == 0:
+        # Findings VL-1 / D3: the sign test removed every config, so the family gate blocked
+        # nothing; say so first and give the gate only as context.
+        lines.append(
+            "  - No candidate config was right-signed (E1 > 0 and E2 > 0) at both m=60 and "
+            "m=84: every one FAILED the sign test, so no family gate decided the carry."
+        )
+        if block_reason is not None:
+            lines.append(
+                f"  - (Context: the family gate would also have blocked: `{block_reason}`.)"
+            )
+    elif block_reason is not None:
+        lines.append(
+            f"  - Carry blocked by family gate: `{block_reason}` "
+            f"({n_right} right-signed config(s) not carried)."
+        )
     else:
         by_cfg = table.set_index("config")
         for k in carried:
@@ -1180,8 +1255,9 @@ def _sec_family(
         f"`{len(rej_all)}` | "
         + (", ".join(f"`{k}`" for k in rej_all) if rej_all else "none")
         + " |",
-        f"| DSR parameters (C60 monthly IR) | `M={dsr['M']}`, `rho_bar={dsr['rho_bar']:.3f}`, "
-        f"`ir_var={dsr['ir_var']:.5f}`, `SR0={dsr['sr0']:.4f}` | "
+        f"| DSR parameters (C60 monthly IR) | `M={dsr['M']}` (floor {dsr['m_floor']} on M), "
+        f"`N̂={_fmt_num(dsr.get('n_hat'), 1)}` effective, `rho_bar={dsr['rho_bar']:.3f}`, "
+        f"`ir_var={dsr['ir_var']:.5f}`, `SR0={dsr['sr0']:.4f}` (from N̂) | "
         f"R2 `>= {float(cfg['dsr']['min']):.2f}` (strong `>= {float(cfg['dsr']['strong']):.2f}`) |",
         "",
     ]
@@ -1287,13 +1363,14 @@ def _sec_scorecard(table: pd.DataFrame) -> list[str]:
                 "P(rel<0.8)": tbl[f"p_trail_gt_20_{m}"].map(
                     lambda v: _fmt_num(v, 1, pct=True, signed=False)
                 ),
-                "turn/yr": tbl[f"turnover_mean_{m}"].map(
+                "turn/yr(84m)": tbl[f"turnover_mean_{m}"].map(
                     lambda v: _fmt_num(v, 1, pct=True, signed=False)
                 ),
             },
             index=tbl.index,
         )
         lines += [f"### Scorecard m = {m}", "", frame_md(disp, digits=3), ""]
+    lines += [TURNOVER_NOTE, ""]
     return lines
 
 
@@ -1340,6 +1417,9 @@ def _sec_supp_flex_sens(
     if not sens.empty:
         lines += [
             "## Sensitivities & R3 Pre-Check (Carried / Top-3 Configs)",
+            "",
+            "*(Every candidate config's sensitivity endpoints are in the design CSV as "
+            "`<E1|E2>_<60|84>_<scenario>` columns, ruling R4.)*",
             "",
             frame_md(sens.set_index("config"), digits=4),
             "",
@@ -1522,7 +1602,17 @@ def run_design(
         cand_keys, c60_all[:, 1:], c84_all[:, 1:], cfg, boot_cfg, s_fam, n_prior, prior_method
     )
     table, carried, sens_targets = _attach_family_and_targets(rows, family, cfg)
-    sens_df, r3 = _run_sensitivities(sens_targets, cand_map, kf, closes, bed, table, cfg, qqq_divs)
+    # Ruling R4 (finding D5): every candidate's sensitivity endpoints go to the design CSV;
+    # the report and the carried JSON show the carried (or top-3) configs' rows.
+    sens_all, r3_all = _run_sensitivities(
+        cand_keys, cand_map, kf, closes, bed, table, cfg, qqq_divs
+    )
+    sens_df = (
+        sens_all[sens_all["config"].isin(sens_targets)].reset_index(drop=True)
+        if not sens_all.empty
+        else sens_all
+    )
+    r3 = {k: r3_all[k] for k in sens_targets if k in r3_all}
     meta = _design_meta(
         bed,
         len(cand_keys),
@@ -1543,6 +1633,7 @@ def run_design(
         "carried": carried,
         "flex": flex_df,
         "sensitivities": sens_df,
+        "sensitivities_all": sens_all,
         "r3": r3,
         "supp_60": supp_df,
         "report_md": format_design_report(
@@ -1551,6 +1642,25 @@ def run_design(
         "carried_payload": _build_carried_payload(table, carried, family, r3, sens_df, meta),
         "meta": meta,
     }
+
+
+def _design_csv_frame(res: Mapping[str, Any]) -> pd.DataFrame:
+    """The design table plus, per config, every sensitivity scenario's endpoints as
+    `<E1|E2>_<60|84>_<scenario>` (ruling R4; `base_y1` is the main table itself) and the
+    flexible-exit columns as `flex_<col>` (finding D5)."""
+    out = res["table"].copy()
+    sens = res.get("sensitivities_all", res.get("sensitivities"))
+    eps = ["E1_60", "E2_60", "E1_84", "E2_84"]
+    if sens is not None and not sens.empty:
+        sub = sens[sens["scenario"] != "base_y1"]
+        wide = sub.pivot(index="config", columns="scenario", values=eps)
+        wide.columns = [f"{ep}_{scen}" for ep, scen in wide.columns]
+        out = out.merge(wide.reset_index(), on="config", how="left")
+    flex = res.get("flex")
+    if flex is not None and not flex.empty:
+        f = flex.rename(columns={c: f"flex_{c}" for c in flex.columns if c != "config"})
+        out = out.merge(f, on="config", how="left")
+    return out
 
 
 def write_design_outputs(
@@ -1566,7 +1676,7 @@ def write_design_outputs(
     stem = Path(stem)
     stem.parent.mkdir(parents=True, exist_ok=True)
     csv_path = stem.with_suffix(".csv")
-    res["table"].to_csv(csv_path, index=False)
+    _design_csv_frame(res).to_csv(csv_path, index=False)
     stem.with_suffix(".md").write_text(str(res["report_md"]))
 
     meta = res["meta"]
@@ -2541,6 +2651,7 @@ def _format_zero_carried_report(
         f"`PBO = {_fmt_num(fam.get('pbo'), 4)}`, `SPA consistent p = {_fmt_num(fam.get('spa_consistent'), 4)}`.",
         "- **Confirmation data integrity:** `confirm_data_touched = False` (no 1932–1984 bed built, "
         "no 1932–1984 simulation, placebo, input bootstrap, or R5 walk-forward executed).",
+        BOOT_SIZE_CAVEAT.replace("(read before quoting any p)", "(design p-values quoted above)"),
         "- **Next stage (`--stage etf`, Part B):** R6 has 0 provisional PASS configs to downgrade; "
         "Part B runs descriptive ETF facts and named hypotheses H1–H4 under locked DRAM/cash-flow stresses.",
         "",
@@ -2746,13 +2857,14 @@ def _sec_confirm_scorecard_and_flex(
                     "P(rel<0.8)": tbl[f"p_trail_gt_20_{m}_{tag}"].map(
                         lambda v: _fmt_num(v, 1, pct=True, signed=False)
                     ),
-                    "turn/yr": tbl[f"turnover_mean_{m}_{tag}"].map(
+                    "turn/yr(84m)": tbl[f"turnover_mean_{m}_{tag}"].map(
                         lambda v: _fmt_num(v, 1, pct=True, signed=False)
                     ),
                 },
                 index=tbl.index,
             )
             lines += [f"### Scorecard vs {label} — m = {m}", "", frame_md(disp, digits=3), ""]
+    lines += [TURNOVER_NOTE, ""]
     if not flex.empty:
         f_disp = flex.set_index("config")[
             [
@@ -2832,6 +2944,7 @@ def format_confirm_report(
         f"`output_B = {boot['output_B']}`, `input_B = {boot['input_B']}`, `placebo_n = {meta['placebo_n']}`, "
         f"block grid = `{boot['blocks']}`. 90% CIs are from whole-month input bootstrap (widest across "
         "blocks) and `n_eff` at longest block.",
+        BOOT_SIZE_CAVEAT,
         "- **R6 note:** Any `PASS` here is provisional pending R6 on ETF universe U1 in `--stage etf` "
         "(which can only downgrade `PASS -> UNPROVEN`).",
         "",
@@ -4879,6 +4992,7 @@ def _sec_etf_read_first(
         f"`cohort_B = {boot['cohort_B']}`, block grid = `{boot['blocks']}`. 90% CIs for carried configs and H1–H4 "
         "come from whole-month input bootstrap (widest across blocks) and `n_eff` at longest block; "
         "all other U1/U2 rows use approximate (`โดยประมาณ`) circular cohort-block CIs.",
+        BOOT_SIZE_CAVEAT,
         "- **ETF-bed rule note:** `A11_v1` (cap-weighted low-volatility) requires historical industry market-cap "
         "sizes (`panel.size`), which ETF beds lack, so it falls back to 100% `RF` (T-bills) on U1/U2.",
         "",
@@ -5001,13 +5115,14 @@ def _sec_etf_scorecard(title: str, df: pd.DataFrame) -> list[str]:
                 "P(rel<0.8)": tbl[f"p_trail_gt_20_{m}"].map(
                     lambda v: _fmt_num(v, 1, pct=True, signed=False)
                 ),
-                "turn/yr": tbl[f"turnover_mean_{m}"].map(
+                "turn/yr(84m)": tbl[f"turnover_mean_{m}"].map(
                     lambda v: _fmt_num(v, 1, pct=True, signed=False)
                 ),
             },
             index=tbl.index,
         )
         lines += [f"#### m = {m}", "", frame_md(disp, digits=3), ""]
+    lines += [TURNOVER_NOTE, ""]
     return lines
 
 

@@ -181,6 +181,64 @@ def test_design_carry_picks_top_two_by_min_t() -> None:
     assert by_cfg.loc["A01", "min_t"] == pytest.approx(1.2)
 
 
+def test_family_section_names_sign_test_when_nothing_is_right_signed() -> None:
+    """VL-1 / D3: with every config FAIL on the sign test the report says so, and gives the
+    family gate (which also trips) only as context, never as the reason."""
+    table = pd.DataFrame(
+        {
+            "config": ["A00", "A02", "A03"],
+            "verdict": ["REF", "FAIL", "FAIL"],
+            "reason": ["reference (no verdict)", "wrong sign: E1_60<=0", "wrong sign: E2_84<=0"],
+            "min_t": [0.0, -1.0, -2.0],
+        }
+    )
+    family = {
+        "pbo": 0.30,
+        "spa_consistent": 1.0,
+        "spa_gate_rule": "stacked",
+        "pbo_detail": {
+            "pbo": 0.30,
+            "pbo_s16": 0.4,
+            "S": 8,
+            "S_sens": 16,
+            "embargo": 3,
+            "pbo_strong": False,
+            "s16_note": "",
+        },
+        "stepm": {"alpha": 0.10, "rejected_both_all_blocks": [], "by_block": {}},
+        "spa_C60": {"by_block": {}},
+        "spa_C84": {"by_block": {}},
+        "dsr": {
+            "M": 188,
+            "m_floor": 100,
+            "k_configs": 2,
+            "n_hat": 38.0,
+            "rho_bar": 0.802,
+            "ir_var": 0.00055,
+            "sr0": 0.051,
+            "by_config": {
+                k: {
+                    "ir_C60": -0.1,
+                    "skew_C60": 0.0,
+                    "kurt_C60": 3.0,
+                    "dsr": 0.1,
+                    "dsr_pass": False,
+                    "dsr_strong": False,
+                }
+                for k in ("A02", "A03")
+            },
+        },
+    }
+    lines = "\n".join(bt._sec_family(table, family, [], CFG))
+    assert "No candidate config was right-signed" in lines
+    assert "would also have blocked: `SPA_p=1.000>0.20`" in lines
+    assert "Carry blocked by family gate" not in lines
+    assert "N̂=38.0" in lines and "floor 100 on M" in lines
+    table.loc[1, "verdict"] = "UNPROVEN"
+    lines2 = "\n".join(bt._sec_family(table, family, [], CFG))
+    assert "Carry blocked by family gate: `SPA_p=1.000>0.20` (1 right-signed" in lines2
+
+
 def test_design_carries_none_when_pbo_or_spa_fails() -> None:
     rows = _verdict_rows(
         [
@@ -345,8 +403,26 @@ def test_report_md_has_read_first_and_sha_sections(tmp_path: Path) -> None:
     assert stem.with_suffix(".csv.meta.json").exists()
     assert carried_path.exists()
     assert trials_path.exists()
+    out_csv = pd.read_csv(stem.with_suffix(".csv")).set_index("config")
+    sens_all = res["sensitivities_all"]
+    assert set(sens_all["config"]) == {"A02", "A03"}
+    for scen in ("cost_2x", "y_0pct", "y_2pct_cost_2x", "whd_tax_15"):
+        for ep in ("E1_60", "E2_84"):
+            col = f"{ep}_{scen}"
+            want = sens_all[(sens_all.config == "A02") & (sens_all.scenario == scen)][ep]
+            assert out_csv.loc["A02", col] == pytest.approx(float(want.iloc[0]))
+    assert "flex_tau_s_E1" in out_csv.columns
 
     assert "git_dirty = " in md and "[EXPLORATORY RUN]" not in md
+    # D1 / F2 caveat, D6 turnover label, D7 effective trials
+    assert "basic, recentred" in md and "~6.5–9% per single block" in md and "~5.5%" in md
+    assert "turn/yr(84m)" in md and "cover all **84** months" in md
+    assert "N̂ = ρ̄ + (1 − ρ̄)·M" in md
+    # D4: the gating SPA is the stacked one (R23); per-horizon SPA is labelled supplementary
+    fam = res["family"]
+    assert fam["spa_consistent"] == pytest.approx(fam["spa_stacked"]["worst"]["consistent"])
+    assert "per-horizon, not gating" in md and "SPA stacked" in md
+    # D5: every candidate's sensitivity endpoints are columns of the design CSV
 
     # An exploratory run is labelled in the report, the sidecar and the ledger row, and
     # writes no carried JSON (it can never feed the sealed confirmation).
@@ -621,12 +697,23 @@ def test_count_prior_trials_repo_and_empty(tmp_path: Path) -> None:
     assert n_empty == 0
     assert "no prior" in method_empty
 
+    # D2: distinct configs per (stage, spec); a re-run adds nothing, and the design stage's
+    # own rows for this spec are K's, never prior trials.
     ledger = tmp_path / "trials.csv"
-    bt.append_trial(
-        ledger, stage="design", configs=43, spec_sha=bt.SPEC_BLOB_SHA, git_sha="111", rerun=False
-    )
-    n_with_ledger, _ = bt.count_prior_trials(repo_root=tmp_path, trials_path=ledger)
-    assert n_with_ledger == 43
+    for stage, n, spec, rerun in (
+        ("design", 43, bt.SPEC_BLOB_SHA, False),
+        ("confirm", 0, bt.SPEC_BLOB_SHA, False),
+        ("etf", 47, bt.SPEC_BLOB_SHA, False),
+        ("design", 43, bt.SPEC_BLOB_SHA, True),
+        ("etf", 47, bt.SPEC_BLOB_SHA, True),
+        ("design", 10, "0" * 40, False),
+    ):
+        bt.append_trial(ledger, stage=stage, configs=n, spec_sha=spec, git_sha="111", rerun=rerun)
+    n_with_ledger, method_l = bt.count_prior_trials(repo_root=tmp_path, trials_path=ledger)
+    assert n_with_ledger == 47 + 10
+    assert "prior_ledger=57" in method_l and "etf 47" in method_l
+    n_etf_view, _ = bt.count_prior_trials(repo_root=tmp_path, trials_path=ledger, stage="etf")
+    assert n_etf_view == 43 + 10
 
 
 def test_run_design_all_43_configs_on_synthetic_bed() -> None:
