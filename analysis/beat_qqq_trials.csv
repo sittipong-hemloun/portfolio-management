@@ -2,3 +2,4 @@ run_utc,stage,configs,spec_sha,git_sha,git_dirty,rerun,notes
 2026-12-06T05:10:50+00:00,design,43,4cd45c6649d8c004a0f83e3ed1e5ac910044b935,bf3465f,true,false,carried=NONE
 2026-12-06T05:43:59+00:00,confirm,0,4cd45c6649d8c004a0f83e3ed1e5ac910044b935,c1c4a10,false,false,carried=NONE; confirm_data_untouched
 2026-12-06T09:57:30+00:00,etf,47,4cd45c6649d8c004a0f83e3ed1e5ac910044b935,0fbff16,true,false,u1_cohorts=237; named_cohorts=178; final_pass=NONE
+2026-12-07T06:43:58+00:00,design,43,4cd45c6649d8c004a0f83e3ed1e5ac910044b935,eef7ea2,false,false,"EXPLORATORY; carried=NONE; b_source=fmp; data gate ABORT (run continued, R29)"
