@@ -1109,8 +1109,15 @@ def _sec_read_first(meta: dict[str, Any], family: dict[str, Any], cfg: dict) -> 
         f"`{float(cfg['er_sleeve']):.2%}/yr`, benchmark fee `{float(cfg['er_bench']):.2%}/yr`, "
         "per-side costs 50/25/15 bp).",
         f"- **Benchmark (`B = QQQ proxy`):** `^NDX` price + `{float(cfg['ndx_yield']):.1%}/yr` yield "
-        f"- `{float(cfg['qqq_er']):.2%}/yr` ER before `{cfg['qqq_splice']}`; `QQQ` dividend-adjusted close "
-        "from the splice onward; `^IXIC` used only for pre-1985-10 signal history (never outcomes).",
+        f"- `{float(cfg['qqq_er']):.2%}/yr` ER before `{cfg['qqq_splice']}`; "
+        + (
+            "**FMP** `historical-price-eod/dividend-adjusted` QQQ close (exploratory vendor swap; "
+            "Yahoo's adjusted QQQ is the gate's second source)"
+            if meta.get("b_source") == "fmp"
+            else "`QQQ` dividend-adjusted close (Yahoo)"
+        )
+        + " from the splice onward; `^IXIC` used only for pre-1985-10 signal history (never outcomes).",
+        *_gate_header(meta),
         f"- **Bootstrap & seed:** `seed = {boot['seed']}`, `output_B = {boot['output_B']}`, "
         f"`cohort_B = {boot['cohort_B']}`, `cohort_block = {boot['cohort_block']}`, "
         f"block grid = `{boot['blocks']}`. Decisions use the **worst p-value and widest SE** across blocks "
@@ -1486,6 +1493,8 @@ def _build_carried_payload(
             "git_sha": meta["git_sha"],
             "git_dirty": meta.get("git_dirty"),
             "exploratory": bool(meta.get("exploratory")),
+            "b_source": meta.get("b_source", "yahoo"),
+            "gate_aborts": list(meta.get("gate_aborts", [])),
             "generated_utc": meta["generated_utc"],
             "kf_vintage": meta["kf_vintage"],
             "kf_shas": meta["kf_shas"],
@@ -1513,6 +1522,8 @@ def _design_meta(
     as_of: str | None,
     exploratory: bool = False,
     lock_problems: Sequence[str] = (),
+    b_source: str = "yahoo",
+    gate_aborts: Sequence[str] = (),
 ) -> dict[str, Any]:
     shas = dict(kf_shas) if kf_shas is not None else (kfrench.sha256s(vdir) if vdir else {})
     fills = bed.panel.fills
@@ -1524,6 +1535,8 @@ def _design_meta(
         "git_dirty": _git_dirty(),
         "exploratory": bool(exploratory),
         "lock_problems": list(lock_problems),
+        "b_source": str(b_source),
+        "gate_aborts": list(gate_aborts),
         "as_of": as_of,
         "kf_vintage": vdir.name if vdir is not None else "synthetic",
         "kf_shas": shas,
@@ -1571,6 +1584,8 @@ def run_design(
     as_of: str | None = None,
     exploratory: bool = False,
     lock_problems: Sequence[str] = (),
+    b_source: str = "yahoo",
+    gate_aborts: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Run the design stage (1985-11..2026-09) on `kf` and `closes`. Pure (no disk writes).
 
@@ -1625,6 +1640,8 @@ def run_design(
         as_of=as_of,
         exploratory=exploratory,
         lock_problems=lock_problems,
+        b_source=b_source,
+        gate_aborts=gate_aborts,
     )
     flex_df, supp_df = pd.DataFrame(flex_rows), pd.DataFrame(supp_rows)
     return {
@@ -1694,11 +1711,17 @@ def write_design_outputs(
         n_excluded_84=int(meta["n_excluded_84"]),
         gate_warnings=list(meta["gate_warnings"]),
         exploratory=bool(meta.get("exploratory")),
+        b_source=meta.get("b_source", "yahoo"),
+        gate_aborts=list(meta.get("gate_aborts", [])),
     )
     runmeta.write_sidecar(csv_path, sidecar)
 
     exploratory = bool(meta.get("exploratory"))
-    if carried_path is not None and not exploratory:
+    # An exploratory run's carried JSON (flagged, refused by confirm) never takes the
+    # default path that the sealed confirmation reads.
+    if carried_path is not None and not (
+        exploratory and Path(carried_path).resolve() == Path(CARRIED_PATH).resolve()
+    ):
         cp = Path(carried_path)
         cp.parent.mkdir(parents=True, exist_ok=True)
         cp.write_text(json.dumps(res["carried_payload"], indent=2, allow_nan=False) + "\n")
@@ -1708,7 +1731,10 @@ def write_design_outputs(
         if as_of is not None:
             note += f"; as_of={as_of}"
         if exploratory:
-            note = "EXPLORATORY; " + note
+            b_note = f"; b_source={meta.get('b_source', 'yahoo')}"
+            if meta.get("gate_aborts"):
+                b_note += "; data gate ABORT (run continued, R29)"
+            note = "EXPLORATORY; " + note + b_note
         append_trial(
             Path(trials_path),
             stage="design",
@@ -1803,13 +1829,79 @@ def _fetch_qqq_div_yield(
     return ta.as_of(s, as_of)
 
 
+B_SOURCES: tuple[str, ...] = ("yahoo", "fmp")
+
+
+def _gate_collect(
+    kf: kfrench.KFData,
+    *,
+    ndx: pd.Series,
+    ndx_second: pd.Series,
+    qqq: pd.Series,
+    qqq_second: pd.Series | None,
+    qqq_name: str,
+    min_firms: int,
+    ndx_splice: str | None,
+) -> tuple[list[str], list[str]]:
+    """Ruling R29: the full data-gate output for an exploratory vendor-swap run that must not
+    stop on an abort. Runs `bd.gate`'s steps in its order with its arguments, but records each
+    abort (returned second) instead of raising, so every later step still reports."""
+    lines: list[str] = []
+    aborts: list[str] = []
+
+    def step(fn: Any) -> None:
+        try:
+            lines.extend(fn() or [])
+        except bd.DataGateError as exc:
+            aborts.append(str(exc))
+
+    step(
+        lambda: bd._check_levels(
+            kf, {"ndx": ndx, "ndx_second": ndx_second, "qqq": qqq, "qqq_second": qqq_second}
+        )
+    )
+    step(lambda: bd._check_daily_vs_monthly(kf, min_firms))
+    step(lambda: bd._check_second_source("^NDX", ndx, ndx_second, strict_until=ndx_splice))
+    if qqq_second is None:
+        lines.append("QQQ second source skipped: no FMP key (not an abort)")
+    else:
+        step(lambda: bd._check_second_source(qqq_name, qqq, qqq_second, allow_single_tick=True))
+    if len(kf.ff_m) and kf.ff_m.index.max() >= bd.RF_CHANGE:
+        lines.append("FRED/KF RF source changes at 2024-06: read RF across it with care")
+    lines += bd._big_daily_moves(
+        {
+            "ind49_d": kf.ind49_d,
+            "ind10_d": kf.ind10_d,
+            "p6_d": kf.p6_d,
+            "ff_d": kf.ff_d[["Mkt-RF", "SMB", "HML"]],
+            "ndx": ndx.dropna().pct_change().dropna(),
+            "qqq": qqq.dropna().pct_change().dropna(),
+        }
+    )
+    return lines, aborts
+
+
 def _load_design_inputs(
-    cfg: dict, *, download: bool, as_of: str | None
-) -> tuple[kfrench.KFData, Path, dict[str, pd.Series], list[str], pd.Series | None]:
-    """Load KF vintage, Yahoo ^NDX/^IXIC/QQQ, FRED NASDAQ100, FMP QQQ, and run the data gate."""
+    cfg: dict,
+    *,
+    download: bool,
+    as_of: str | None,
+    b_source: str = "yahoo",
+    exploratory: bool = False,
+) -> tuple[kfrench.KFData, Path, dict[str, pd.Series], list[str], pd.Series | None, list[str]]:
+    """Load KF vintage, Yahoo ^NDX/^IXIC/QQQ, FRED NASDAQ100, FMP QQQ, and run the data gate.
+
+    `b_source="fmp"` (only with `exploratory`): B takes FMP's dividend-adjusted QQQ from the
+    splice instead of Yahoo's, and Yahoo becomes the QQQ second source (ruling R29); the gate
+    then never stops the run, its aborts are returned last, for the report header.
+    """
     import collect
     import fred
 
+    if b_source not in B_SOURCES:
+        raise ValueError(f"b_source must be one of {B_SOURCES}, got {b_source!r}")
+    if b_source != "yahoo" and not exploratory:
+        raise RuntimeError("--b-source fmp is a vendor-swap sensitivity: --exploratory only")
     vdir = (
         kfrench.download(datetime.now(UTC).strftime("%Y-%m-%d"))
         if download
@@ -1822,18 +1914,34 @@ def _load_design_inputs(
     if missing:
         raise bd.DataGateError(f"missing Yahoo close series for: {', '.join(missing)}")
     ndx_second = fred.fetch_fred_series("NASDAQ100", as_of=as_of)
-    qqq_second = _fetch_fmp_qqq(as_of=as_of)
-    warnings = bd.gate(
-        kf,
-        ndx=closes["^NDX"],
-        ndx_second=ndx_second,
-        qqq=closes["QQQ"],
-        qqq_second=qqq_second,
-        min_firms=int(cfg["min_firms"]),
-        ndx_splice=str(cfg["qqq_splice"]),
-    )
+    fmp_qqq = _fetch_fmp_qqq(as_of=as_of)
+    gate_kw = {"min_firms": int(cfg["min_firms"]), "ndx_splice": str(cfg["qqq_splice"])}
+    aborts: list[str] = []
+    if b_source == "fmp":
+        if fmp_qqq is None:
+            raise bd.DataGateError("--b-source fmp: no FMP dividend-adjusted QQQ series")
+        yahoo_qqq = closes["QQQ"]
+        closes = {**closes, "QQQ": fmp_qqq.rename("QQQ")}
+        warnings, aborts = _gate_collect(
+            kf,
+            ndx=closes["^NDX"],
+            ndx_second=ndx_second,
+            qqq=closes["QQQ"],
+            qqq_second=yahoo_qqq,
+            qqq_name="QQQ FMP (B) vs Yahoo adjusted",
+            **gate_kw,
+        )
+    else:
+        warnings = bd.gate(
+            kf,
+            ndx=closes["^NDX"],
+            ndx_second=ndx_second,
+            qqq=closes["QQQ"],
+            qqq_second=fmp_qqq,
+            **gate_kw,
+        )
     qqq_divs = _fetch_qqq_div_yield(as_of=as_of)
-    return kf, vdir, closes, warnings, qqq_divs
+    return kf, vdir, closes, warnings, qqq_divs, aborts
 
 
 # ---- confirmation stage: spec lock, carried validation, rerun guard (spec §8, §11) -----
@@ -1952,12 +2060,41 @@ def stage_guard(
 def _exploratory_banner(meta: Mapping[str, Any]) -> list[str]:
     if not meta.get("exploratory"):
         return []
-    probs = "; ".join(str(x) for x in meta.get("lock_problems", [])) or "none recorded"
+    probs = [str(x) for x in meta.get("lock_problems", [])]
+    why = (
+        f"the spec lock or a clean tree did not hold at run start ({'; '.join(probs)}), so "
+        "`git_sha` does not describe the code that ran"
+        if probs
+        else "the tree was clean and the spec hashed to the lock at run start"
+    )
+    swap = (
+        " Benchmark B uses FMP's dividend-adjusted QQQ from the splice (vendor-swap "
+        "sensitivity, `--b-source fmp`)."
+        if meta.get("b_source") == "fmp"
+        else ""
+    )
     return [
-        "> **[EXPLORATORY RUN]** Started with `--exploratory`: the spec lock or a clean tree "
-        f"did not hold at run start ({probs}). `git_sha` does not describe the code that ran; "
-        "do not quote this run as the locked result.",
+        f"> **[EXPLORATORY RUN]** Started with `--exploratory`: {why}.{swap} Not the locked "
+        "result: do not quote it as one, and its carried JSON can never feed the confirmation.",
         "",
+    ]
+
+
+def _gate_header(meta: Mapping[str, Any]) -> list[str]:
+    """Ruling R29: an exploratory vendor-swap run prints the gate verdict and its full output
+    in the header, and says in one line that an abort did not stop it."""
+    if meta.get("b_source") != "fmp":
+        return []
+    aborts = [str(a) for a in meta.get("gate_aborts", [])]
+    verdict = "**ABORT** — " + " | ".join(f"`{a}`" for a in aborts) if aborts else "**PASS**"
+    return [
+        f"- **Data gate (ruling R29; B = FMP QQQ, second source = Yahoo QQQ):** {verdict}.",
+        "  - A gate abort does NOT stop this exploratory run (ruling R29); a locked run would "
+        "have stopped here."
+        if aborts
+        else "  - No abort rule fired.",
+        "  - Full gate output:",
+        *(f"    - {w}" for w in meta.get("gate_warnings", [])),
     ]
 
 
@@ -6223,12 +6360,31 @@ def _load_etf_inputs(
 
 
 def _default_stem(stage: str, args: argparse.Namespace) -> Path:
+    """Output stem; an exploratory run never writes over the published stage outputs."""
     name = f"beat_qqq_test_{stage}"
     if args.as_of is not None:
         name += f"_asof_{args.as_of}"
     if args.exploratory:
         name += "_exploratory"
-    return Path(args.stem or _ROOT / "data" / name)
+    stem = Path(args.stem or _ROOT / "data" / name)
+    published = (_ROOT / "data" / f"beat_qqq_test_{stage}").resolve()
+    if args.exploratory and stem.resolve() == published:
+        raise RuntimeError(
+            f"--exploratory would overwrite the published {published}.*: pass another --stem"
+        )
+    return stem
+
+
+def exploratory_carried_path(stem: Path) -> Path:
+    """Carried JSON beside an exploratory design run: data/beat_qqq_test_design_fmpB ->
+    data/beat_qqq_carried_fmpB.json; never the default CARRIED_PATH."""
+    stem = Path(stem)
+    base = "beat_qqq_test_design"
+    suffix = stem.name[len(base) :] if stem.name.startswith(base) else f"_{stem.name}"
+    out = stem.parent / f"beat_qqq_carried{suffix or '_exploratory'}.json"
+    if out.resolve() == Path(CARRIED_PATH).resolve():
+        out = stem.parent / "beat_qqq_carried_exploratory.json"
+    return out
 
 
 def _run_etf_cli(args: argparse.Namespace, full_cfg: dict) -> None:
@@ -6302,6 +6458,15 @@ def build_parser() -> argparse.ArgumentParser:
             "row EXPLORATORY, writes data/beat_qqq_test_<stage>_exploratory.* and no hand-off JSON."
         ),
     )
+    p.add_argument(
+        "--b-source",
+        choices=B_SOURCES,
+        default="yahoo",
+        help=(
+            "design + --exploratory only: QQQ vendor for B from the splice (fmp = FMP "
+            "dividend-adjusted, Yahoo then the gate's second source; ruling R29)."
+        ),
+    )
     return p
 
 
@@ -6312,6 +6477,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("--exploratory is not allowed with --stage confirm (the sealed stage)")
     if args.stage == "confirm" and args.download:
         parser.error("--download is not allowed with --stage confirm (finding SEAL-3)")
+    if args.b_source != "yahoo" and (args.stage != "design" or not args.exploratory):
+        parser.error("--b-source fmp needs --stage design and --exploratory (ruling R29)")
     full_cfg = load_run_config()
     cfg = full_cfg["beat_qqq_test"]
     if args.stage == "etf":
@@ -6331,8 +6498,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         return
 
     problems = stage_guard("design", exploratory=bool(args.exploratory))
-    kf, vdir, closes, warnings, qqq_divs = _load_design_inputs(
-        cfg, download=bool(args.download), as_of=args.as_of
+    stem = _default_stem("design", args)
+    kf, vdir, closes, warnings, qqq_divs, gate_aborts = _load_design_inputs(
+        cfg,
+        download=bool(args.download),
+        as_of=args.as_of,
+        b_source=str(args.b_source),
+        exploratory=bool(args.exploratory),
     )
     res = run_design(
         cfg,
@@ -6344,11 +6516,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         as_of=args.as_of,
         exploratory=bool(args.exploratory),
         lock_problems=problems,
+        b_source=str(args.b_source),
+        gate_aborts=gate_aborts,
     )
+    carried_out = exploratory_carried_path(stem) if args.exploratory else CARRIED_PATH
     write_design_outputs(
         res,
-        stem=_default_stem("design", args),
-        carried_path=None if args.as_of is not None else CARRIED_PATH,
+        stem=stem,
+        carried_path=None if args.as_of is not None else carried_out,
         trials_path=TRIALS_PATH,
         as_of=args.as_of,
         rerun=bool(args.rerun),

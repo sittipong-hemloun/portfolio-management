@@ -354,7 +354,9 @@ def test_real_trial_ledger_has_current_header_and_backfilled_dirty_flags() -> No
 # ---- end-to-end synthetic design stage, report, flex, sensitivities & JSON -------------
 
 
-def test_report_md_has_read_first_and_sha_sections(tmp_path: Path) -> None:
+def test_report_md_has_read_first_and_sha_sections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     kf, closes, qqq_divs = _synthetic_design_inputs(seed=7)
     sub_configs = {"A02": br.CONFIGS["A02"], "A03": br.CONFIGS["A03"]}
     fake_shas = {
@@ -425,7 +427,7 @@ def test_report_md_has_read_first_and_sha_sections(tmp_path: Path) -> None:
     # D5: every candidate's sensitivity endpoints are columns of the design CSV
 
     # An exploratory run is labelled in the report, the sidecar and the ledger row, and
-    # writes no carried JSON (it can never feed the sealed confirmation).
+    # never writes the default carried JSON (that path feeds the sealed confirmation).
     ex_meta = {**res["meta"], "exploratory": True, "lock_problems": ["uncommitted changes: x"]}
     ex_md = bt.format_design_report(
         res["table"],
@@ -439,15 +441,16 @@ def test_report_md_has_read_first_and_sha_sections(tmp_path: Path) -> None:
         CFG,
     )
     assert "[EXPLORATORY RUN]" in ex_md and "uncommitted changes: x" in ex_md
-    ex_carried = tmp_path / "ex_carried.json"
     ex_trials = tmp_path / "ex_trials.csv"
+    default_carried = tmp_path / "default_carried.json"
+    monkeypatch.setattr(bt, "CARRIED_PATH", default_carried)
     bt.write_design_outputs(
         {**res, "meta": ex_meta, "report_md": ex_md},
         stem=tmp_path / "ex_design",
-        carried_path=ex_carried,
+        carried_path=default_carried,
         trials_path=ex_trials,
     )
-    assert not ex_carried.exists()
+    assert not default_carried.exists()
     with ex_trials.open(newline="") as f:
         ex_row = next(csv.DictReader(f))
     assert ex_row["notes"].startswith("EXPLORATORY; ")
@@ -2366,3 +2369,123 @@ def test_thb_schedule_loso_and_decade_split() -> None:
         mask = np.array([f"{(y // 10) * 10}s" == r["decade"] for y in years])
         want = st.endpoints(res_h1.wealth[mask, m0], res_b.wealth[mask, m0])
         assert r["E1_60"] == pytest.approx(want["E1"]) and r["n_cohorts"] == int(mask.sum())
+
+
+# ---- exploratory vendor swap: --b-source fmp (ruling R29) ------------------------------
+
+
+def test_b_source_fmp_flag_guards_and_no_overwrite_paths() -> None:
+    """--b-source fmp needs --stage design and --exploratory; an exploratory run never writes
+    over the published design outputs or the default carried JSON."""
+    for argv in (
+        ["--stage", "design", "--b-source", "fmp"],
+        ["--stage", "etf", "--exploratory", "--b-source", "fmp"],
+        ["--stage", "confirm", "--b-source", "fmp"],
+    ):
+        with pytest.raises(SystemExit):
+            bt.main(argv)
+    args = bt.build_parser().parse_args(["--stage", "design", "--exploratory"])
+    assert bt._default_stem("design", args).name == "beat_qqq_test_design_exploratory"
+    published = str(bt._ROOT / "data" / "beat_qqq_test_design")
+    bad = bt.build_parser().parse_args(["--stage", "design", "--exploratory", "--stem", published])
+    with pytest.raises(RuntimeError, match="overwrite the published"):
+        bt._default_stem("design", bad)
+    ok = bt.build_parser().parse_args(
+        ["--stage", "design", "--exploratory", "--b-source", "fmp", "--stem", "x/y_fmpB"]
+    )
+    assert bt._default_stem("design", ok) == Path("x/y_fmpB")
+    assert bt.exploratory_carried_path(Path("data/beat_qqq_test_design_fmpB")) == Path(
+        "data/beat_qqq_carried_fmpB.json"
+    )
+    same = bt.exploratory_carried_path(bt.CARRIED_PATH.parent / "beat_qqq_test_design")
+    assert same.name == "beat_qqq_carried_exploratory.json" and same != bt.CARRIED_PATH
+    with pytest.raises(RuntimeError, match="--exploratory only"):
+        bt._load_design_inputs(CFG, download=False, as_of=None, b_source="fmp")
+
+
+def test_gate_collect_matches_gate_and_records_aborts() -> None:
+    """R29: the non-raising gate runs bd.gate's steps in order: same lines on inputs that
+    pass, and an abort is recorded (not raised) while later steps still report."""
+    kf, closes, _ = _synthetic_design_inputs(seed=3)
+    kw = {"min_firms": 10, "ndx_splice": "1999-03-10"}
+    ndx, qqq = closes["^NDX"], closes["QQQ"]
+    try:
+        want: list[str] | str = bd.gate(
+            kf, ndx=ndx, ndx_second=ndx.copy(), qqq=qqq, qqq_second=qqq.copy(), **kw
+        )
+    except bd.DataGateError as exc:
+        want = str(exc)
+    got, aborts = bt._gate_collect(
+        kf,
+        ndx=ndx,
+        ndx_second=ndx.copy(),
+        qqq=qqq,
+        qqq_second=qqq.copy(),
+        qqq_name="QQQ adjusted",
+        **kw,
+    )
+    if isinstance(want, str):
+        assert aborts and aborts[0] == want
+    else:
+        assert got == want and aborts == []
+    shifted = qqq.copy()
+    shifted.loc["2003-06-30":] *= 1.008  # permanent 0.8%: one breach that never nets
+    got2, aborts2 = bt._gate_collect(
+        kf,
+        ndx=ndx,
+        ndx_second=ndx.copy(),
+        qqq=qqq,
+        qqq_second=shifted,
+        qqq_name="QQQ FMP (B) vs Yahoo adjusted",
+        **kw,
+    )
+    assert any("QQQ FMP (B) vs Yahoo adjusted" in a and "2-month" in a for a in aborts2)
+    assert any(ln.startswith("^NDX vs second source") for ln in got2)
+
+
+def test_cli_design_fmp_b_exploratory_writes_labelled_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--stage design --exploratory --b-source fmp: the gate abort is in the header and does
+    not stop the run; outputs go to --stem and a flagged carried JSON beside it; the default
+    carried JSON is untouched; one ledger row says EXPLORATORY and b_source=fmp."""
+    kf, closes, qqq_divs = _synthetic_design_inputs(seed=7)
+    abort = "QQQ FMP (B) vs Yahoo adjusted: 2-month cumulative return differs (synthetic)"
+    calls: list[dict] = []
+
+    def _fake_load(cfg: dict, **kw: object) -> tuple:
+        calls.append(dict(kw))
+        return kf, None, closes, ["synthetic gate line"], qqq_divs, [abort]
+
+    orig_run_design = bt.run_design
+
+    def _fast_design(*a: object, **kw: object) -> dict:
+        kw["configs"] = {"A02": br.CONFIGS["A02"], "A03": br.CONFIGS["A03"]}
+        kw["boot_override"] = {"output_B": 19, "cohort_B": 19}
+        kw["prior_trials"] = 60
+        return orig_run_design(*a, **kw)  # type: ignore[arg-type]
+
+    default_carried = tmp_path / "beat_qqq_carried.json"
+    default_carried.write_text("{}\n")
+    monkeypatch.setattr(bt, "_load_design_inputs", _fake_load)
+    monkeypatch.setattr(bt, "run_design", _fast_design)
+    monkeypatch.setattr(bt, "stage_guard", lambda stage, *, exploratory, **k: [])
+    monkeypatch.setattr(bt, "CARRIED_PATH", default_carried)
+    monkeypatch.setattr(bt, "TRIALS_PATH", tmp_path / "trials.csv")
+    stem = tmp_path / "beat_qqq_test_design_fmpB"
+    bt.main(["--stage", "design", "--exploratory", "--b-source", "fmp", "--stem", str(stem)])
+    assert calls == [{"download": False, "as_of": None, "b_source": "fmp", "exploratory": True}]
+    md = stem.with_suffix(".md").read_text()
+    assert "[EXPLORATORY RUN]" in md and "--b-source fmp" in md
+    assert "Data gate (ruling R29" in md and "does NOT stop this exploratory run" in md
+    assert abort in md and "synthetic gate line" in md and "**FMP**" in md
+    carried = json.loads((tmp_path / "beat_qqq_carried_fmpB.json").read_text())
+    assert carried["exploratory"] is True and carried["b_source"] == "fmp"
+    assert default_carried.read_text() == "{}\n"
+    meta = json.loads(stem.with_suffix(".csv.meta.json").read_text())
+    assert meta["b_source"] == "fmp" and meta["gate_aborts"] == [abort]
+    with (tmp_path / "trials.csv").open(newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 1 and rows[0]["stage"] == "design"
+    assert rows[0]["notes"].startswith("EXPLORATORY; ") and "b_source=fmp" in rows[0]["notes"]
+    assert "data gate ABORT" in rows[0]["notes"]
