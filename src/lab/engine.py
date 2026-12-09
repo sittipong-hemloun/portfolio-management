@@ -71,6 +71,36 @@ class SyntheticLeg:
 
 
 @dataclass(frozen=True)
+class ProxyLeg:
+    """Pre-inception history for one traded ticker, used only by `--extend-proxy` runs.
+
+    `source` is `KF49:<Ind>` (Ken French 49-industry VW daily returns), `KF49:<A>+<B>+...`
+    (equal daily mix of those industries) or `YF:<TICKER>` (a yfinance adjusted close). The
+    proxy's daily returns, net of `fee_annual`, are chained into the real series from `splice`
+    (default: the real series' first close), so the level never jumps at the join."""
+
+    ticker: str
+    source: str
+    fee_annual: float = 0.0
+    splice: str | None = None
+
+
+@dataclass(frozen=True)
+class DipAddRule:
+    """Extra contributions after a drawdown: when the portfolio's own TWR drawdown known at
+    month-end `m` is `<= trigger`, add `k` x the plan's monthly amount for `months` months.
+    One episode at a time; the rule re-arms only after the drawdown recovers above `trigger`."""
+
+    trigger: float
+    k: float
+    months: int
+
+    @property
+    def label(self) -> str:
+        return f"dd<={self.trigger:.0%} +{self.k:g}x {self.months}m"
+
+
+@dataclass(frozen=True)
 class IdeaSpec:
     """Pre-registration metadata and execution rules for one pluggable Beat-QQQ idea."""
 
@@ -93,6 +123,13 @@ class IdeaSpec:
     invalidation: str = ""
     trials_count: int = 1
     params: Mapping[str, object] = field(default_factory=dict)
+    # Extra annual drag on the `MEM` memory proxy beyond its 0.65% fee (e.g. DRAM's ~0.7%
+    # swap spread on ~43% of NAV, the basis of RESEARCH_2026-12-06 section 1.2).
+    mem_extra_drag: float = 0.0
+    # `--extend-proxy` only: pre-inception history per ticker, and the pre-registered
+    # out-of-sample cohort cut (starts strictly before this date are the OOS test).
+    proxy_legs: tuple[ProxyLeg, ...] = ()
+    oos_before: str | None = None
 
     def __post_init__(self) -> None:
         if self.channel not in CHANNELS:
@@ -161,6 +198,7 @@ class EvaluationResult:
     zero_cash_row: Mapping[str, object] | None
     span_start: str
     span_end: str
+    cohorts: pd.DataFrame | None = None
 
 
 def build_synthetic_leveraged(
@@ -183,6 +221,39 @@ def build_synthetic_leveraged(
     r_lev = (leg.leverage * r_u - borrow - leg.fee_annual / rows_py).clip(lower=-0.99)
     r_lev.iloc[0] = 0.0
     return (1.0 + r_lev).cumprod().rename(leg.name)
+
+
+def splice_proxy(
+    real: pd.Series | None,
+    proxy_level: pd.Series,
+    *,
+    fee_annual: float = 0.0,
+    splice: str | None = None,
+    name: str | None = None,
+) -> pd.Series:
+    """Chain a proxy's daily returns (net of `fee_annual`) into a real series at `splice`.
+
+    Returns are joined, never levels: proxy returns up to and including the splice day, the
+    real series' own returns after it. `splice` defaults to the real series' first close; with
+    no real series the result is the proxy alone. The level is 1.0 on the proxy's first day."""
+    p = proxy_level.dropna().astype(float).sort_index()
+    if p.empty:
+        raise ValueError("splice_proxy: empty proxy series")
+    rows_py = ls.rows_per_year(p.index)
+    r_p = (p / p.shift(1) - 1.0) - fee_annual / rows_py
+    r_p.iloc[0] = 0.0
+    r_real = pd.Series(dtype=float)
+    if real is not None and not real.dropna().empty:
+        rr = real.dropna().astype(float).sort_index()
+        s = pd.Timestamp(splice) if splice is not None else pd.Timestamp(rr.index[0])
+        r_real = (rr / rr.shift(1) - 1.0).loc[rr.index > s].dropna()
+        r_p = r_p.loc[r_p.index <= s]
+        if r_p.empty:
+            raise ValueError(f"splice_proxy: proxy has no history on/before {s.date()}")
+    ret = pd.concat([r_p, r_real])
+    ret = ret[~ret.index.duplicated(keep="first")].sort_index()
+    out = (1.0 + ret).cumprod()
+    return out.rename(name or (real.name if real is not None else proxy_level.name))
 
 
 def build_lab_panel(
@@ -368,11 +439,22 @@ def _simulate_lab_window(
     band_pp: float,
     deep_dip_dd: float,
     deep_dip_cap: float,
+    dip_rule: DipAddRule | None = None,
+    contrib_path: np.ndarray | None = None,
+    blocked: np.ndarray | None = None,
 ) -> dict[str, object]:
-    """Simulate one `horizon`-month window (plus flexible extension to Month 84)."""
+    """Simulate one `horizon`-month window (plus flexible extension to Month 84).
+
+    `dip_rule` adds extra contributions from the window's own known TWR drawdown;
+    `contrib_path` replaces the monthly amounts outright (how a benchmark receives the very
+    same cash flows); `blocked` (horizon x assets, bool) keeps new money out of an asset that
+    month (kill-switch: its share goes to the unblocked assets, or to cash if none)."""
     cost = cost_bps / 10_000.0
     monthly_rep = (1.0 - initial_share) / horizon
     n_assets = px.shape[1]
+    contribs = np.zeros(horizon, dtype=float)
+    dip_left = 0
+    dip_armed = True
 
     init_usd = initial_share / float(fx_vals[0])
     vals = w_mat[0] * init_usd * (1.0 - cost)
@@ -391,17 +473,43 @@ def _simulate_lab_window(
     cum_contrib = initial_share
 
     for m in range(horizon):
-        if cash > 0:
-            cash *= 1.0 + float(rates[m]) / 12.0
         v_before_rep = (float(vals.sum()) + cash) * float(fx_vals[m])
-        add_usd = monthly_rep / float(fx_vals[m])
-        cum_contrib += monthly_rep
+        if contrib_path is not None:
+            add_rep = float(contrib_path[m])
+        else:
+            add_rep = monthly_rep
+            if dip_rule is not None:
+                dd_known = float(twr_dd_path[m]) if m > 0 else 0.0
+                if dip_left == 0 and not dip_armed and dd_known > dip_rule.trigger:
+                    dip_armed = True
+                if dip_left == 0 and dip_armed and dd_known <= dip_rule.trigger:
+                    dip_left = int(dip_rule.months)
+                    dip_armed = False
+                if dip_left > 0:
+                    add_rep += float(dip_rule.k) * monthly_rep
+                    dip_left -= 1
+        contribs[m] = add_rep
+        add_usd = add_rep / float(fx_vals[m])
+        cum_contrib += add_rep
 
         w_tgt = w_mat[m]
         c_tgt = float(c_vec[m])
+        if blocked is not None and bool(np.any(blocked[m] & (w_tgt > 0))):
+            free = (~blocked[m]) & (w_tgt > 0)
+            moved = float(w_tgt[~free].sum())
+            w_tgt = np.where(free, w_tgt, 0.0)
+            if free.any():
+                w_tgt = w_tgt * (1.0 + moved / float(w_tgt.sum()))
+            else:
+                c_tgt += moved
         w_sum = float(w_tgt.sum())
 
-        if rebalance_mode == "dynamic":
+        if rebalance_mode == "dynamic" and blocked is not None and bool(np.any(blocked[m])):
+            # Kill-switch: stop adding, never sell - new money only, by the unblocked weights.
+            if w_sum > 0:
+                vals = _contrib_cashflow(vals, add_usd * w_sum, w_tgt / w_sum, cost)
+            cash += add_usd * c_tgt
+        elif rebalance_mode == "dynamic":
             tot_before = float(vals.sum()) + cash + add_usd
             tgt_vals = w_tgt * tot_before
             tgt_cash = c_tgt * tot_before
@@ -457,12 +565,14 @@ def _simulate_lab_window(
                     vals[act] = _contrib_cashflow(vals[act], eq_add, sub_w, cost)
 
         vals = vals * (px[m + 1] / px[m])
+        if cash > 0:
+            cash *= 1.0 + float(rates[m]) / 12.0
         tot_post_usd = float(vals.sum()) + cash
         cash_shares.append(cash / tot_post_usd if tot_post_usd > 0 else 0.0)
         w_post_rep = tot_post_usd * float(fx_vals[m + 1])
         wealth_path[m + 1] = w_post_rep
 
-        denom = v_before_rep + monthly_rep
+        denom = v_before_rep + add_rep
         if denom > 0:
             twr_nav *= w_post_rep / denom
             twr_peak = max(twr_peak, twr_nav)
@@ -505,30 +615,31 @@ def _simulate_lab_window(
         "cash_med": float(np.median(cash_shares)) if cash_shares else 0.0,
         "wealth_path": wealth_path,
         "twr_dd_path": twr_dd_path,
+        "contribs": contribs,
+        "total_contrib": float(initial_share + contribs.sum()),
     }
 
 
-def _approx_neff(
-    log_diffs: np.ndarray, block: int = 60, n_boot: int = 800, seed: int = 20261205
-) -> float:
-    """Circular block-bootstrap effective sample size `n_eff = Var_iid / Var_block`."""
+def _approx_neff(log_diffs: np.ndarray, *, horizon: int = 60) -> float:
+    """Bartlett/Newey-West effective sample size for overlapping `horizon`-month windows,
+    capped strictly by the number of non-overlapping `horizon`-month periods `(n + h) / h`."""
     n = len(log_diffs)
     if n < 6:
         return NAN
-    var_x = float(np.var(log_diffs, ddof=1))
-    if var_x <= 1e-16:
+    x = np.asarray(log_diffs, dtype=float)
+    x = x - float(np.mean(x))
+    denom = float(np.dot(x, x))
+    if denom <= 1e-16:
         return NAN
-    blk = max(2, min(block, n // 2))
-    rng = np.random.default_rng(seed)
-    n_blk = int(math.ceil(n / blk))
-    starts = rng.integers(0, n, size=(n_boot, n_blk))
-    offsets = np.arange(blk)
-    idx = (starts[:, :, None] + offsets[None, None, :]) % n
-    samples = log_diffs[idx.reshape(n_boot, -1)[:, :n]]
-    var_boot = float(np.var(samples.mean(axis=1), ddof=1))
-    if var_boot <= 1e-16:
-        return NAN
-    return float(min(n, max(1.0, var_x / var_boot)))
+    max_lag = min(max(horizon - 1, 1), n - 1)
+    lrv_mult = 1.0
+    for k in range(1, max_lag + 1):
+        rho_k = float(np.dot(x[:-k], x[k:]) / denom)
+        lrv_mult += 2.0 * (1.0 - k / (max_lag + 1.0)) * rho_k
+    n_nonoverlap = float(n + horizon) / float(max(horizon, 1))
+    if lrv_mult <= 1e-9:
+        return max(1.0, n_nonoverlap)
+    return float(min(n_nonoverlap, max(1.0, n / lrv_mult)))
 
 
 def _eval_slice(
@@ -547,8 +658,15 @@ def _eval_slice(
     ratio_label: str,
     currency_label: str,
     cash_label: str,
+    start_window: tuple[pd.Timestamp | None, pd.Timestamp | None] = (None, None),
 ) -> dict[str, object] | None:
-    n_starts = len(dates) - horizon
+    lo, hi = start_window
+    starts = [
+        i
+        for i in range(max(len(dates) - horizon, 0))
+        if (lo is None or dates[i] >= lo) and (hi is None or dates[i] < hi)
+    ]
+    n_starts = len(starts)
     if n_starts <= 0:
         return None
     flex_extra = max(DEFAULT_FLEX_CEILING - horizon, 0)
@@ -557,7 +675,7 @@ def _eval_slice(
 
     p_outs = []
     q_outs = []
-    for i in range(n_starts):
+    for i in starts:
         end_i = min(i + horizon + flex_extra + 1, len(dates))
         p_outs.append(
             _simulate_lab_window(
@@ -607,7 +725,7 @@ def _eval_slice(
     rel_dds = []
     ab_mults = []
     ab_flags = []
-    for i, (po, qo) in enumerate(zip(p_outs, q_outs, strict=True)):
+    for i, po, qo in zip(starts, p_outs, q_outs, strict=True):
         wp = np.asarray(po["wealth_path"], dtype=float)
         wb = np.asarray(qo["wealth_path"], dtype=float)
         ddp = np.asarray(po["twr_dd_path"], dtype=float)
@@ -644,9 +762,10 @@ def _eval_slice(
         "currency": currency_label,
         "cash_rate": cash_label,
         "starts": n_starts,
-        "start_date": dates[0].strftime("%Y-%m-%d"),
+        "start_date": dates[starts[0]].strftime("%Y-%m-%d"),
         "end_date": dates[-1].strftime("%Y-%m-%d"),
-        "n_eff": _approx_neff(log_diffs),
+        "last_start": dates[starts[-1]].strftime("%Y-%m-%d"),
+        "n_eff": _approx_neff(log_diffs, horizon=horizon),
         "E1": e1,
         "E2": e2,
         "beat_qqq": beat_q,
@@ -669,15 +788,31 @@ def _eval_slice(
     }
 
 
-def evaluate_idea(
+@dataclass(frozen=True)
+class PreparedIdea:
+    """An idea's point-in-time weights and aligned price arrays on its shared history."""
+
+    sub: LabPanel
+    assets: list[str]
+    w_all: np.ndarray
+    c_all: np.ndarray
+    px_all: np.ndarray
+    dd_all: np.ndarray
+    qqq_px_all: np.ndarray
+    lookahead_ok: bool
+    cash_label: str
+
+
+def prepare_idea(
     spec: IdeaSpec,
     panel: LabPanel,
     weights_fn: WeightsFn,
     *,
     bench: str = "QQQ",
     verify_lookahead: bool = True,
-) -> EvaluationResult:
-    """Run the full canonical Beat-QQQ evaluation on one pluggable idea."""
+) -> PreparedIdea:
+    """Restrict `panel` to the idea's shared history, run the look-ahead audit, and compute
+    every month's point-in-time target weights."""
     assets = [t for t in spec.tickers if t != CASH]
     if not assets:
         raise ValueError("IdeaSpec must contain at least one non-CASH ticker")
@@ -717,6 +852,82 @@ def evaluate_idea(
     dd_all = sub.sig_dd[assets].to_numpy(dtype=float)
     qqq_px_all = sub.exec_px[bench].to_numpy(dtype=float)
     cash_lbl = "FRED DFF" if sub.cash_rate is not None and not sub.cash_rate.empty else "0%"
+    return PreparedIdea(
+        sub=sub,
+        assets=assets,
+        w_all=w_all,
+        c_all=c_all,
+        px_all=px_all,
+        dd_all=dd_all,
+        qqq_px_all=qqq_px_all,
+        lookahead_ok=la_ok,
+        cash_label=cash_lbl,
+    )
+
+
+DEFAULT_COHORT_ERAS: tuple[tuple[str, str], ...] = (
+    ("1985-01-01", "1990-01-01"),
+    ("1990-01-01", "1995-01-01"),
+    ("1995-01-01", "2000-01-01"),
+    ("2000-01-01", "2005-01-01"),
+    ("2005-01-01", "2010-01-01"),
+    ("2010-01-01", "2015-01-01"),
+    ("2015-01-01", "2022-01-01"),
+)
+
+
+def cohort_table(
+    spec: IdeaSpec,
+    prep: PreparedIdea,
+    *,
+    eras: Sequence[tuple[str, str]] = DEFAULT_COHORT_ERAS,
+    horizon: int = 60,
+    initial_share: float = 0.20,
+) -> pd.DataFrame:
+    """Descriptive yardstick rows (`horizon`m, 20:80, USD) for cohorts starting in each era.
+    Each era holds about one independent `horizon`-month observation: read, never test."""
+    rows: list[dict[str, object]] = []
+    for lo, hi in eras:
+        res = _eval_slice(
+            prep.px_all,
+            prep.dd_all,
+            prep.qqq_px_all,
+            prep.w_all,
+            prep.c_all,
+            prep.sub.sig_dates,
+            prep.sub.cash_rate,
+            None,
+            spec=spec,
+            horizon=horizon,
+            initial_share=initial_share,
+            ratio_label="20:80",
+            currency_label="USD",
+            cash_label=prep.cash_label,
+            start_window=(pd.Timestamp(lo), pd.Timestamp(hi)),
+        )
+        if res is not None:
+            rows.append({"era": f"{lo[:4]}-{int(hi[:4]) - 1}", **res})
+    return pd.DataFrame(rows)
+
+
+def evaluate_idea(
+    spec: IdeaSpec,
+    panel: LabPanel,
+    weights_fn: WeightsFn,
+    *,
+    bench: str = "QQQ",
+    verify_lookahead: bool = True,
+    start_window: tuple[pd.Timestamp | None, pd.Timestamp | None] = (None, None),
+) -> EvaluationResult:
+    """Run the full canonical Beat-QQQ evaluation on one pluggable idea.
+
+    `start_window` restricts the cohorts (by start month) that are scored; every window still
+    runs on all later data. The verdict reads the scored cohorts only."""
+    prep = prepare_idea(spec, panel, weights_fn, bench=bench, verify_lookahead=verify_lookahead)
+    sub, la_ok, cash_lbl = prep.sub, prep.lookahead_ok, prep.cash_label
+    assets = prep.assets
+    w_all, c_all = prep.w_all, prep.c_all
+    px_all, dd_all, qqq_px_all = prep.px_all, prep.dd_all, prep.qqq_px_all
 
     rows: list[dict[str, object]] = []
     for h in spec.horizons:
@@ -736,6 +947,7 @@ def evaluate_idea(
                 ratio_label=rlbl,
                 currency_label="USD",
                 cash_label=cash_lbl,
+                start_window=start_window,
             )
             if res is not None:
                 rows.append(res)
@@ -767,6 +979,7 @@ def evaluate_idea(
             ratio_label="20:80",
             currency_label="THB",
             cash_label=cash_lbl,
+            start_window=start_window,
         )
 
     # Zero-cash bound whenever the strategy holds > 1% median cash and DFF was used.
@@ -787,6 +1000,7 @@ def evaluate_idea(
             ratio_label="20:80",
             currency_label="USD",
             cash_label="0%",
+            start_window=start_window,
         )
 
     # Honest stage verdict assignment (never promotes hindsight or unconfirmed ideas to PASS).
@@ -827,6 +1041,7 @@ def evaluate_idea(
         zero_cash_row=zero_cash_row,
         span_start=sub.sig_dates[0].strftime("%Y-%m-%d"),
         span_end=sub.sig_dates[-1].strftime("%Y-%m-%d"),
+        cohorts=cohort_table(spec, prep),
     )
 
 
@@ -904,6 +1119,28 @@ def format_idea_report_md(res: EvaluationResult, *, as_of: str | None = None) ->
             "ab_beat_qqq",
         ]
         lines += ["## 2. Currency (THB) & Cash-Rate Bounds", "", frame_md(edf[ecols], digits=3), ""]
+
+    if res.cohorts is not None and not res.cohorts.empty:
+        cdf = res.cohorts.set_index("era")
+        ccols = [
+            "starts",
+            "n_eff",
+            "E1",
+            "E2",
+            "beat_qqq",
+            "med",
+            "qqq_med",
+            "twr_dd_max",
+            "abandon_rate",
+        ]
+        lines += [
+            "## 3. Start-Era Cohorts (60m 20:80 USD) — descriptive only",
+            "",
+            "Each era holds about one independent 60-month observation: read it, never test on it.",
+            "",
+            frame_md(cdf[ccols], digits=3),
+            "",
+        ]
 
     lines += [
         "## Caveats",

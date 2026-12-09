@@ -35,6 +35,7 @@ from lab.engine import (  # noqa: E402
     build_synthetic_leveraged,
     evaluate_idea,
     format_idea_report_md,
+    splice_proxy,
 )
 
 EXPERIMENTS_DIR = _ROOT / "experiments"
@@ -342,9 +343,42 @@ def _parse_fred_signal(token: str) -> tuple[str, int]:
     return sid, int(lag)
 
 
+def _proxy_source_level(
+    source: str, closes: Mapping[str, pd.Series], kf_ind49: pd.DataFrame | None
+) -> pd.Series:
+    """Daily level of a `ProxyLeg.source`: `KF49:<Ind>[+<Ind>...]` or `YF:<TICKER>`."""
+    if source.startswith("YF:"):
+        tk = source[3:]
+        if tk not in closes or closes[tk].dropna().empty:
+            raise ValueError(f"proxy source {source!r}: no yfinance history")
+        return closes[tk].dropna().astype(float)
+    if source.startswith("KF49:"):
+        if kf_ind49 is None:
+            raise ValueError("KF49 proxy requested but no Ken French data loaded")
+        inds = [x.strip() for x in source[5:].split("+") if x.strip()]
+        missing = [i for i in inds if i not in kf_ind49.columns]
+        if missing:
+            raise ValueError(f"proxy source {source!r}: unknown KF49 industries {missing}")
+        r = kf_ind49[inds].astype(float)
+        r = r.where(r > -0.99)  # KF missing codes (-99.99) never enter a return
+        mix = r.mean(axis=1, skipna=False).dropna()
+        return (1.0 + mix).cumprod().rename(source)
+    raise ValueError(f"unknown proxy source {source!r} (use KF49:<Ind> or YF:<TICKER>)")
+
+
 def _fetch_closes_for_idea(
-    spec: IdeaSpec, as_of: str | None, period: str = "max"
+    spec: IdeaSpec,
+    as_of: str | None,
+    period: str = "max",
+    *,
+    extend_proxy: bool = False,
+    mem_extra_drag: float | None = None,
 ) -> tuple[dict[str, pd.Series], pd.Series | None, pd.Series | None]:
+    """Completed closes for an idea's tickers (+ SPY / QQQ), FRED DFF and DEXTHUS.
+
+    `extend_proxy` chains each `spec.proxy_legs` history before its ticker's inception and
+    replaces QQQ with the ^NDX-based QQQ proxy of `beat_qqq_test` (yield 1%, fee 0.20%,
+    spliced 1999-03-10). Ken French 1926-1984 rows are never read: proxies start 1985."""
     import collect
     import fred
     import growth_replay as gr
@@ -363,7 +397,15 @@ def _fetch_closes_for_idea(
         elif tk != CASH and tk not in syn_names and tk != "MEM":
             need.add(tk)
     for leg in spec.synthetic_legs:
-        need.add(leg.underlying)
+        if leg.underlying != "MEM" and leg.underlying not in syn_names:
+            need.add(leg.underlying)
+    if extend_proxy:
+        if not spec.proxy_legs:
+            raise ValueError(f"idea {spec.id} declares no proxy_legs for --extend-proxy")
+        need.add("^NDX")
+        for pl in spec.proxy_legs:
+            if pl.source.startswith("YF:"):
+                need.add(pl.source[3:])
 
     lev_cfg = RUN_CONFIG["leverage_test"]
     basket_cfg = lev_cfg["basket"]
@@ -402,9 +444,35 @@ def _fetch_closes_for_idea(
 
     if "MEM" in (*spec.tickers, *spec.signal_tickers):
         fee_core = float(lev_cfg["pairs"]["BASKET"]["fee_core"])
-        mem = gr.build_memory_proxy(closes, basket_cfg, fee_core)
+        drag = spec.mem_extra_drag if mem_extra_drag is None else float(mem_extra_drag)
+        mem = gr.build_memory_proxy(closes, basket_cfg, fee_core, extra_drag=drag)
         if not mem.empty:
             closes["MEM"] = mem
+
+    if extend_proxy:
+        import beat_qqq_data as bqd
+        import kfrench
+
+        kf_ind49 = None
+        if any(pl.source.startswith("KF49:") for pl in spec.proxy_legs):
+            kf_ind49 = kfrench.load(kfrench.latest_vintage()).ind49_d
+            kf_ind49 = kf_ind49.loc[kf_ind49.index >= pd.Timestamp("1985-01-01")]
+        for pl in spec.proxy_legs:
+            level = _proxy_source_level(pl.source, closes, kf_ind49)
+            fee = float(pl.fee_annual)
+            if pl.ticker == "MEM" and mem_extra_drag is not None:
+                fee += float(mem_extra_drag) - spec.mem_extra_drag
+            closes[pl.ticker] = splice_proxy(
+                closes.get(pl.ticker), level, fee_annual=fee, splice=pl.splice, name=pl.ticker
+            )
+        bq_cfg = RUN_CONFIG["beat_qqq_test"]
+        closes["QQQ"] = bqd.qqq_proxy(
+            closes["^NDX"],
+            closes["QQQ"],
+            y=float(bq_cfg["ndx_yield"]),
+            er=float(bq_cfg["qqq_er"]),
+            splice=str(bq_cfg["qqq_splice"]),
+        ).rename("QQQ")
 
     for leg in spec.synthetic_legs:
         if leg.underlying in closes:
@@ -428,32 +496,120 @@ def run_idea_cli(
     cost_bps: float | None = None,
     write_ledger: bool = True,
     period: str = "max",
+    extend_proxy: bool = False,
+    mem_extra_drag: float | None = None,
 ) -> EvaluationResult:
-    """Load, fetch, verify zero-look-ahead, evaluate, save report, and update ledger."""
+    """Load, fetch, verify zero-look-ahead, evaluate, save report, and update ledger.
+
+    `extend_proxy` runs the idea on its pre-inception proxy history and scores only cohorts
+    starting before `spec.oos_before` (the pre-registered out-of-sample test); its ledger row
+    is `<id>X`. `mem_extra_drag` overrides the MEM drag as a sensitivity: never in the ledger."""
     import runmeta
 
     path = _find_idea_path(idea_id)
     spec, weights_fn = load_idea_module(path)
     if cost_bps is not None:
         spec = IdeaSpec(**{**spec.__dict__, "cost_bps": float(cost_bps)})
+    if extend_proxy and not spec.oos_before:
+        raise SystemExit(f"idea {spec.id} has no pre-registered oos_before for --extend-proxy")
 
-    closes, cash_rate, fx_rate = _fetch_closes_for_idea(spec, as_of, period=period)
-    panel = build_lab_panel(closes, benchmark="SPY", cash_rate=cash_rate, fx_rate=fx_rate)
-    res = evaluate_idea(spec, panel, weights_fn, bench="QQQ", verify_lookahead=True)
+    closes, cash_rate, fx_rate = _fetch_closes_for_idea(
+        spec, as_of, period=period, extend_proxy=extend_proxy, mem_extra_drag=mem_extra_drag
+    )
+    panel = build_lab_panel(
+        closes,
+        benchmark="QQQ" if extend_proxy else "SPY",
+        cash_rate=cash_rate,
+        fx_rate=fx_rate,
+    )
+    window = (None, pd.Timestamp(spec.oos_before)) if extend_proxy else (None, None)
+    res = evaluate_idea(
+        spec, panel, weights_fn, bench="QQQ", verify_lookahead=True, start_window=window
+    )
 
+    suffix = ""
+    if extend_proxy:
+        suffix += "_ext"
+    if mem_extra_drag is not None:
+        suffix += f"_memdrag{round(float(mem_extra_drag) * 10_000):d}bp"
     IDEAS_OUT_DIR.mkdir(parents=True, exist_ok=True)
-    stem = IDEAS_OUT_DIR / f"{spec.id}_{spec.slug}"
+    stem = IDEAS_OUT_DIR / f"{spec.id}_{spec.slug}{suffix}"
     res.summary.to_csv(stem.with_suffix(".csv"), index=False)
     md = format_idea_report_md(res, as_of=as_of)
+    if extend_proxy:
+        md = _extend_block_md(spec, res) + md
+    if mem_extra_drag is not None:
+        md = (
+            f"> **Sensitivity run:** MEM extra drag `{float(mem_extra_drag):.2%}`/yr instead of "
+            f"the pre-registered `{spec.mem_extra_drag:.2%}` (not written to the ledger).\n\n" + md
+        )
     stem.with_suffix(".md").write_text(md)
     runmeta.write_sidecar(
         stem.with_suffix(".csv"),
         runmeta.run_meta(as_of=as_of, idea_id=spec.id, slug=spec.slug, verdict=res.verdict),
     )
-    if write_ledger:
-        upsert_ledger(result_to_ledger_row(res))
+    if write_ledger and mem_extra_drag is None:
+        row = result_to_ledger_row(res)
+        if extend_proxy:
+            prim = res.primary_row
+            row.update(
+                id=f"{spec.id}X",
+                slug=f"{spec.slug}_ext",
+                trials_added=1,
+                span=f"{str(prim['start_date'])[:7]}..{str(prim['last_start'])[:7]} starts",
+                notes=(
+                    f"[OOS proxy cohorts < {spec.oos_before}] 60m E1={float(prim['E1']):+.3f}, "
+                    f"E2={float(prim['E2']):+.3f}, n_eff={float(prim['n_eff']):.1f} -> "
+                    + (
+                        "consistent (E1>0 & E2>0)"
+                        if float(prim["E1"]) > 0 and float(prim["E2"]) > 0
+                        else "NOT consistent"
+                    )
+                ),
+            )
+        upsert_ledger(row)
     print(md)
     return res
+
+
+def _extend_block_md(spec: IdeaSpec, res: EvaluationResult) -> str:
+    """Header block of an `--extend-proxy` report: proxies and the pre-registered OOS rule."""
+    prim = res.primary_row
+    e1, e2 = float(prim["E1"]), float(prim["E2"])
+    ok = e1 > 0 and e2 > 0
+    rows = pd.DataFrame(
+        [
+            {
+                "ticker": pl.ticker,
+                "proxy_source": pl.source,
+                "fee_annual": pl.fee_annual,
+                "splice": pl.splice or "real series' first close",
+            }
+            for pl in spec.proxy_legs
+        ]
+    ).set_index("ticker")
+    return "\n".join(
+        [
+            f"# Out-of-sample proxy run: `{spec.id}X` (cohorts starting before `{spec.oos_before}`)",
+            "",
+            "> Pre-registered criterion (written in the idea file before this run): pooled 60m "
+            "20:80 cohorts starting before the cut must show **E1 > 0 and E2 > 0**. Era rows "
+            "in section 3 are descriptive only. Benchmark before 1999-03-10 = ^NDX price + 1% "
+            "yield − 0.20% fee (the `beat_qqq_test` QQQ proxy). Ken French rows before 1985 are "
+            "never read.",
+            "",
+            f"- **Pooled OOS 60m 20:80:** `{prim['starts']}` starts "
+            f"(`{prim['start_date']}`..`{prim['last_start']}`), n_eff `{float(prim['n_eff']):.1f}`, "
+            f"E1 `{e1:+.3f}`, E2 `{e2:+.3f}`, beat `{float(prim['beat_qqq']):.1%}`, "
+            f"TWR max DD `{float(prim['twr_dd_max']):.1%}` → "
+            f"**{'consistent with the hypothesis' if ok else 'NOT consistent with the hypothesis'}**",
+            "",
+            frame_md(rows, digits=4),
+            "",
+            "---",
+            "",
+        ]
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -487,6 +643,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         "--no-ledger", action="store_true", help="do not update experiments/ledger.csv"
     )
     p_run.add_argument("--period", default="max", help="yfinance history period (default max)")
+    p_run.add_argument(
+        "--extend-proxy",
+        action="store_true",
+        help="run on pre-inception proxy history; score only cohorts before spec.oos_before",
+    )
+    p_run.add_argument(
+        "--mem-drag",
+        type=float,
+        default=None,
+        help="sensitivity: override MEM extra annual drag (never written to the ledger)",
+    )
 
     sub.add_parser("board", help="print the Beat-QQQ Experiment Leaderboard & Graveyard")
 
@@ -504,6 +671,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                     cost_bps=args.cost_bps,
                     write_ledger=not args.no_ledger,
                     period=args.period,
+                    extend_proxy=args.extend_proxy,
+                    mem_extra_drag=args.mem_drag,
                 )
         elif args.id:
             run_idea_cli(
@@ -512,6 +681,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 cost_bps=args.cost_bps,
                 write_ledger=not args.no_ledger,
                 period=args.period,
+                extend_proxy=args.extend_proxy,
+                mem_extra_drag=args.mem_drag,
             )
         else:
             p.error("pass --id <ID> or --all to `run`")

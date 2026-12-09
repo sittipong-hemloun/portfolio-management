@@ -206,3 +206,159 @@ def test_lag_fred_series_shifts_dates_forward_conservatively():
     assert lagged.index[0] >= pd.Timestamp("2020-03-04")
     assert lagged.index[1] >= pd.Timestamp("2020-04-06")
     assert list(lagged.to_numpy()) == [100.0, 105.0]
+
+
+def test_neff_is_bounded_by_non_overlapping_blocks():
+    from lab.engine import _approx_neff
+
+    # 205 overlapping 60-month windows (~22.1 years) can NEVER exceed 265/60 = 4.42 independent blocks.
+    t = np.linspace(0.0, 6.0 * np.pi, 205)
+    neff = _approx_neff(np.sin(t), horizon=60)
+    assert 1.0 <= neff <= (205 + 60) / 60.0 + 1e-9
+
+
+def test_cash_interest_accrues_once_per_elapsed_month_not_before_m0():
+    from lab.engine import _simulate_lab_window
+
+    # 100% cash, 100:0 lump sum, 12% annual rate -> 1%/month compounded exactly 12 times = 1.01**12.
+    out = _simulate_lab_window(
+        px=np.ones((13, 1)),
+        dd_mat=np.zeros((12, 1)),
+        w_mat=np.zeros((12, 1)),
+        c_vec=np.ones(12),
+        rates=np.full(13, 0.12),
+        fx_vals=np.ones(13),
+        horizon=12,
+        initial_share=1.0,
+        cost_bps=0.0,
+        rebalance_mode="dynamic",
+        band_pp=0.0,
+        deep_dip_dd=0.25,
+        deep_dip_cap=0.15,
+    )
+    assert float(out["mult_end"]) == pytest.approx(1.01**12, rel=1e-9)
+
+
+def test_splice_proxy_chains_returns_without_jump_and_charges_fee():
+    from lab.engine import splice_proxy
+
+    idx = pd.bdate_range("2000-01-03", periods=600)
+    proxy = pd.Series(np.linspace(10.0, 40.0, 600), index=idx)
+    real = pd.Series(np.linspace(500.0, 900.0, 300), index=idx[300:])
+    out = splice_proxy(real, proxy, fee_annual=0.0, splice=None, name="X")
+    # Before the splice day the level follows the proxy's returns, after it the real series'.
+    assert out.iloc[0] == pytest.approx(1.0)
+    assert out.loc[idx[299]] / out.loc[idx[0]] == pytest.approx(proxy.iloc[299] / proxy.iloc[0])
+    r_out = out.pct_change().loc[idx[301] :]
+    r_real = real.pct_change().loc[idx[301] :]
+    assert np.allclose(r_out.to_numpy(), r_real.to_numpy())
+    # No jump at the join: the step into the first real day is the proxy's own return.
+    assert out.loc[idx[300]] / out.loc[idx[299]] == pytest.approx(proxy.iloc[300] / proxy.iloc[299])
+    # A fee lowers the proxy stretch only.
+    fee = splice_proxy(real, proxy, fee_annual=0.05, name="X")
+    assert fee.loc[idx[300]] < out.loc[idx[300]]
+    assert fee.loc[idx[-1]] / fee.loc[idx[300]] == pytest.approx(
+        out.loc[idx[-1]] / out.loc[idx[300]]
+    )
+
+
+def _window(px: np.ndarray, **kw: object) -> dict[str, object]:
+    from lab.engine import _simulate_lab_window
+
+    h = len(px) - 1
+    n = px.shape[1]
+    base: dict[str, object] = {
+        "dd_mat": np.zeros((h, n)),
+        "w_mat": np.full((h, n), 1.0 / n),
+        "c_vec": np.zeros(h),
+        "rates": np.zeros(h + 1),
+        "fx_vals": np.ones(h + 1),
+        "horizon": h,
+        "initial_share": 0.2,
+        "cost_bps": 0.0,
+        "rebalance_mode": "cashflow",
+        "band_pp": 0.0,
+        "deep_dip_dd": 0.25,
+        "deep_dip_cap": 0.15,
+    }
+    base.update(kw)
+    return _simulate_lab_window(px, **base)  # type: ignore[arg-type]
+
+
+def test_dip_add_rule_adds_extra_after_known_drawdown_and_benchmark_gets_same_flows():
+    from lab.engine import DipAddRule
+
+    px = np.array([[100.0], [100.0], [60.0], [60.0], [60.0], [60.0], [60.0]])
+    r = 0.8 / 6
+    out = _window(px, dip_rule=DipAddRule(trigger=-0.30, k=1.0, months=2))
+    # The -40% month ends at m=2: extra money in months 2 and 3 only (one episode, not re-armed
+    # while still below the trigger), never in month 1 (the drop was not yet known).
+    assert np.allclose(out["contribs"], [r, r, 2 * r, 2 * r, r, r])
+    assert float(out["total_contrib"]) == pytest.approx(1.0 + 2 * r)
+    bench = _window(px, contrib_path=np.asarray(out["contribs"]))
+    assert float(bench["total_contrib"]) == pytest.approx(float(out["total_contrib"]))
+    assert np.allclose(bench["contribs"], out["contribs"])
+
+
+def test_blocked_pillar_receives_no_new_money():
+    # Pillar 0 doubles in the last month; pillar 1 stays flat.
+    px = np.array([[100.0, 100.0]] * 6 + [[200.0, 100.0]])
+    blocked = np.zeros((6, 2), dtype=bool)
+    blocked[:, 0] = True
+    plain = _window(px)
+    out = _window(px, blocked=blocked)
+    # Plain: half of all money (0.5) sits in pillar 0 -> 1.5. Blocked: only half the lump (0.1).
+    assert float(plain["mult_end"]) == pytest.approx(1.5)
+    assert float(out["mult_end"]) == pytest.approx(1.1)
+    flat = np.array([[100.0, 100.0]] * 7)
+    cash_only = _window(flat, blocked=np.ones((6, 2), dtype=bool), rates=np.full(7, 0.12))
+    assert float(cash_only["mult_end"]) > float(_window(flat)["mult_end"])  # new money earned DFF
+
+
+def test_start_window_scores_only_cohorts_inside_it():
+    panel = _synthetic_lab_panel(n=2600)
+    spec = IdeaSpec(
+        id="905",
+        slug="alpha_only",
+        title="Alpha",
+        channel="thematic_1x",
+        hypothesis="x",
+        tickers=("ALPHA",),
+        horizons=(36,),
+    )
+    full = evaluate_idea(spec, panel, lambda _p, _t: {"ALPHA": 1.0}, bench="QQQ")
+    cut = pd.Timestamp("2018-01-01")
+    part = evaluate_idea(
+        spec, panel, lambda _p, _t: {"ALPHA": 1.0}, bench="QQQ", start_window=(None, cut)
+    )
+    n_full = int(full.primary_row["starts"])
+    n_part = int(part.primary_row["starts"])
+    assert 0 < n_part < n_full
+    assert pd.Timestamp(str(part.primary_row["last_start"])) < cut
+    assert full.cohorts is not None and not full.cohorts.empty
+
+
+def test_killswitch_blocks_only_a_lagging_pillar_below_sma200_after_24_months():
+    from lab.dip_add import killswitch_matrix
+    from lab.engine import prepare_idea
+
+    panel = _synthetic_lab_panel(n=2600)
+    spec = IdeaSpec(
+        id="906",
+        slug="alpha_dog",
+        title="Alpha+Dog",
+        channel="thematic_1x",
+        hypothesis="x",
+        tickers=("ALPHA", "DOG"),
+    )
+    prep = prepare_idea(spec, panel, lambda _p, _t: {"ALPHA": 0.5, "DOG": 0.5}, bench="QQQ")
+    ks = killswitch_matrix(prep)
+    assert not ks[:24].any()
+    assert ks[24:, 1].any() and not ks[:, 0].any()
+
+
+def test_monthly_irr_matches_a_known_rate():
+    from lab.dip_add import monthly_irr
+
+    assert monthly_irr([-1.0, 1.01]) == pytest.approx(1.01**12 - 1.0, rel=1e-6)
+    assert np.isnan(monthly_irr([-1.0, -1.0]))

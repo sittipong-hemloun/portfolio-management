@@ -3,7 +3,7 @@ PY := .venv/bin/python
 PIP := .venv/bin/pip
 T ?= URNM
 
-.PHONY: help setup check test lint typecheck fmt brief macro collect fundamentals profile nb nb-clean clean query sync-db app outcomes check-picks holdings watch base-rates edca review snapshot signal-test rule-replay business-test consensus-test rating-test leverage-test growth-replay pillar-check beat-qqq-test idea-new idea-run idea-board
+.PHONY: help setup check test lint typecheck fmt brief macro collect fundamentals profile nb nb-clean clean query sync-db app outcomes check-picks holdings watch base-rates edca review snapshot signal-test rule-replay business-test consensus-test rating-test leverage-test growth-replay pillar-check beat-qqq-test idea-new idea-run idea-board idea-dip-add
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -94,6 +94,9 @@ idea-run: ## run a Beat-QQQ Lab idea against the canonical QQQ yardstick (ID=000
 
 idea-board: ## print the Beat-QQQ Experiment Leaderboard & Graveyard from experiments/ledger.csv
 	$(PY) src/lab/registry.py board
+
+idea-dip-add: ## stress: add more after a drawdown vs QQQ on identical flows -> data/ideas/dip_add_stress.md (IDS=007,008)
+	$(PY) src/lab/dip_add.py $(if $(IDS),--ids "$(IDS)") $(ARGS)
 
 watch: ## check config/watch.yaml conditions against recent closes -> data/watch.md
 	$(PY) src/watch.py $(ARGS)

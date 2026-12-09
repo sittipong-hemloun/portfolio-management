@@ -47,10 +47,12 @@ Then fill the gaps in §4 from the web and MCP tools, and only then form a view.
 | 3–7Y 1x ETF replay (`deep_dip_cap`, TWR DD, THB, broken-pillar & DRAM stresses) | `make growth-replay ARGS="--preset multi-pillar --horizons 36 60 84 --stress"` → `data/growth_replay*.md` |
 | 6-month Multi-Pillar health & two-tier Kill-Switch diagnostic (`OK`/`YELLOW`/`RED`) | `make pillar-check` → `data/pillar_check.md` (`PILLARS="SMH=40,DRAM=20,VGT=25,CIBR=15"`) |
 | Whether any point-in-time 1x portfolio procedure beat QQQ (Part A design, 1985–2026 KF49/KF10) | `make beat-qqq-test ARGS="--stage design"` → `data/beat_qqq_test_design.md` (refuses on a dirty lock tree unless `--exploratory`; results and the 2026-12-07 erratum in §3b) |
-| Sealed confirmation of carried procedures on 1932–1984 KF data (run once per spec lock) | `make beat-qqq-test ARGS="--stage confirm"` → `data/beat_qqq_test_confirm.md` |
+| Sealed confirmation of carried procedures on 1932–1984 KF data — **retired by the owner 2026-12-07** ("ข้ามถาวร"): no PASS is reachable for now; lab verdicts top out at `CANDIDATE` / `HYPOTHESIS` | `make beat-qqq-test ARGS="--stage confirm"` (do not run) |
 | Part B ETF translation (U1 SPDRs R6 gate, U2 ETFs, descriptive H1–H4 & DRAM/THB/abandonment stresses) | `make beat-qqq-test ARGS="--stage etf"` → `data/beat_qqq_test_etf.md` |
 | Beat-QQQ Research Lab: Leaderboard & Graveyard of all tested ideas (`M` trials) | `make idea-board` (reads `experiments/ledger.csv`) |
 | Beat-QQQ Research Lab: scaffold & run any new idea against the canonical 3–7Y QQQ yardstick | `make idea-new NAME=<slug> CHANNEL=<ch>` then `make idea-run ID=<NNN>` → `data/ideas/<NNN>_<slug>.md` |
+| Same idea on pre-inception proxies (KF49 industries, MU, ^NDX; 1985+), scoring only cohorts before its pre-registered `oos_before` | `make idea-run ID=<NNN> ARGS="--extend-proxy"` → `data/ideas/<NNN>_<slug>_ext.md`, ledger row `<NNN>X` |
+| "Add more after a drawdown" (8 locked dip-add rules, kill-switch, broken pillars, MEM drag) vs QQQ on identical cash flows | `make idea-dip-add IDS=007,008,009,010` → `data/ideas/dip_add_stress.md`, ledger row `S001` |
 | Risk of the owner's current mix | `make holdings` (prints; network) |
 | The owner's rules applied to holdings | `make review` → `data/review.md` (`MIX="IBB=50,CASH=50" ARGS="--top 15"`) |
 | Base rate for a situation | `make base-rates WHEN="close_vs_sma200<0,sma50_above_sma200==1"` (`ARGS="--tickers SMH SOXX --period max"`) |
