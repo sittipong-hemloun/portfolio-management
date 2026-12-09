@@ -1,0 +1,71 @@
+{
+  "run_date": "2026-12-08",
+  "base_date": "2026-12-07",
+  "source": "REPORT.md",
+  "picks": [
+    {
+      "ticker": "SMH",
+      "rank": 1,
+      "base_close": 423.32,
+      "upside": [
+        0.25,
+        0.7
+      ],
+      "horizon_months": [
+        12,
+        36
+      ],
+      "levels": [
+        {
+          "label": "stop",
+          "price": 340.0,
+          "basis": "close"
+        }
+      ],
+      "p_beat_ref": 0.55,
+      "p_upside_before_stop": 0.55,
+      "benchmark": "QQQ",
+      "note": "High-upside 7y screen (owner: keep ~1.89M THB goal, relax DD, 1x only). Ranked without trend veto (owner's no-timing choice); below SMA200 ~20%, death cross 2026-12-04. Base rate: SMH spent 21 months at -30..-45% from its 252d high since 2000 (~10 episodes); of the 19 months with a 12m outcome, 79% beat SPY (all months 56%), ~7 of 9 resolved episodes. Fundamental invalidation: est_eps_up90_1y_share < 0.40. SOXQ = same bet at 0.19% fee. Erratum 2026-12-09: p_upside_before_stop 0.50 -> 0.55 (base rate +25% before -19.7% within 36m: 61% all days, 66% in similar state; discounted for survivorship);"
+    },
+    {
+      "ticker": "IGV",
+      "rank": 2,
+      "base_close": 98.76,
+      "upside": [
+        0.2,
+        0.45
+      ],
+      "horizon_months": [
+        12,
+        36
+      ],
+      "levels": [
+        {
+          "label": "stop",
+          "price": 91.98,
+          "basis": "close"
+        }
+      ],
+      "p_beat_ref": 0.52,
+      "p_upside_before_stop": 0.45,
+      "benchmark": "QQQ",
+      "note": "Software: rho 0.28 with SMH, 0.23 with DRAM (owner's 100% holding). Next-year look-through sales +18.4%, EPS breadth +0.57, top prior tercile, above SMA200. Base rate: IGV at -8..-20% beat SPY over 12m in 58% of 59 months. Fundamental invalidation: est_rev_growth_1y_lookthru < 0.12. Erratum 2026-12-09: stop 84.72 -> 91.98 (repo auto_levels: nearest pivot below 98.17 - 2 x ATR14 3.10); p_upside_before_stop 0.42 -> 0.45 (base +20% before -6.9% within 36m: 46% all days, 54% similar state)."
+    }
+  ],
+  "considered": [
+    "SOXQ",
+    "SOXX",
+    "XSD",
+    "IGPT",
+    "AIS",
+    "DRAM",
+    "ARKX",
+    "FDN",
+    "BOTZ",
+    "WGMI",
+    "BLOK",
+    "TAN",
+    "NLR",
+    "URA"
+  ]
+}

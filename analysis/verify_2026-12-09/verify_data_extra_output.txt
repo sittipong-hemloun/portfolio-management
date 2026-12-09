@@ -1,0 +1,6 @@
+L. SMH at [-45%,-30%]: 21 months, 19 with 12m outcome: median +0.300, positive 0.74, beat SPY 0.79 (all months beat SPY 0.56, n=307)
+L. IGV at [-20%,-8%]: 65 months, 59 with 12m outcome: median +0.151, positive 0.69, beat SPY 0.58 (all months beat SPY 0.56, n=294)
+M. QQQ: max DD -81.1% (peak 2000-03-31, trough 2002-09-30, back 2014-10-31, 175 months peak-to-recovery)
+M. SMH: max DD -83.3% (peak 2000-08-31, trough 2009-02-28, back 2017-09-30, 205 months peak-to-recovery)
+M. MEM: max DD -75.2% (peak 2006-09-30, trough 2008-11-30, back 2011-01-31, 52 months peak-to-recovery)
+M. MU: max DD -97.0% (peak 2000-06-30, trough 2008-12-31, back 2021-02-28, 248 months peak-to-recovery)

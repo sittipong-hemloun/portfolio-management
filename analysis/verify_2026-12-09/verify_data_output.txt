@@ -1,0 +1,36 @@
+F. SMH one-day moves > 15%: 4
+Date
+2000-10-19    0.162
+2001-01-03    0.165
+2025-04-09    0.172
+2026-11-23    0.150
+   SMH around the 2011-12 conversion: max |1-day| 0.056
+   2001-08..2011-11: daily corr SMH-SOXX 0.958, tracking diff vol 0.106
+   2012-01..2026-12: daily corr SMH-SOXX 0.986, tracking diff vol 0.054
+G. MEM proxy one-day moves > 25%: 0  (start 2003-12-01)
+   largest one-day moves: {Timestamp('2008-11-20 00:00:00'): -0.143, Timestamp('2008-10-24 00:00:00'): -0.142, Timestamp('2026-06-23 00:00:00'): -0.129} / {Timestamp('2008-10-30 00:00:00'): 0.221, Timestamp('2026-07-31 00:00:00'): 0.183, Timestamp('2008-10-13 00:00:00'): 0.145}
+H. MU quarters matched FMP vs SEC: 63 (2008-12-04..2026-05-28)
+   revenue |diff| > 1%: 1;  FMP filing date later than SEC first filing: 0, earlier: 4 (max early -368 days)
+quarter_end  sec_rev_bn  fmp_rev_bn sec_first_filed fmp_filing  filing_gap_days  rev_diff_pct
+ 2008-12-04       1.402       1.402      2010-01-12 2009-01-13             -364         0.000
+ 2010-03-04       1.961       1.961      2011-04-12 2010-04-09             -368         0.000
+ 2010-06-03       2.288       2.288      2011-07-12 2010-07-13             -364         0.000
+ 2010-09-02       2.493       2.493      2011-10-25 2010-10-26             -364         0.000
+ 2012-03-01       2.009       2.067      2012-04-09 2012-04-09                0         0.029
+I. 10y: 49 funds with full history; beat QQQ: MEM +21.0%, SMH +10.9%, SOXX +8.8%, XSD +4.0%, VGT +3.0%
+I. 15y: 40 funds with full history; beat QQQ: MEM +14.9%, SMH +7.7%, SOXX +6.2%, XSD +2.6%, VGT +1.4%
+I. 20y: 24 funds with full history; beat QQQ: MEM +8.6%, SMH +3.2%, SOXX +1.8%, VGT +0.4%, XSD +0.2%
+J. SMH months at -30..-45% from 252d high: 21 in 10 episodes (gap > 3 months = new episode)
+   2001-01-31..2001-01-31 (1 m): 12m fwd median -0.23, beat SPY 0% of months with data (1)
+   2002-06-30..2002-06-30 (1 m): 12m fwd median -0.07, beat SPY 0% of months with data (1)
+   2002-11-30..2002-11-30 (1 m): 12m fwd median +0.49, beat SPY 100% of months with data (1)
+   2003-04-30..2003-04-30 (1 m): 12m fwd median +0.34, beat SPY 100% of months with data (1)
+   2004-08-31..2004-09-30 (2 m): 12m fwd median +0.24, beat SPY 100% of months with data (2)
+   2008-01-31..2008-03-31 (3 m): 12m fwd median -0.40, beat SPY 67% of months with data (3)
+   2008-09-30..2008-10-31 (2 m): 12m fwd median +0.10, beat SPY 100% of months with data (2)
+   2009-03-31..2009-05-31 (3 m): 12m fwd median +0.42, beat SPY 67% of months with data (3)
+   2022-06-30..2022-12-31 (5 m): 12m fwd median +0.51, beat SPY 100% of months with data (5)
+   2026-11-30..2026-12-31 (2 m): 12m fwd median +nan, beat SPY 0% of months with data (0)
+K. SMH: +25% before -19.7% within 36m — all days 0.61 (stop first 0.38, n=5910); days in current state 0.66 (n=453)
+K. IGV: +20% before -14.2% within 36m — all days 0.69 (stop first 0.31, n=5629); days in current state 0.74 (n=1121)
+K. IGV: +20% before -6.9% within 36m — all days 0.46 (stop first 0.54, n=5629); days in current state 0.54 (n=1121)
