@@ -83,7 +83,7 @@ METRIC_LEGEND: dict[str, str] = {
     "expense_ratio": "annual net expense ratio in PERCENT points as yfinance reports it (0.75 = 0.75%/yr), NOT a decimal",
     "category": "yfinance fund category (vendor text, not computed)",
     "yield": "trailing distribution yield, decimal (0.016 = 1.6%)",
-    "nav_price": "net asset value per share as reported via yfinance, fund currency",
+    "nav_price": "net asset value per share as reported via yfinance, fund currency; no NAV date is recorded (latest struck NAV, i.e. the `quote_date` session). Compare it with `close`, never with the live `price`",
     # ---- constituent roll-up (fundamentals.csv). Holdings = yfinance top_holdings
     # (usually the top 10), so every figure describes that slice, not the whole fund.
     "rollup_method": "how multiples were aggregated: v2-harmonic (current) | v1-arithmetic (older packs). Never compare values across methods",
@@ -149,6 +149,13 @@ METRIC_LEGEND: dict[str, str] = {
     "financial_currency": "holding reporting currency",
     "ccy_mismatch": "boolean: currency != financial_currency",
     "fmp_*": "constituents.csv: the holding's trailing-twelve-month figure from FMP (fmp_trail_pe, fmp_ps, fmp_pb, fmp_ev_ebitda as multiples; fmp_net_margin, fmp_gross_margin, fmp_roe as decimals), today. Asked only for US holdings where yfinance has no usable value in that endpoint's fields, so blank for most rows; FMP converts a foreign filer's statements to the quote currency",
+    # ---- pillar_check.csv (make pillar-check) columns added 2026-12-07
+    "n_closes": "pillar_check: completed daily closes of the fund's own history the trend rules could read",
+    "trend_src": "pillar_check: what the SMA200 / rel-vs-QQQ kill-switch rules read: own | proxy:<name> (values in *_proxy, e.g. DRAM -> MEM 3-maker basket net of 0.65%/yr) | short_history (not evaluated, see unknown_flags); a +short_history suffix means part of it",
+    "close_vs_sma200_proxy": "pillar_check: close / 200-day mean - 1 of the labelled proxy, filled only where the fund's own history is under 200 closes (decimal)",
+    "rel_12m_vs_qqq_proxy": "pillar_check: proxy's 252-day return relative to QQQ ((1+r)/(1+r_QQQ) - 1), filled only where the fund's own history is too short (decimal)",
+    "rel_24m_vs_qqq_proxy": "pillar_check: proxy's 504-day return relative to QQQ ((1+r)/(1+r_QQQ) - 1), filled only where the fund's own history is too short (decimal)",
+    "unknown_flags": "pillar_check: kill-switch rules that could not be evaluated (UNKNOWN: short_history ...); none = every rule had an input",
 }
 
 

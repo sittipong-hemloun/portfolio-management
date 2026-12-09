@@ -333,6 +333,36 @@ def dram_tracking_summary(
     return out
 
 
+SMA_DAYS = 200
+REL_12M_DAYS = 252
+REL_24M_DAYS = 504
+
+# Trend inputs of the kill-switch, with the closes each one needs (`_rel_return_vs_bench`
+# needs lookback + 1 shared rows).
+TREND_NEEDS: dict[str, int] = {
+    "close_vs_sma200": SMA_DAYS,
+    "rel_12m_vs_qqq": REL_12M_DAYS + 1,
+    "rel_24m_vs_qqq": REL_24M_DAYS + 1,
+}
+
+
+def _sma_rel(s: pd.Series | None, window: int = SMA_DAYS) -> float:
+    if s is None:
+        return NAN
+    sc = s.dropna()
+    if len(sc) < window:
+        return NAN
+    return float(sc.iloc[-1] / sc.iloc[-window:].mean() - 1.0)
+
+
+def _trend_metrics(s: pd.Series | None, bench_s: pd.Series | None) -> dict[str, float]:
+    return {
+        "close_vs_sma200": _sma_rel(s),
+        "rel_12m_vs_qqq": _rel_return_vs_bench(s, bench_s, REL_12M_DAYS),
+        "rel_24m_vs_qqq": _rel_return_vs_bench(s, bench_s, REL_24M_DAYS),
+    }
+
+
 def wrapper_health_table(
     tickers: Sequence[str],
     facts_df: pd.DataFrame | None,
@@ -340,9 +370,19 @@ def wrapper_health_table(
     closes: Mapping[str, pd.Series],
     *,
     bench: str = "QQQ",
+    proxies: Mapping[str, tuple[str, pd.Series]] | None = None,
 ) -> pd.DataFrame:
-    """Assemble ETF wrapper, liquidity, AUM drift, trend, and relative-return facts."""
+    """Assemble ETF wrapper, liquidity, AUM drift, trend, and relative-return facts.
+
+    `nav_prem_pct` is the pack's `close` (daily bar of `quote_date`) over `nav_price`; the
+    facts `price` column is a live snapshot taken at build time and is never compared with
+    NAV. Trend inputs (`close_vs_sma200`, `rel_*_vs_qqq`) a fund's own history is too short
+    for stay blank; when `proxies` maps the ticker to `(name, series)` they are computed on
+    that series into the `*_proxy` columns, and `trend_src` says which source the
+    kill-switch reads (`own`, `proxy:<name>`, or `short_history`).
+    """
     bench_s = closes.get(bench)
+    proxies = proxies or {}
     rows: list[dict[str, object]] = []
     for t in tickers:
         has_x = facts_df is not None and t in facts_df.index
@@ -351,18 +391,33 @@ def wrapper_health_table(
             x = x.iloc[-1]
 
         s = closes.get(t)
+        sc = s.dropna() if s is not None else pd.Series(dtype=float)
         close_px = _num(x.get("close"))
-        if not math.isfinite(close_px) and s is not None and not s.dropna().empty:
-            close_px = float(s.dropna().iloc[-1])
+        if not math.isfinite(close_px) and not sc.empty:
+            close_px = float(sc.iloc[-1])
 
-        sma200_rel = _num(x.get("close_over_sma200"))
+        own = _trend_metrics(s, bench_s)
+        sma_fact = _num(x.get("close_over_sma200"))
+        if math.isfinite(sma_fact):
+            own["close_vs_sma200"] = sma_fact
+        sma200_rel = own["close_vs_sma200"]
         dist_hi = _num(x.get("dist_from_252d_high"))
-        if s is not None and not s.dropna().empty:
-            sc = s.dropna()
-            if not math.isfinite(sma200_rel) and len(sc) >= 200:
-                sma200_rel = float(sc.iloc[-1] / sc.iloc[-200:].mean() - 1.0)
-            if not math.isfinite(dist_hi):
-                dist_hi = float(sc.iloc[-1] / sc.iloc[-min(252, len(sc)) :].max() - 1.0)
+        if not math.isfinite(dist_hi) and not sc.empty:
+            dist_hi = float(sc.iloc[-1] / sc.iloc[-min(252, len(sc)) :].max() - 1.0)
+
+        missing = [k for k, v in own.items() if not math.isfinite(v)]
+        prox_vals = {f"{k}_proxy": NAN for k in own}
+        trend_src = "own"
+        if missing:
+            p_name, p_series = proxies.get(t, ("", None))
+            p_vals = _trend_metrics(p_series, bench_s) if p_series is not None else {}
+            used = [k for k in missing if math.isfinite(p_vals.get(k, NAN))]
+            for k in used:
+                prox_vals[f"{k}_proxy"] = p_vals[k]
+            if used:
+                trend_src = f"proxy:{p_name}"
+            if len(used) < len(missing):
+                trend_src = "short_history" if not used else f"{trend_src}+short_history"
 
         aum = _num(x.get("aum"))
         ah = list(aum_hist.get(t, ()))
@@ -377,11 +432,12 @@ def wrapper_health_table(
             else NAN
         )
 
-        price_val = _num(x.get("price"))
+        # Same-session pair: the completed daily close against yfinance's NAV (no NAV date is
+        # recorded; it is the latest struck NAV, i.e. the `quote_date` session in a pack).
         nav_val = _num(x.get("nav_price"))
         nav_prem = (
-            (price_val / nav_val - 1.0)
-            if (math.isfinite(price_val) and math.isfinite(nav_val) and nav_val > 0)
+            (close_px / nav_val - 1.0)
+            if (math.isfinite(close_px) and math.isfinite(nav_val) and nav_val > 0)
             else NAN
         )
 
@@ -396,8 +452,11 @@ def wrapper_health_table(
                 "nav_prem_pct": nav_prem,
                 "close_vs_sma200": sma200_rel,
                 "dist_252d_high": dist_hi,
-                "rel_12m_vs_qqq": _rel_return_vs_bench(s, bench_s, 252),
-                "rel_24m_vs_qqq": _rel_return_vs_bench(s, bench_s, 504),
+                "rel_12m_vs_qqq": own["rel_12m_vs_qqq"],
+                "rel_24m_vs_qqq": own["rel_24m_vs_qqq"],
+                "n_closes": float(len(sc)),
+                "trend_src": trend_src,
+                **prox_vals,
             }
         )
     return pd.DataFrame(rows).set_index("ticker")
@@ -532,9 +591,39 @@ def evaluate_kill_switches(
         consec_neg = int(b["consec_neg"])
         peak_trap = bool(b["peak_trap"])
 
-        sma200 = _num(w["close_vs_sma200"])
-        rel12 = _num(w["rel_12m_vs_qqq"])
-        rel24 = _num(w["rel_24m_vs_qqq"])
+        # Trend inputs: the fund's own history first, else its labelled proxy, else the rule
+        # cannot be evaluated and says so (`unknown_flags`), never a silent pass.
+        trend: dict[str, float] = {}
+        trend_tag: dict[str, str] = {}
+        src = str(w.get("trend_src", "own"))
+        p_label = src.split("+")[0].removeprefix("proxy:") if src.startswith("proxy:") else ""
+        for key in TREND_NEEDS:
+            val = _num(w.get(key))
+            tag = ""
+            if not math.isfinite(val):
+                val = _num(w.get(f"{key}_proxy"))
+                tag = f" ({p_label} proxy)" if math.isfinite(val) else ""
+            trend[key], trend_tag[key] = val, tag
+        sma200, rel12, rel24 = (
+            trend["close_vs_sma200"],
+            trend["rel_12m_vs_qqq"],
+            trend["rel_24m_vs_qqq"],
+        )
+        # Both relative rules need close < SMA200: a known SMA200 at or above it settles
+        # them, so a missing rel_* is unknown only when the SMA200 gate is unknown or open.
+        unknowns = [k for k in TREND_NEEDS if not math.isfinite(trend[k])]
+        if math.isfinite(sma200) and sma200 >= 0.0:
+            unknowns = []
+        n_raw = _num(w.get("n_closes"))
+        n_c = int(n_raw) if math.isfinite(n_raw) else 0
+        unk_txt = ""
+        if unknowns:
+            unk_txt = (
+                f"short_history (n={n_c} closes; not evaluated: {', '.join(unknowns)}; "
+                f"need {', '.join(str(TREND_NEEDS[k]) for k in unknowns)})"
+            )
+        if p_label:
+            notes.append(f"trend rules read {p_label} proxy where own history is short (n={n_c})")
         aum = _num(w["aum_usd"])
         aum_chg = _num(w["aum_peak_chg"])
         dvol = _num(w["dollar_vol_20d"])
@@ -581,10 +670,17 @@ def evaluate_kill_switches(
 
         # Relative structural breakdown checks (only when below SMA200).
         below_sma = math.isfinite(sma200) and sma200 < 0.0
+        sma_tag = trend_tag["close_vs_sma200"]
         if below_sma and math.isfinite(rel24) and rel24 <= cfg.rel_qqq_24m_red:
-            reds.append(f"rel_24m_breakdown ({rel24:+.1%} <= {cfg.rel_qqq_24m_red:.0%}, <SMA200)")
+            reds.append(
+                f"rel_24m_breakdown{trend_tag['rel_24m_vs_qqq']} "
+                f"({rel24:+.1%} <= {cfg.rel_qqq_24m_red:.0%}, <SMA200{sma_tag})"
+            )
         elif below_sma and math.isfinite(rel12) and rel12 <= cfg.rel_qqq_12m_yellow:
-            yellows.append(f"rel_12m_lag ({rel12:+.1%} <= {cfg.rel_qqq_12m_yellow:.0%}, <SMA200)")
+            yellows.append(
+                f"rel_12m_lag{trend_tag['rel_12m_vs_qqq']} "
+                f"({rel12:+.1%} <= {cfg.rel_qqq_12m_yellow:.0%}, <SMA200{sma_tag})"
+            )
 
         # ETF wrapper / structural health checks.
         if math.isfinite(aum) and aum < cfg.aum_red_usd:
@@ -621,7 +717,7 @@ def evaluate_kill_switches(
             status = "RED"
         elif yellows:
             status = "YELLOW"
-        elif not has_biz:
+        elif not has_biz or unknowns:
             status = "UNKNOWN"
         else:
             status = "OK"
@@ -632,6 +728,7 @@ def evaluate_kill_switches(
                 "status": status,
                 "red_flags": "; ".join(reds) if reds else "none",
                 "yellow_flags": "; ".join(yellows) if yellows else "none",
+                "unknown_flags": f"UNKNOWN: {unk_txt}" if unknowns else "none",
                 "data_notes": "; ".join(notes) if notes else "ok",
             }
         )
@@ -677,6 +774,11 @@ def format_pillar_check_md(
         "## 3. ETF Wrapper, Liquidity & Relative Trend vs QQQ",
         "",
         frame_md(wrap_df, digits=3),
+        "",
+        "- `nav_prem_pct` = pack `close` (completed daily bar) / `nav_price` - 1; the live "
+        "`price` snapshot is not used. `trend_src` says what the trend rules read: `own` "
+        "history, a labelled `proxy:<name>` (values in `*_proxy`, never in the fund's own "
+        "columns), or `short_history` (rule not evaluated, see `unknown_flags`).",
         "",
     ]
 
@@ -768,14 +870,17 @@ def _fill_non_watchlist_data(
         except Exception:
             info = {}
         dvol_20d = NAN
+        last_close = NAN
         df_t = ohlcv.get(t)
         if df_t is not None and not df_t.empty and {"Close", "Volume"} <= set(df_t.columns):
             done_df = ta.drop_unfinished_bar(df_t.dropna(subset=["Close"]), now_ny)[0]
             if not done_df.empty:
                 dvol_20d = float((done_df["Close"] * done_df["Volume"]).tail(20).mean())
+                last_close = float(done_df["Close"].iloc[-1])
         f_rows.append(
             {
                 "ticker": t,
+                "close": last_close,
                 "aum": info.get("totalAssets"),
                 "expense_ratio": info.get("netExpenseRatio"),
                 "avg_dollar_vol_20d": dvol_20d,
@@ -848,10 +953,15 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="do not fetch on-demand fundamentals for non-watchlist tickers",
     )
     p.add_argument("--stem", default=None, help="output path stem (default data/pillar_check)")
+    p.add_argument(
+        "--holdings",
+        default=None,
+        help="holdings YAML read for held weights / drift (default config/holdings.yaml)",
+    )
     args = p.parse_args(argv)
 
     cfg = PillarCheckConfig.from_mapping(RUN_CONFIG.get("pillar_check"))
-    weights, source_label = load_pillar_weights(args.pillars)
+    weights, source_label = load_pillar_weights(args.pillars, args.holdings)
     tks = list(weights)
 
     avail_runs = [d for d in runs.list_runs() if args.as_of is None or d <= args.as_of]
@@ -874,18 +984,22 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     # Read actual holdings for drift & dip-cap comparison (if file exists).
     held_weights: dict[str, float] | None = None
+    held_label = "none"
     try:
-        h_doc = hl.load_holdings()
+        h_doc = hl.load_holdings(args.holdings)
         h_pos = hl.positions_frame(h_doc)
         hv = pd.to_numeric(h_pos["value_usd"], errors="coerce").dropna()
         if float(hv.sum()) > 0:
             held_weights = {str(k): float(v) / float(hv.sum()) for k, v in hv.items()}
+            held_label = f"{args.holdings or 'config/holdings.yaml'} (as_of {h_doc.get('as_of')})"
     except Exception:
         held_weights = None
+    source_label = f"{source_label}; held weights from {held_label}"
 
     dram_track = dram_tracking_summary(closes.get("DRAM"), mem_s) if "DRAM" in tks else None
+    proxies = {"DRAM": ("MEM", mem_s)} if mem_s is not None and not mem_s.empty else None
     biz_df = business_health_table(tks, fund_df, fmp_df, growth_hist, cfg)
-    wrap_df = wrapper_health_table(tks, facts_df, aum_hist, closes)
+    wrap_df = wrapper_health_table(tks, facts_df, aum_hist, closes, proxies=proxies)
     corr_df, risk_per, risk_sum, overlap_df, drift_df = portfolio_structure_summary(
         weights, closes, const_df, held_weights, cfg
     )

@@ -224,3 +224,135 @@ def test_report_contains_honesty_note_and_no_rank_or_target_weight():
     assert "business-test" in md
     assert "target weight" not in md.lower()
     assert "grade" not in md.lower()
+
+
+def _healthy_fund(ticker: str) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "etf": ticker,
+                "n_holdings": 25,
+                "weight_covered": 0.90,
+                "est_rev_growth_0y_lookthru": 0.25,
+                "est_rev_growth_1y_lookthru": 0.22,
+                "est_rev_growth_1y_lookthru_cov": 0.90,
+                "profitable_weight": 0.95,
+                "est_eps_up90_1y_share": 0.80,
+                "fwd_pe_wt": 22.0,
+            }
+        ]
+    ).set_index("etf")
+
+
+def _no_drift(ticker: str) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "ticker": ticker,
+                "ref_w": 1.0,
+                "held_w": 1.0,
+                "drift_pp": 0.0,
+                "band_breach": False,
+                "dip_cap_hit": False,
+            }
+        ]
+    ).set_index("ticker")
+
+
+def test_nav_premium_pairs_the_daily_close_with_nav_not_the_live_price():
+    # Pack 2026-12-04 row for DRAM: close 41.96 (quote_date bar), live `price` 44.6822 taken
+    # mid-session, NAV 42.0487. The premium is close/NAV - 1 = -0.21%, not +6.3%.
+    idx = pd.bdate_range("2026-01-02", periods=60)
+    closes = {
+        "DRAM": pd.Series(np.linspace(30.0, 41.96, len(idx)), index=idx),
+        "VGT": pd.Series(np.linspace(700.0, 750.0, len(idx)), index=idx),
+        "QQQ": pd.Series(np.linspace(500.0, 600.0, len(idx)), index=idx),
+    }
+    facts = pd.DataFrame(
+        [
+            {"ticker": "DRAM", "close": 41.96, "price": 44.6822, "nav_price": 42.0487},
+            # A filled non-watchlist row may carry no `close`: the series' last close is used.
+            {"ticker": "VGT", "price": 790.0, "nav_price": 749.0},
+        ]
+    ).set_index("ticker")
+    wrap = pc.wrapper_health_table(["DRAM", "VGT"], facts, {}, closes)
+    assert wrap.loc["DRAM", "nav_prem_pct"] == pytest.approx(41.96 / 42.0487 - 1.0)
+    assert wrap.loc["DRAM", "nav_prem_pct"] == pytest.approx(-0.0021, abs=1e-4)
+    assert wrap.loc["VGT", "nav_prem_pct"] == pytest.approx(750.0 / 749.0 - 1.0)
+
+
+def test_short_history_reads_a_labelled_proxy_and_never_fills_own_columns():
+    cfg = pc.PillarCheckConfig()
+    long_idx = pd.bdate_range("2023-01-02", periods=600)
+    qqq = pd.Series(np.linspace(100.0, 200.0, len(long_idx)), index=long_idx)
+    # Proxy halves while QQQ doubles: 24m relative return far below -40% and below SMA200.
+    proxy = pd.Series(np.linspace(100.0, 50.0, len(long_idx)), index=long_idx)
+    short = proxy.iloc[-170:] * 0.9
+    closes = {"DRAM": short, "QQQ": qqq}
+    wrap = pc.wrapper_health_table(["DRAM"], None, {}, closes, proxies={"DRAM": ("MEM", proxy)})
+    row = wrap.loc["DRAM"]
+    assert row["n_closes"] == 170
+    assert row["trend_src"] == "proxy:MEM"
+    for col in ("close_vs_sma200", "rel_12m_vs_qqq", "rel_24m_vs_qqq"):
+        assert np.isnan(row[col])  # the fund's own columns stay blank
+        assert np.isfinite(row[f"{col}_proxy"])
+    assert row["rel_24m_vs_qqq_proxy"] <= cfg.rel_qqq_24m_red
+
+    biz = pc.business_health_table(["DRAM"], _healthy_fund("DRAM"), None, {}, cfg)
+    ks = pc.evaluate_kill_switches(["DRAM"], biz, wrap, _no_drift("DRAM"), None, cfg)
+    assert ks.loc["DRAM", "status"] == "RED"
+    assert "rel_24m_breakdown (MEM proxy)" in str(ks.loc["DRAM", "red_flags"])
+    assert ks.loc["DRAM", "unknown_flags"] == "none"
+    assert "MEM proxy" in str(ks.loc["DRAM", "data_notes"])
+
+
+def test_short_history_without_proxy_is_unknown_never_a_silent_ok():
+    cfg = pc.PillarCheckConfig()
+    idx = pd.bdate_range("2025-06-02", periods=170)
+    closes = {
+        "NEWF": pd.Series(np.linspace(20.0, 30.0, len(idx)), index=idx),
+        "QQQ": pd.Series(np.linspace(500.0, 520.0, len(idx)), index=idx),
+    }
+    facts = pd.DataFrame([{"ticker": "NEWF", "aum": 5e9, "avg_dollar_vol_20d": 1e8}]).set_index(
+        "ticker"
+    )
+    wrap = pc.wrapper_health_table(["NEWF"], facts, {}, closes)
+    assert wrap.loc["NEWF", "trend_src"] == "short_history"
+    biz = pc.business_health_table(["NEWF"], _healthy_fund("NEWF"), None, {}, cfg)
+    ks = pc.evaluate_kill_switches(["NEWF"], biz, wrap, _no_drift("NEWF"), None, cfg)
+    assert ks.loc["NEWF", "status"] == "UNKNOWN"
+    unk = str(ks.loc["NEWF", "unknown_flags"])
+    assert unk.startswith("UNKNOWN: short_history (n=170 closes")
+    assert "rel_24m_vs_qqq" in unk and "close_vs_sma200" in unk
+
+
+@pytest.mark.parametrize(
+    ("end", "status", "unknown"),
+    [
+        (130.0, "OK", "none"),  # above SMA200: the rel rules cannot fire, nothing unknown
+        (80.0, "UNKNOWN", "rel_24m_vs_qqq"),  # below SMA200: only the 24m input is missing
+    ],
+)
+def test_short_history_unknown_only_when_a_relative_rule_could_fire(end, status, unknown):
+    cfg = pc.PillarCheckConfig()
+    idx = pd.bdate_range("2025-01-02", periods=300)
+    # 280 flat closes then a move to `end`: 300 closes cover SMA200 and rel_12m, not rel_24m.
+    path = np.r_[np.full(280, 100.0), np.linspace(100.0, end, 20)]
+    closes = {
+        "MID": pd.Series(path, index=idx),
+        "QQQ": pd.Series(np.full(len(idx), 100.0), index=idx),
+    }
+    facts = pd.DataFrame([{"ticker": "MID", "aum": 5e9, "avg_dollar_vol_20d": 1e8}]).set_index(
+        "ticker"
+    )
+    wrap = pc.wrapper_health_table(["MID"], facts, {}, closes)
+    assert np.isfinite(wrap.loc["MID", "rel_12m_vs_qqq"])
+    assert np.isnan(wrap.loc["MID", "rel_24m_vs_qqq"])
+    biz = pc.business_health_table(["MID"], _healthy_fund("MID"), None, {}, cfg)
+    ks = pc.evaluate_kill_switches(["MID"], biz, wrap, _no_drift("MID"), None, cfg)
+    assert ks.loc["MID", "status"] == status
+    unk = str(ks.loc["MID", "unknown_flags"])
+    if unknown == "none":
+        assert unk == "none"
+    else:
+        assert "not evaluated: rel_24m_vs_qqq;" in unk and "close_vs_sma200" not in unk
