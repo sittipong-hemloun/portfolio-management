@@ -47,12 +47,17 @@ def load() -> tuple[pd.DataFrame, pd.Series, pd.Series, pd.Series]:
     closes = download(["^NDX", "QQQ"])
     qqq = monthly_last(qqq_proxy_daily(closes))
     fx = thb_per_usd_monthly()
-    months = ind.index.intersection(qqq.index).intersection(fx.index)
-    # monthly level series starting at 1.0 one month before the first return
-    return ind.loc[months], mkt_r.loc[months], qqq.loc[months], fx.loc[months]
+    # KF months from DESIGN_START, as PREREG locks them. The ranking reads KF only; QQQ and FX
+    # are needed only inside the cash-flow windows (formation month on), so they are put on
+    # the KF months instead of cutting KF to their span (the QQQ proxy starts 1985-10).
+    months = ind.index.intersection(mkt_r.index)
+    if (np.diff(months.asi8) != 1).any():
+        raise SystemExit("KF months are not contiguous: positional windows would be wrong")
+    return ind.loc[months], mkt_r.loc[months], qqq.reindex(months), fx.reindex(months)
 
 
 def levels_from_returns(r: pd.DataFrame | pd.Series, fee: float) -> pd.DataFrame | pd.Series:
+    """Level at the end of each month, 1.0 one month before the first return."""
     return (1.0 + r - fee / 12.0).cumprod()
 
 
@@ -64,9 +69,10 @@ def main() -> None:
     mkt_lv = levels_from_returns(mkt_r, MKT_FEE)
     levels = ind_lv.copy()
     levels["MKT"] = mkt_lv
-    levels["QQQ"] = qqq_lv / qqq_lv.iloc[0]
+    levels["QQQ"] = qqq_lv / qqq_lv.dropna().iloc[0]  # NaN before the proxy starts (1985-10)
     fx_a = fx.to_numpy()
     qqq_a = levels["QQQ"].to_numpy()
+    cash_ok = levels["QQQ"].notna().to_numpy() & fx.notna().to_numpy()
     dates = ind_r.index
     mkt_gross = levels_from_returns(mkt_r, 0.0)
 
@@ -125,6 +131,8 @@ def main() -> None:
     rows: dict[tuple[str, int], list[dict[str, float]]] = {}
     for h in HORIZONS:
         for i in range(LOOKBACK - 1, n - h):
+            if not cash_ok[i : i + h + 1].all():
+                raise SystemExit(f"QQQ proxy or FX missing in the {h}m window from {dates[i]}")
             order = trailing(i).sort_values(ascending=False).index
             rules = {
                 "R-W top5": {nm: 1 / TOP for nm in order[:TOP]},

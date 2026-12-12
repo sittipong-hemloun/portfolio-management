@@ -1622,14 +1622,17 @@ function compute() {
   M.qAvg = st.sc.reduce((a, s, i) => a + w[i] * s.qqq, 0);
   M.equal = st.sc.every((s) => s.p === st.sc[0].p);
 
-  // weight on scenarios 1+2 needed for P(beat) >= 50%, keeping your ratios inside each group
+  // weight q on scenarios 1+2 needed for P(beat) >= 50%, keeping your ratios inside each group.
+  // P(beat) = Pb + q (Pg - Pb) is linear in q, so its two ends (q = 0: Pb, q = 1: Pg) decide
+  // the case; when 1+2 beat QQQ less often than 3+4 (edited inputs), the bound is an upper one.
   const grp = (good) => {
     const ids = SCEN.map((s, i) => i).filter((i) => SCEN[i].good === good);
     const ws = ids.reduce((a, i) => a + st.sc[i].p, 0);
     return ids.reduce((a, i) => a + (ws > 0 ? st.sc[i].p / ws : 1 / ids.length) * sums[i].beat, 0);
   };
-  const Pg = grp(true), Pb = grp(false);
-  M.qStar = Pg === Pb ? NaN : (0.5 - Pb) / (Pg - Pb);
+  M.Pg = grp(true);
+  M.Pb = grp(false);
+  M.qStar = M.Pg === M.Pb ? NaN : (0.5 - M.Pb) / (M.Pg - M.Pb);
 
   const gBe = { ...g, qqqCagr: M.qAvg };
   const beKey = JSON.stringify([H, gBe]);
@@ -1651,10 +1654,11 @@ function renderFigs() {
   document.getElementById("subline").textContent =
     `ค่ากลาง ${fmtTHB(M.t50)} เทียบ QQQ ${fmtTHB(M.y50)} จากเงินที่ใส่ ${fmtTHB(g.start + g.monthly * H)}`;
   let qs;
-  if (!isFinite(M.qStar)) qs = "–";
-  else if (M.qStar <= 0) qs = "ชนะเกินครึ่งแม้ภาพ 1–2 เป็น 0%";
-  else if (M.qStar > 1) qs = "ไม่ถึงครึ่งแม้ภาพ 1–2 รวม 100%";
-  else qs = `ภาพ 1–2 รวมกันต้อง ≥ ${fmtPct(M.qStar)}`;
+  if (!isFinite(M.Pg) || !isFinite(M.Pb)) qs = "–";
+  else if (M.Pg >= 0.5 && M.Pb >= 0.5) qs = "ชนะเกินครึ่งไม่ว่าภาพ 1–2 รวมกันเท่าไร";
+  else if (M.Pg < 0.5 && M.Pb < 0.5) qs = "ไม่ถึงครึ่งไม่ว่าภาพ 1–2 รวมกันเท่าไร";
+  else if (M.Pg > M.Pb) qs = `ภาพ 1–2 รวมกันต้อง ≥ ${fmtPct(M.qStar)}`;
+  else qs = `ภาพ 1–2 รวมกันต้อง ≤ ${fmtPct(M.qStar)}`;
   const f = [
     ["โอกาสชนะ QQQ ที่ใส่เงินเท่ากัน", fmtPct(M.beat), `ปีที่ ${yrs} ถ่วงตามความน่าจะเป็นของคุณ`, true],
     ["ค่ากลางมูลค่าพอร์ต", esc(fmtTHB(M.t50)), `QQQ ${esc(fmtTHB(M.y50))} · ช่วงกลาง 80%: ${esc(fmtTHB(M.t10))} ถึง ${esc(fmtTHB(M.t90))}`],

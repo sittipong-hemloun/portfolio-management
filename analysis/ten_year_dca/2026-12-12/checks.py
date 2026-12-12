@@ -11,8 +11,9 @@ from owner_yardstick import build_levels
 
 b = pd.read_csv("kf_decade_base_rate.csv")
 b["era"] = pd.cut(
-    b.formed.str[:4].astype(int), [1994, 1999, 2009, 2016], labels=["1995-99", "2000-09", "2010-16"]
+    b.formed.str[:4].astype(int), [1993, 1999, 2009, 2016], labels=["1994-99", "2000-09", "2010-16"]
 )
+assert b.era.notna().all(), "a formation year falls outside the era bins"
 for era, g in b.groupby("era", observed=True):
     top = g[g.group == "top5"]
     sp = g[g.group == "spearman"]

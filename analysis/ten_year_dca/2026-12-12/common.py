@@ -117,10 +117,13 @@ def simulate(
     return PathResult(vals[-1], vals, twr, fees_thb)
 
 
-def longest_run_below(a: np.ndarray, b: np.ndarray) -> int:
+def longest_run_below(a: np.ndarray, b: np.ndarray, rtol: float = 1e-9) -> int:
+    """Longest run of months with a below b. At the first month-end both paths are worth the
+    cash just paid in, equal up to float rounding, so a raw `<` would count that month at
+    random: a gap within `rtol` (relative) is not behind."""
     best = cur = 0
     for x, y in zip(a, b, strict=True):
-        cur = cur + 1 if x < y else 0
+        cur = cur + 1 if x < y * (1.0 - rtol) else 0
         best = max(best, cur)
     return best
 

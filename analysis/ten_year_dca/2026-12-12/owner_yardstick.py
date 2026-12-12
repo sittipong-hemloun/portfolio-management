@@ -32,8 +32,15 @@ from common import (
 import growth_replay as gr  # noqa: E402  (path set by common)
 
 HERE = Path(__file__).parent
-ER = {"QQQ": 0.0020, "MEM": 0.0135, "MEMX": 0.0135, "SOXX": 0.0035, "MKT": 0.0003, "CHIPS": 0.0035,
-      "MU": 0.0135}  # fee estimates for the THB-paid column only; levels are already net
+ER = {
+    "QQQ": 0.0020,
+    "MEM": 0.0135,
+    "MEMX": 0.0135,
+    "SOXX": 0.0035,
+    "MKT": 0.0003,
+    "CHIPS": 0.0035,
+    "MU": 0.0135,
+}  # fee estimates for the THB-paid column only; levels are already net
 OPTIONS: dict[str, dict[str, float]] = {
     "A QQQ 100": {"QQQ": 1.0},
     "B Memory 100 (DRAM-like)": {"MEM": 1.0},
@@ -128,7 +135,9 @@ def premortem(lv: pd.DataFrame, fx: pd.Series) -> list[str]:
         ("QQQ 70 + MU 30", {"QQQ": 0.7, "MU": 0.3}),
     ):
         p = simulate(lv, w, fx, s, h)
-        out.append(f"| {name} | {p.terminal_thb:,.0f} | {p.terminal_thb / paid:.2f} | {max_dd(p.twr):.0%} |")
+        out.append(
+            f"| {name} | {p.terminal_thb:,.0f} | {p.terminal_thb / paid:.2f} | {max_dd(p.twr):.0%} |"
+        )
     out.append("")
     out.append(
         f"Money in: {paid:,.0f} THB. THB per USD {fx.iloc[s]:.2f} (2000-03) to "
