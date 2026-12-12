@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memory เทียบ QQQ 10 ปี</title>
+<meta name="claude:search" content="An interactive scenario model for a 10-year monthly DCA: a memory-chip ETF against QQQ, in Thai baht. You set the probability, average yearly return and swing size of four memory-industry scenarios, and the page reruns 5,000 block-bootstrapped paths to show a fan chart, the odds of beating QQQ, of reaching a goal and of trailing for over five years. Text is in Thai; a Monte Carlo what-if calculator in a newspaper-style layout.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;600&family=Inter:wght@400;600&family=Noto+Serif+Thai:wght@600&family=Source+Serif+4:opsz,wght@8..60,600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#10191e);--ink:light-dark(#121212,#e9eef1);--mute:light-dark(#545c61,#a3b3bc);--red:light-dark(#e3120b,#ff5b4d);--slate:light-dark(#2e6f8e,#82bddb);--panel:light-dark(#e3ecf0,#172a33);--rule:light-dark(#c9d3d8,#2d424c);--band:light-dark(rgba(227,18,11,.14),rgba(255,91,77,.2))}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Inter,"IBM Plex Sans Thai",system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Source Serif 4","Noto Serif Thai",Georgia,serif;font-weight:600;line-height:1.15;margin:0}
+h1{font-size:clamp(28px,4.4vw,46px);max-width:24em}
+h2{font-size:clamp(22px,2.6vw,30px);margin-bottom:.4em}
+h3{font-size:20px}
+p{margin:.4em 0;max-width:70ch}
+.band{padding-block:clamp(24px,4vw,56px);padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+.top{padding-bottom:12px}
+.tab{display:inline-block;background:var(--red);color:#fff;font-weight:600;font-size:14px;padding:4px 12px;margin-bottom:16px}
+.sub{color:var(--mute);font-size:15px;margin-top:12px}
+.tag{display:inline-block;border:1px solid var(--rule);padding:0 8px;font-size:13px;margin-left:6px}
+.main{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:clamp(20px,3vw,40px);padding-top:8px}
+@media(max-width:860px){.main{grid-template-columns:minmax(0,1fr)}}
+.seg{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+button{font:inherit;font-size:15px;min-height:44px;padding:0 16px;border:1px solid var(--rule);background:var(--bg);color:var(--ink);cursor:pointer}
+button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+button:focus-visible,input:focus-visible{outline:3px solid var(--slate);outline-offset:2px}
+#chart{width:100%;height:clamp(300px,42vw,430px);display:block}
+#chart text{font:13px Inter,"IBM Plex Sans Thai",sans-serif;fill:var(--mute)}
+.figs{border-top:3px solid var(--ink)}
+.fig{border-bottom:1px solid var(--rule);padding:10px 0}
+.fig b{display:block;font-family:"Source Serif 4","Noto Serif Thai",serif;font-size:clamp(26px,3vw,34px);line-height:1.1}
+.fig span{color:var(--mute);font-size:14px}
+.fig .red{color:var(--red)}
+.panelband{background:var(--panel)}
+.scen{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}
+@media(max-width:760px){.scen{grid-template-columns:minmax(0,1fr)}}
+.sc{border-top:3px solid var(--ink);padding-top:12px}
+.sc p{font-size:15px}
+.ref{color:var(--mute);font-size:14px}
+.sc ul{margin:.3em 0 0;padding-left:1.2em;font-size:14px;color:var(--mute)}
+.row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;align-items:center;margin:10px 0}
+label{font-size:15px;font-weight:600}
+input[type=range]{width:100%;accent-color:var(--red);min-height:44px}
+input[type=number]{font:inherit;font-size:16px;width:7.5em;min-height:44px;padding:0 8px;border:1px solid var(--rule);background:var(--bg);color:var(--ink)}
+.pw{font-weight:600;font-size:15px}
+.glob{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:8px 32px}
+.glob .ref{margin:0 0 8px}
+.bars .b{display:grid;grid-template-columns:minmax(0,11em) minmax(0,1fr) 3.5em;gap:10px;align-items:center;margin:8px 0;font-size:15px}
+.bars .t{height:18px;background:var(--panel);position:relative}
+.bars .f{height:100%;background:var(--red)}
+.bars .h{position:absolute;top:-4px;bottom:-4px;left:50%;border-left:2px dashed var(--ink)}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:right;padding:8px 10px;border-bottom:1px solid var(--rule);white-space:nowrap}
+th:first-child,td:first-child{text-align:left;white-space:normal}
+th{font-weight:600;border-bottom:2px solid var(--ink)}
+.notes li{margin:.35em 0;max-width:80ch}
+.small{font-size:14px;color:var(--mute)}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--rule)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:9em;text-align:start;white-space:normal}.stack td::before{content:attr(data-l);float:inline-start;width:8.5em;margin-inline-start:-9em;white-space:normal;color:var(--mute)}.stack td:empty{display:none}.bars .b{grid-template-columns:minmax(0,1fr) 3.5em}.bars .b .t{grid-column:1/-1;grid-row:2}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<header class="band top"><div class="wrap">
+  <div class="tab">Scenario model · DCA 10 ปี</div>
+  <h1 id="headline">กำลังคำนวณ…</h1>
+  <p class="sub" id="subline"></p>
+  <p class="sub">เพื่อการศึกษา ไม่ใช่คำแนะนำการลงทุน <span class="tag">exploratory · ไม่อยู่ใน ledger</span> <span class="tag" id="datatag"></span></p>
+</div></header>
+
+<section class="band" style="padding-top:8px"><div class="wrap main">
+  <div>
+    <div class="seg" role="group" aria-label="ระยะเวลา">
+      <button id="h84" aria-pressed="false">7 ปี (84 เดือน)</button>
+      <button id="h120" aria-pressed="true">10 ปี (120 เดือน)</button>
+    </div>
+    <svg id="chart" role="img" aria-label="มูลค่าพอร์ตจำลองรายเดือน: ช่วง 10–90% และค่ากลางของแผน memory เทียบค่ากลาง QQQ และเงินที่ใส่"></svg>
+    <p class="small">แถบสีแดง = 80% กลางของเส้นทางจำลองของแผนคุณ (ถ่วงตามความน่าจะเป็นที่ตั้ง) เส้นแดง = ค่ากลาง เส้นฟ้า = ค่ากลางของ QQQ ที่ใส่เงินชุดเดียวกัน เส้นประเทา = เงินที่ใส่ แกนตั้งเป็นสเกลลอการิทึม (ระยะเท่ากัน = เพิ่มเป็นกี่เท่าเท่ากัน)</p>
+  </div>
+  <div class="figs" id="figs"></div>
+</div></section>
+
+<section class="band panelband"><div class="wrap">
+  <h2>ใส่ความน่าจะเป็นของคุณเอง</h2>
+  <p>ค่าเริ่มต้น 25% เท่ากันทุกภาพเป็นแค่ช่องว่าง ไม่ใช่ความเห็นของใคร ผลตอบแทนเฉลี่ยของแต่ละภาพตั้งจากช่วง 10 ปีในอดีตที่บอกไว้ใต้ช่อง แก้ได้ทุกช่อง และหน้านี้จำค่าที่คุณตั้งไว้ในเบราว์เซอร์นี้</p>
+  <div class="scen" id="scen"></div>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <h2>สมมติฐานร่วมทุกภาพ</h2>
+  <div class="glob" id="glob"></div>
+  <div class="seg" style="margin-top:12px"><button id="reset">คืนค่าเริ่มต้นทั้งหมด</button></div>
+</div></section>
+
+<section class="band panelband"><div class="wrap">
+  <h2 id="bytitle">แยกตามภาพ</h2>
+  <div class="bars" id="bars"></div>
+  <p class="small">เส้นประ = 50% · ทุกภาพใช้การสุ่มชุดเดียวกัน ต่างกันแค่ผลตอบแทนเฉลี่ยและความแกว่งของ memory</p>
+  <div class="scroll"><table class="stack" id="tbl"></table></div>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <h2>โมเดลนี้ทำอะไร และไม่ได้ทำอะไร</h2>
+  <ul class="notes">
+    <li><b>ข้อมูล:</b> ผลตอบแทนรายเดือนของตะกร้า memory (MU, SK hynix, Samsung เป็นดอลลาร์ หักค่าธรรมเนียม 0.65%/ปี) ของ QQQ และของค่าเงินบาท (FRED DEXTHUS) ช่วง <span id="win"></span></li>
+    <li><b>วิธี:</b> ตัดค่าเฉลี่ยของแต่ละชุดออกก่อน แล้วสุ่มหยิบช่วงละ 24 เดือนติดกันจากเดือนเดียวกันของทั้งสามชุด ให้ได้ 5,000 เส้นทาง เพื่อให้รอบขึ้นลงและการขยับไปด้วยกันกับ QQQ ยังอยู่ จากนั้นใส่ผลตอบแทนเฉลี่ยตามภาพ ความแกว่ง ×1 คือความแกว่งของตะกร้าในอดีต (ราว <span id="volm"></span>/ปี เทียบ QQQ <span id="volq"></span>)</li>
+    <li><b>เงิน:</b> DRAM ที่ถืออยู่ (ค่าเริ่มต้น 80,042 บาท ณ 2026-12-07) อยู่ใน memory ตลอดและไม่ขาย เงิน DCA ใส่ต้นเดือนตามสัดส่วนที่ตั้ง QQQ ที่ใช้เทียบได้เงินก้อนเดียวกันและ DCA เท่ากันทุกเดือน</li>
+    <li><b>QQQ ขยับตามภาพ:</b> แต่ละภาพมี QQQ โตเฉลี่ยของตัวเอง เพราะโลกที่ memory บูมจาก AI มักเป็นโลกที่หุ้นใหญ่ใน QQQ บูมด้วย และในทศวรรษ commodity ช่วง 1993–2002 QQQ ก็ได้น้อยกว่าปกติ ถ้าตั้ง QQQ เท่ากันทุกภาพ ภาพ 1 จะดูดีเกินจริง และภาพ 4 จะดูแย่เกินจริง</li>
+    <li><b>ราคาลงลึกสุด</b> วัดจากราคาของ memory เอง (ไม่รวมเงินที่เติม) นับจากวันเริ่ม ตอนนี้ตะกร้าลงมาแล้วราว <span id="ddnow"></span> จากยอดปลายเดือน <span id="peakm"></span> โมเดลเริ่มจากจุดสุ่มของรอบ ไม่ได้บังคับว่าอยู่กลางขาลง</li>
+    <li><b>ตัวเลขอ้างอิงเอียงไปทาง memory:</b> ตะกร้าและ Micron เป็นบริษัทที่รอด ส่วน Qimonda (2009) และ Elpida (2012) เจ๊งไปและไม่อยู่ในข้อมูล ข้อมูลยังจบที่ยุค AI boom ปี 2026</li>
+    <li><b>ไม่ได้จำลอง:</b> การปิดกองของ DRAM, ภาษี, ค่าแปลงเงินและค่าซื้อขาย และความต่างระหว่าง DRAM จริงกับตะกร้า (นอกจากช่อง "ต้นทุนติดตาม") DRAM ถือ swap ราว 43% ของ NAV และมี CXMT</li>
+    <li><b>ตัวขับผลลัพธ์หลักคือความน่าจะเป็นและผลตอบแทนเฉลี่ยที่คุณใส่</b> โมเดลไม่ได้รู้อนาคตดีกว่าคุณ มันแค่แสดงว่าความเชื่อแต่ละแบบให้ผลเป็นเงินเท่าไร พลาดได้แค่ไหน และต้องทนอะไรระหว่างทาง</li>
+    <li>ไฟล์: <code>analysis/scenario_10y_2026-12-12/</code> (สร้างข้อมูล <code>build_data.py</code>, ตัวคำนวณ <code>engine.js</code>, ตรวจด้วย <code>verify.py</code>)</li>
+  </ul>
+</div></section>
+
+<script>/*__DATA__*/</script>
+<script>/*__ENGINE__*/</script>
+<script>
+{
+const R = DATA.ref;
+const N = 5000, NF = 2500, BLOCK = 24, SEED = 20261212, NBE = 1000;
+const KEY = "dca10-scenario-v2";
+const fmtPctEarly = (x) => (x * 100).toFixed(1) + "%";
+const QREF_BASE = `ค่ากลางของทุกช่วง 10 ปีของ QQQ ตั้งแต่ 1985 = ${fmtPctEarly(R.qqq_roll10.p50)}/ปี (10% ล่าง ${fmtPctEarly(R.qqq_roll10.p10)}, 10% บน ${fmtPctEarly(R.qqq_roll10.p90)})`;
+const fmtPct = (x, d = 0) => (isFinite(x) ? (x * 100).toFixed(d).replace("-", "−") + "%" : "–");
+const fmtSigned = (x, d = 1) => (x >= 0 ? "+" : "−") + Math.abs(x * 100).toFixed(d) + "%";
+const fmtTHB = (v) => !isFinite(v) ? "–" : v >= 1e6 ? (v / 1e6).toFixed(2) + " ล้านบาท" : Math.round(v).toLocaleString("th-TH") + " บาท";
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+const SCEN = [
+  { id: "s1", good: true, name: "โลกเปลี่ยน: AI กับ HBM ทำให้รอบตื้นลง",
+    desc: "ความต้องการจาก AI และ HBM ดูดกำลังผลิต ผู้ผลิต 3 รายคุมการลงทุนได้ ขาลงยังมีแต่ตื้นกว่าเดิม",
+    cagr: R.mem_roll10.p90, vol: 0.7, qqq: R.qqq_cagr_last10,
+    qref: `QQQ ในภาพนี้: ถ้า AI ดันทั้งกลุ่ม QQQ ก็โตด้วย ค่าเริ่มต้นใช้ 10 ปีล่าสุดของ QQQ (ยุค AI) = ${fmtPctEarly(R.qqq_cagr_last10)}/ปี`,
+    ref: `อ้างอิง: ช่วง 10 ปีที่ดีที่สุด 10% บนของตะกร้า memory ได้ ${fmtPct(R.mem_roll10.p90, 1)}/ปี และ 10 ปีล่าสุดได้ ${fmtPct(R.mem_cagr_last10, 1)}/ปี ความแกว่ง ×0.7 เป็นสมมติฐานของภาพนี้ ไม่ได้มาจากข้อมูล`,
+    signs: ["gross margin ของ Micron ตอนต่ำสุดของขาลงรอบหน้ายังสูงกว่าราว 30% (เกณฑ์ตัวอย่าง ตั้งเองได้)", "HBM เป็นสัดส่วนรายได้ที่โตต่อ มีสัญญาระยะยาวหรือจ่ายล่วงหน้า", "capex ของอุตสาหกรรมโตช้ากว่ารายได้"] },
+  { id: "s2", good: true, name: "รอบเดิม แต่ฐานสูงขึ้น",
+    desc: "ขาขึ้นขาลงแรงเหมือนอดีต แต่แนวโน้มยาวโตตามความต้องการจาก AI",
+    cagr: R.mem_roll10.p50, vol: 1, qqq: R.qqq_roll10.p50, qref: `QQQ ในภาพนี้: ${QREF_BASE}`,
+    ref: `อ้างอิง: ค่ากลางของทุกช่วง 10 ปีของตะกร้า memory (เริ่มปี 2003–2016) = ${fmtPct(R.mem_roll10.p50, 1)}/ปี`,
+    signs: ["ขาลงรอบหน้า margin ต่ำสุดราว 15–30%", "ราคากลับไปเกินยอดเดิมภายใน 2–3 ปี"] },
+  { id: "s3", good: false, name: "ปีที่ 10 จบในขาลง (แบบ 2013–2023)",
+    desc: "รอบยังเหมือนเดิม แต่จุดจบตกช่วงขาลง เช่น supply ล้นหลังลงทุนหนัก",
+    cagr: R.mem_roll10.p10, vol: 1, qqq: R.qqq_roll10.p50, qref: `QQQ ในภาพนี้: ${QREF_BASE}`,
+    ref: `อ้างอิง: ช่วง 10 ปีที่แย่ 10% ล่างของตะกร้า memory = ${fmtPct(R.mem_roll10.p10, 1)}/ปี (เช่นเริ่มปี 2012–14 แล้วไปจบในขาลงปี 2022–24)`,
+    signs: ["margin ต่ำสุดใกล้ 0 หรือติดลบแบบปีงบ 2023 (−9%)", "สต็อกล้น ราคาสัญญา DRAM ลงหลายไตรมาสติดกัน"] },
+  { id: "s4", good: false, name: "ทศวรรษ commodity (แบบ 1993–2002)",
+    desc: "ความต้องการโตจริง แต่ผู้ผลิตใหม่และการลงทุนเกินตัวกดราคา จนผู้ถือหุ้นแทบไม่ได้อะไร",
+    cagr: R.mu_roll10_9302_p50, vol: 1, qqq: R.qqq_roll10_9302_p50,
+    qref: `QQQ ในภาพนี้: ช่วงเริ่มถือปี 1993–2002 เดียวกัน QQQ ได้ค่ากลาง ${fmtPctEarly(R.qqq_roll10_9302_p50)}/ปี`,
+    ref: `อ้างอิง: Micron ที่เริ่มถือปี 1993–2002 ได้ค่ากลาง ${fmtSigned(R.mu_roll10_9302_p50)}/ปี ใน 10 ปี (QQQ ช่วงเดียวกัน ${fmtSigned(R.qqq_roll10_9302_p50)}/ปี) และนี่คือตัวที่รอด`,
+    signs: ["CXMT หรือผู้ผลิตรายใหม่ได้ส่วนแบ่งเพิ่มต่อเนื่อง", "ราคาต่อ bit ลงเร็วกว่าความต้องการ bit ที่โต", "ผู้ผลิตรายใหญ่ขาดทุนหลายปีติดกัน"] },
+];
+
+const GLOB = [
+  { id: "drag", label: "ต้นทุนติดตามเพิ่มของ DRAM (%/ปี)", k: 100, v: 0.007, step: 0.1,
+    ref: "ค่าเริ่มต้นของ lab 0.7%/ปี บนค่าธรรมเนียม 0.65% ลองใส่ 3 ถ้า DRAM ติดตามตะกร้าแย่" },
+  { id: "fxDrift", label: "บาทแข็ง (−) หรืออ่อน (+) ต่อปี (%)", k: 100, v: 0, step: 0.5,
+    ref: `0 = ไม่มีมุมมองค่าเงิน ช่วง 2004–26 บาทแข็งเฉลี่ยราว ${fmtPct(-R.fx_drift, 1)}/ปี มีผลกับทั้งสองทางเท่ากัน` },
+  { id: "mix", label: "ส่วนของ DCA ที่ลง memory (%)", k: 100, v: 1, step: 5,
+    ref: "100 = ทุกเดือนลง memory ทั้งหมด ส่วนที่เหลือลง QQQ (เงิน DRAM เดิมอยู่ใน memory เสมอ)" },
+  { id: "start", label: "เงินก้อนที่มีอยู่ใน DRAM (บาท)", k: 1, v: 80042, step: 1000, ref: "มูลค่า ณ 2026-12-07 จาก config/holdings.yaml" },
+  { id: "monthly", label: "DCA ต่อเดือน (บาท)", k: 1, v: 7500, step: 500, ref: "ตาม config/edca.yaml" },
+  { id: "goal", label: "เป้ามูลค่าพอร์ต (บาท)", k: 1, v: 1890000, step: 10000, ref: "เป้าเดิมของคุณ 1.89 ล้านบาท ตั้งไว้สำหรับ 7 ปี" },
+];
+
+const defaults = () => ({
+  H: 120,
+  sc: SCEN.map((s) => ({ p: 25, cagr: s.cagr, vol: s.vol, qqq: s.qqq })),
+  g: Object.fromEntries(GLOB.map((x) => [x.id, x.v])),
+});
+let st = defaults();
+try {
+  const saved = JSON.parse(localStorage.getItem(KEY) || "null");
+  if (saved && saved.sc?.length === 4 && saved.g) st = { ...st, ...saved, g: { ...st.g, ...saved.g } };
+} catch (e) {}
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(st)); } catch (e) {} };
+
+const d = Engine.prep(DATA);
+const idx = Engine.indices(d.n, N, BLOCK, SEED);
+
+document.getElementById("win").textContent = `${DATA.dates[0]} ถึง ${DATA.dates[DATA.dates.length - 1]} (${R.months} เดือน)`;
+document.getElementById("volm").textContent = fmtPct(R.vol_mem);
+document.getElementById("volq").textContent = fmtPct(R.vol_qqq);
+document.getElementById("ddnow").textContent = fmtPct(-R.mem_dd_now);
+document.getElementById("peakm").textContent = R.mem_peak_month.slice(0, 7);
+document.getElementById("datatag").textContent = `ข้อมูลถึง ${DATA.dates[DATA.dates.length - 1]}`;
+
+/* ---------- controls ---------- */
+const scenBox = document.getElementById("scen");
+scenBox.innerHTML = SCEN.map((s, i) => `
+  <div class="sc">
+    <h3>${i + 1}. ${esc(s.name)}</h3>
+    <p>${esc(s.desc)}</p>
+    <div class="row"><label for="${s.id}p">ความน่าจะเป็น</label><span class="pw" id="${s.id}pw"></span>
+      <input type="range" id="${s.id}p" min="0" max="100" step="1" style="grid-column:1/-1"></div>
+    <div class="row"><label for="${s.id}c">memory โตเฉลี่ยต่อปี (%)</label><input type="number" id="${s.id}c" step="0.5" min="-40" max="80"></div>
+    <div class="row"><label for="${s.id}v">ความแกว่ง (เท่าของอดีต)</label><input type="number" id="${s.id}v" step="0.1" min="0" max="2"></div>
+    <p class="ref">${esc(s.ref)}</p>
+    <div class="row"><label for="${s.id}q">QQQ โตเฉลี่ยต่อปีในภาพนี้ (%)</label><input type="number" id="${s.id}q" step="0.5" min="-40" max="80"></div>
+    <p class="ref">${esc(s.qref)}</p>
+    <ul>${s.signs.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
+    <p class="ref" style="margin-top:4px">สัญญาณที่จะเห็นถ้าภาพนี้กำลังเกิด ใช้ปรับความน่าจะเป็นเมื่อข้อมูลใหม่มา</p>
+  </div>`).join("");
+
+const globBox = document.getElementById("glob");
+globBox.innerHTML = GLOB.map((x) => `
+  <div><div class="row"><label for="g_${x.id}">${esc(x.label)}</label><input type="number" id="g_${x.id}" step="${x.step}"></div>
+  <p class="ref">${esc(x.ref)}</p></div>`).join("");
+
+const round = (v, n = 4) => Math.round(v * 10 ** n) / 10 ** n;
+function fillInputs() {
+  SCEN.forEach((s, i) => {
+    document.getElementById(s.id + "p").value = st.sc[i].p;
+    document.getElementById(s.id + "c").value = round(st.sc[i].cagr * 100, 2);
+    document.getElementById(s.id + "v").value = st.sc[i].vol;
+    document.getElementById(s.id + "q").value = round(st.sc[i].qqq * 100, 2);
+  });
+  GLOB.forEach((x) => { document.getElementById("g_" + x.id).value = round(st.g[x.id] * x.k, 2); });
+  document.getElementById("h84").setAttribute("aria-pressed", st.H === 84);
+  document.getElementById("h120").setAttribute("aria-pressed", st.H === 120);
+}
+const num = (el, lo, hi, fb) => { const v = parseFloat(el.value); return isFinite(v) ? Math.min(hi, Math.max(lo, v)) : fb; };
+function readInputs() {
+  SCEN.forEach((s, i) => {
+    st.sc[i].p = num(document.getElementById(s.id + "p"), 0, 100, 25);
+    st.sc[i].cagr = num(document.getElementById(s.id + "c"), -40, 80, s.cagr * 100) / 100;
+    st.sc[i].vol = num(document.getElementById(s.id + "v"), 0, 2, s.vol);
+    st.sc[i].qqq = num(document.getElementById(s.id + "q"), -40, 80, s.qqq * 100) / 100;
+  });
+  GLOB.forEach((x) => {
+    const lim = x.id === "mix" ? [0, 100] : x.k === 100 ? [-50, 80] : [0, 1e9];
+    st.g[x.id] = num(document.getElementById("g_" + x.id), lim[0], lim[1], x.v * x.k) / x.k;
+  });
+}
+
+let timer = 0;
+const schedule = () => { clearTimeout(timer); timer = setTimeout(() => { readInputs(); save(); compute(); }, 120); };
+document.querySelectorAll("#scen input, #glob input").forEach((el) => el.addEventListener("input", schedule));
+document.getElementById("h84").addEventListener("click", () => { st.H = 84; fillInputs(); save(); compute(); });
+document.getElementById("h120").addEventListener("click", () => { st.H = 120; fillInputs(); save(); compute(); });
+document.getElementById("reset").addEventListener("click", () => { st = defaults(); fillInputs(); save(); compute(); });
+
+/* ---------- compute ---------- */
+let beCache = { key: "", v: NaN };
+let last = null;
+function compute() {
+  const H = st.H;
+  const g = st.g;
+  const tot = st.sc.reduce((a, s) => a + s.p, 0);
+  const w = st.sc.map((s) => (tot > 0 ? s.p / tot : 0.25));
+  SCEN.forEach((s, i) => { document.getElementById(s.id + "pw").textContent = `${st.sc[i].p}% → ${fmtPct(w[i])} หลังรวมให้ครบ 100%`; });
+
+  // each scenario carries its own QQQ growth: a memory boom driven by AI lifts QQQ too
+  const runs = st.sc.map((s) => Engine.run(d, idx, N, H, s, { ...g, qqqCagr: s.qqq }));
+  const sums = runs.map((r) => Engine.summarize(r, g.goal));
+  const mix = (f) => sums.reduce((a, s, i) => a + w[i] * f(s), 0);
+  const parts = (f) => sums.map((s, i) => ({ vals: f(s, i), w: w[i] }));
+  const [t10, t50, t90] = Engine.pooledQuantiles(parts((s) => s.T), [0.1, 0.5, 0.9]);
+  const [y10, y50, y90] = Engine.pooledQuantiles(parts((s) => s.Y), [0.1, 0.5, 0.9]);
+  const [dd10, dd50] = Engine.pooledQuantiles(parts((s, i) => runs[i].dd), [0.1, 0.5]);
+  const goalOf = (Y) => { let h = 0; for (const v of Y) if (v >= g.goal) h++; return h / Y.length; };
+  sums.forEach((s) => { s.goalQ = goalOf(s.Y); });
+  const M = { beat: mix((s) => s.beat), goal: mix((s) => s.goal), goalQ: mix((s) => s.goalQ), trail60: mix((s) => s.trail60), dd60: mix((s) => s.dd60), t10, t50, t90, y10, y50, y90, dd10, dd50 };
+  M.qAvg = st.sc.reduce((a, s, i) => a + w[i] * s.qqq, 0);
+  M.equal = st.sc.every((s) => s.p === st.sc[0].p);
+
+  // weight on scenarios 1+2 needed for P(beat) >= 50%, keeping your ratios inside each group
+  const grp = (good) => {
+    const ids = SCEN.map((s, i) => i).filter((i) => SCEN[i].good === good);
+    const ws = ids.reduce((a, i) => a + st.sc[i].p, 0);
+    return ids.reduce((a, i) => a + (ws > 0 ? st.sc[i].p / ws : 1 / ids.length) * sums[i].beat, 0);
+  };
+  const Pg = grp(true), Pb = grp(false);
+  M.qStar = Pg === Pb ? NaN : (0.5 - Pb) / (Pg - Pb);
+
+  const gBe = { ...g, qqqCagr: M.qAvg };
+  const beKey = JSON.stringify([H, gBe]);
+  if (beCache.key !== beKey) beCache = { key: beKey, v: Engine.breakEvenCagr(d, idx, NBE, H, gBe) };
+  M.beCagr = beCache.v;
+  last = { H, runs, sums, w, M, g };
+  renderFigs();
+  renderTable();
+  drawChart();
+}
+
+/* ---------- render ---------- */
+function renderFigs() {
+  const { H, M, g } = last;
+  const yrs = H / 12;
+  const who = M.equal ? "ที่น้ำหนักเท่ากันทุกภาพ (ยังไม่ได้ตั้งเอง)" : "ด้วยน้ำหนักที่คุณตั้ง";
+  document.getElementById("headline").textContent =
+    `${who} แผน memory ชนะ QQQ ใน ${fmtPct(M.beat)} ของเส้นทางจำลอง ณ ปีที่ ${yrs}`;
+  document.getElementById("subline").textContent =
+    `ค่ากลาง ${fmtTHB(M.t50)} เทียบ QQQ ${fmtTHB(M.y50)} จากเงินที่ใส่ ${fmtTHB(g.start + g.monthly * H)}`;
+  let qs;
+  if (!isFinite(M.qStar)) qs = "–";
+  else if (M.qStar <= 0) qs = "ชนะเกินครึ่งแม้ภาพ 1–2 เป็น 0%";
+  else if (M.qStar > 1) qs = "ไม่ถึงครึ่งแม้ภาพ 1–2 รวม 100%";
+  else qs = `ภาพ 1–2 รวมกันต้อง ≥ ${fmtPct(M.qStar)}`;
+  const f = [
+    ["โอกาสชนะ QQQ ที่ใส่เงินเท่ากัน", fmtPct(M.beat), `ปีที่ ${yrs} ถ่วงตามความน่าจะเป็นของคุณ`, true],
+    ["ค่ากลางมูลค่าพอร์ต", esc(fmtTHB(M.t50)), `QQQ ${esc(fmtTHB(M.y50))} · ช่วงกลาง 80%: ${esc(fmtTHB(M.t10))} ถึง ${esc(fmtTHB(M.t90))}`],
+    [`โอกาสถึง ${esc(fmtTHB(g.goal))}`, fmtPct(M.goal), `QQQ ${fmtPct(M.goalQ)} ใน ${yrs} ปี`],
+    ["โอกาสตามหลัง QQQ ติดกันเกิน 5 ปี", fmtPct(M.trail60), "เกณฑ์ที่คุณตั้งไว้ว่าทนได้ไม่เกิน 5 ปี"],
+    ["ราคา memory ลงลึกสุดระหว่างทาง", `${fmtPct(M.dd50)}`, `ค่ากลาง · 1 ใน 10 ที่แย่สุดลง ${fmtPct(M.dd10)} · โอกาสลงเกิน −60%: ${fmtPct(M.dd60)}`],
+    ["จุดคุ้มทุน", esc(qs), isFinite(M.beCagr) ? `หรือ memory ต้องโตเฉลี่ย ≥ ${fmtPct(M.beCagr, 1)}/ปี (ความแกว่งแบบอดีต) ถึงจะชนะ QQQ ที่โต ${fmtPct(M.qAvg, 1)}/ปี (เฉลี่ยตามน้ำหนัก) ครึ่งต่อครึ่ง` : ""],
+  ];
+  document.getElementById("figs").innerHTML = f.map(([a, b, c, red]) => `<div class="fig"><span>${esc(a)}</span><b${red ? ' class="red"' : ""}>${b}</b><span>${c}</span></div>`).join("");
+}
+
+function renderTable() {
+  const { sums, w, H, M } = last;
+  document.getElementById("bytitle").textContent = `แยกตามภาพ ณ ปีที่ ${H / 12}`;
+  document.getElementById("bars").innerHTML = SCEN.map((s, i) => `
+    <div class="b"><span>${i + 1}. ${esc(s.name)}</span><div class="t"><div class="f" style="width:${(sums[i].beat * 100).toFixed(1)}%"></div><div class="h"></div></div><b>${fmtPct(sums[i].beat)}</b></div>`).join("");
+  const head = ["ภาพ", "น้ำหนัก", "memory/ปี", "QQQ/ปี", "ค่ากลางพอร์ต", "QQQ ค่ากลาง", "10% ล่าง", "10% บน", "ชนะ QQQ", "ถึงเป้า", "ตามหลัง > 5 ปี", "ลงลึกสุด (กลาง)"];
+  const rows = SCEN.map((s, i) => [`${i + 1}. ${s.name}`, fmtPct(w[i]), fmtSigned(st.sc[i].cagr), fmtSigned(st.sc[i].qqq), fmtTHB(sums[i].p50), fmtTHB(sums[i].y50), fmtTHB(sums[i].p10), fmtTHB(sums[i].p90), fmtPct(sums[i].beat), fmtPct(sums[i].goal), fmtPct(sums[i].trail60), fmtPct(sums[i].dd50)]);
+  rows.push(["รวมตามน้ำหนัก", "100%", "", fmtSigned(M.qAvg), fmtTHB(M.t50), fmtTHB(M.y50), fmtTHB(M.t10), fmtTHB(M.t90), fmtPct(M.beat), fmtPct(M.goal), fmtPct(M.trail60), fmtPct(M.dd50)]);
+  document.getElementById("tbl").innerHTML = `<thead><tr>${head.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody>`;
+}
+
+const svg = document.getElementById("chart");
+function drawChart() {
+  if (!last) return;
+  const { H, runs, w, g } = last;
+  const W = svg.clientWidth || 600, Ht = svg.clientHeight || 360;
+  const pad = { l: 58, r: 112, t: 14, b: 30 };
+  const steps = [];
+  for (let t = 0; t < H; t += 3) steps.push(t);
+  if (steps[steps.length - 1] !== H - 1) steps.push(H - 1);
+  const col = (r, t, key) => { const m = Math.min(r.N, NF), a = new Float64Array(m); for (let p = 0; p < m; p++) a[p] = r[key][p * r.H + t]; return a; };
+  const band = steps.map((t) => Engine.pooledQuantiles(runs.map((r, i) => ({ vals: col(r, t, "plan"), w: w[i] })), [0.1, 0.5, 0.9]));
+  const qq = steps.map((t) => Engine.pooledQuantiles(runs.map((r, i) => ({ vals: col(r, t, "yard"), w: w[i] })), [0.5])[0]);
+  const inv = steps.map((t) => g.start + g.monthly * (t + 1));
+  // log scale: equal distance = equal multiple, so the wide upper tail does not flatten the rest
+  const lo = Math.max(2e4, Math.min(...band.map((b) => b[0]), ...inv) * 0.85);
+  const hi = Math.max(...band.map((b) => b[2]), ...qq, g.goal) * 1.1;
+  const x = (t) => pad.l + ((t + 1) / H) * (W - pad.l - pad.r);
+  const y = (v) => pad.t + (1 - (Math.log(Math.max(v, lo)) - Math.log(lo)) / (Math.log(hi) - Math.log(lo))) * (Ht - pad.t - pad.b);
+  let s = "";
+  for (const v of [2e4, 5e4, 1e5, 2e5, 5e5, 1e6, 2e6, 5e6, 1e7, 2e7, 5e7, 1e8]) {
+    if (v < lo || v > hi) continue;
+    s += `<line x1="${pad.l}" x2="${W - pad.r}" y1="${y(v)}" y2="${y(v)}" stroke="var(--rule)"/>`;
+    s += `<text x="${pad.l - 8}" y="${y(v) + 4}" text-anchor="end">${v >= 1e5 ? v / 1e6 + " ล้าน" : v.toLocaleString("th-TH")}</text>`;
+  }
+  for (let yr = 0; yr <= H / 12; yr += W < 520 && H > 84 ? 2 : 1) {
+    const t = yr * 12 - 1;
+    const xx = yr === 0 ? pad.l : x(t);
+    s += `<text x="${xx}" y="${Ht - 8}" text-anchor="middle">${yr === 0 ? "เริ่ม" : "ปี " + yr}</text>`;
+  }
+  const line = (vals) => vals.map((v, k) => `${k ? "L" : "M"}${x(steps[k]).toFixed(1)},${y(v).toFixed(1)}`).join("");
+  const area = band.map((b, k) => `${k ? "L" : "M"}${x(steps[k]).toFixed(1)},${y(b[2]).toFixed(1)}`).join("") +
+    band.slice().reverse().map((b, k) => `L${x(steps[steps.length - 1 - k]).toFixed(1)},${y(b[0]).toFixed(1)}`).join("") + "Z";
+  s += `<path d="${area}" fill="var(--band)"/>`;
+  s += `<line x1="${pad.l}" x2="${W - pad.r}" y1="${y(g.goal)}" y2="${y(g.goal)}" stroke="var(--ink)" stroke-dasharray="2 4"/>`;
+  s += `<path d="${line(inv)}" fill="none" stroke="var(--mute)" stroke-width="1.5" stroke-dasharray="5 4"/>`;
+  s += `<path d="${line(qq)}" fill="none" stroke="var(--slate)" stroke-width="2.5"/>`;
+  s += `<path d="${line(band.map((b) => b[1]))}" fill="none" stroke="var(--red)" stroke-width="3"/>`;
+  // end labels in clear space, nudged apart
+  const end = steps.length - 1;
+  const labs = [
+    { v: band[end][1], t: "แผน memory", c: "var(--red)" },
+    { v: qq[end], t: "QQQ", c: "var(--slate)" },
+    { v: inv[end], t: "เงินที่ใส่", c: "var(--mute)" },
+    { v: g.goal, t: "เป้า", c: "var(--ink)" },
+    { v: band[end][2], t: "10% บน", c: "var(--mute)" },
+  ].map((l) => ({ ...l, y: y(l.v) })).sort((a, b) => a.y - b.y);
+  for (let k = 1; k < labs.length; k++) if (labs[k].y - labs[k - 1].y < 16) labs[k].y = labs[k - 1].y + 16;
+  const over = labs[labs.length - 1].y - (Ht - pad.b);
+  if (over > 0) labs.forEach((l) => (l.y -= over));
+  for (const l of labs) s += `<text x="${W - pad.r + 8}" y="${l.y + 4}" style="fill:${l.c}">${esc(l.t)}</text>`;
+  svg.setAttribute("viewBox", `0 0 ${W} ${Ht}`);
+  svg.innerHTML = s;
+}
+const ro = new ResizeObserver(() => drawChart());
+ro.observe(svg);
+
+fillInputs();
+compute();
+}
+</script>
+</body>
+</html>
